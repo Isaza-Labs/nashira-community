@@ -83,6 +83,7 @@ public class McpServerController : ControllerBase
         if (string.IsNullOrWhiteSpace(dto.Url)) throw new ValidationException("url is required");
         RequireAbsoluteHttpUrl(dto.Url);
         var authType = NormalizeAuthType(dto.AuthType);
+        var (connectionMode, protocolVersion) = NormalizeConnection(dto.ConnectionMode, dto.ProtocolVersion);
         RequireJsonObject(dto.Headers, "headers");
 
         CredentialRef? credential = null;
@@ -102,6 +103,8 @@ public class McpServerController : ControllerBase
             Url = dto.Url.Trim(),
             Transport = McpServerEntity.TransportHttp,
             AuthType = authType,
+            ConnectionMode = connectionMode,
+            ProtocolVersion = protocolVersion,
             AuthConfigEncrypted = EncryptAuth(dto.AuthConfig),
             AuthCredentialId = dto.AuthCredentialId,
             HeadersJson = dto.Headers,
@@ -147,6 +150,14 @@ public class McpServerController : ControllerBase
             row.Url = dto.Url.Trim();
         }
         if (dto.AuthType is not null) row.AuthType = NormalizeAuthType(dto.AuthType);
+        if (dto.ConnectionMode is not null || dto.ProtocolVersion is not null)
+        {
+            var (mode, version) = NormalizeConnection(
+                dto.ConnectionMode ?? row.ConnectionMode,
+                dto.ProtocolVersion ?? row.ProtocolVersion);
+            row.ConnectionMode = mode;
+            row.ProtocolVersion = version;
+        }
 
         // Absent auth_config keeps the stored credentials: the API never returns them,
         // so the client cannot resubmit what it has, and treating "absent" as "clear"
@@ -217,6 +228,8 @@ public class McpServerController : ControllerBase
         url = m.Url,
         transport = m.Transport,
         auth_type = m.AuthType,
+        connection_mode = m.ConnectionMode,
+        protocol_version = m.ProtocolVersion,
         auth_credential_id = m.AuthCredentialId,
         tls_skip_verify = m.TlsSkipVerify,
         allow_private_network = m.AllowPrivateNetwork,
@@ -391,6 +404,25 @@ public class McpServerController : ControllerBase
             throw new ValidationException("url must be an absolute http(s) URL");
     }
 
+    // A pinned protocol version only applies to POST; switching back to auto drops it
+    // so a stale pin never rides along invisibly.
+    private static (string Mode, string? Version) NormalizeConnection(string? rawMode, string? rawVersion)
+    {
+        var mode = string.IsNullOrWhiteSpace(rawMode)
+            ? McpServerEntity.ModeAuto : rawMode.Trim().ToLowerInvariant();
+        if (!McpServerEntity.ConnectionModes.Contains(mode))
+            throw new ValidationException(
+                $"connection_mode must be one of: {string.Join(", ", McpServerEntity.ConnectionModes)}");
+
+        if (mode != McpServerEntity.ModePost) return (mode, null);
+
+        var version = string.IsNullOrWhiteSpace(rawVersion) ? null : rawVersion.Trim();
+        if (version is not null && !McpServerEntity.ProtocolVersions.Contains(version))
+            throw new ValidationException(
+                $"protocol_version must be empty or one of: {string.Join(", ", McpServerEntity.ProtocolVersions)}");
+        return (mode, version);
+    }
+
     private static void RequireJsonObject(string? json, string field)
     {
         if (string.IsNullOrWhiteSpace(json)) return;
@@ -421,6 +453,8 @@ public class McpServerController : ControllerBase
         Url = s.Url,
         Transport = s.Transport,
         AuthType = s.AuthType,
+        ConnectionMode = s.ConnectionMode,
+        ProtocolVersion = s.ProtocolVersion,
         HasCredentials = s.AuthConfigEncrypted is { Length: > 0 } || s.AuthCredentialId is not null,
         AuthCredentialId = s.AuthCredentialId,
         AuthCredentialName = credential?.Name,

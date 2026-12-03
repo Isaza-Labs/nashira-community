@@ -1424,6 +1424,10 @@ namespace nashira_backend.Data.Db.Migrations
                         .IsRequired()
                         .HasColumnType("text");
 
+                    b.Property<string>("ConnectionMode")
+                        .IsRequired()
+                        .HasColumnType("text");
+
                     b.Property<DateTime>("CreatedAt")
                         .HasColumnType("timestamp with time zone");
 
@@ -1450,6 +1454,9 @@ namespace nashira_backend.Data.Db.Migrations
 
                     b.Property<string>("Name")
                         .IsRequired()
+                        .HasColumnType("text");
+
+                    b.Property<string>("ProtocolVersion")
                         .HasColumnType("text");
 
                     b.Property<string>("Status")

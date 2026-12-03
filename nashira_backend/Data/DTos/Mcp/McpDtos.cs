@@ -9,6 +9,10 @@ public class CreateMcpServer
     [JsonPropertyName("description")] public string? Description { get; set; }
     [JsonPropertyName("url")] public string Url { get; set; } = string.Empty;
     [JsonPropertyName("auth_type")] public string? AuthType { get; set; }
+    // "auto" (default) | "post". See McpServer.ConnectionMode.
+    [JsonPropertyName("connection_mode")] public string? ConnectionMode { get; set; }
+    // Only meaningful with connection_mode "post"; absent/empty = SDK default.
+    [JsonPropertyName("protocol_version")] public string? ProtocolVersion { get; set; }
     // Written, never read back. Shape is McpAuthConfig.
     [JsonPropertyName("auth_config")] public JsonElement? AuthConfig { get; set; }
     [JsonPropertyName("auth_credential_id")] public Guid? AuthCredentialId { get; set; }
@@ -30,6 +34,9 @@ public class UpdateMcpServer
     [JsonPropertyName("description")] public string? Description { get; set; }
     [JsonPropertyName("url")] public string? Url { get; set; }
     [JsonPropertyName("auth_type")] public string? AuthType { get; set; }
+    [JsonPropertyName("connection_mode")] public string? ConnectionMode { get; set; }
+    // Empty string clears the pin; absent leaves it alone.
+    [JsonPropertyName("protocol_version")] public string? ProtocolVersion { get; set; }
     // Absent leaves the stored credentials alone — the UI cannot echo them back to
     // resubmit, so an omitted field has to mean "unchanged", not "clear".
     [JsonPropertyName("auth_config")] public JsonElement? AuthConfig { get; set; }
@@ -54,6 +61,8 @@ public class McpServerResponse
     [JsonPropertyName("url")] public string Url { get; set; } = string.Empty;
     [JsonPropertyName("transport")] public string Transport { get; set; } = "http";
     [JsonPropertyName("auth_type")] public string AuthType { get; set; } = "none";
+    [JsonPropertyName("connection_mode")] public string ConnectionMode { get; set; } = "auto";
+    [JsonPropertyName("protocol_version")] public string? ProtocolVersion { get; set; }
     [JsonPropertyName("has_credentials")] public bool HasCredentials { get; set; }
     [JsonPropertyName("auth_credential_id")] public Guid? AuthCredentialId { get; set; }
     [JsonPropertyName("auth_credential_name")] public string? AuthCredentialName { get; set; }

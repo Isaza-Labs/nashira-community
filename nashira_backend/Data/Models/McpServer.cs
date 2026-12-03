@@ -48,6 +48,21 @@ public class McpServer : BaseModel
 
     public string AuthType { get; set; } = AuthNone;
 
+    // How the client talks to the endpoint. "auto" (default, the original behaviour)
+    // tries Streamable HTTP (POST) and falls back to SSE (GET) and pins no protocol
+    // version. "post" is Streamable HTTP only, for servers that insist on one.
+    public const string ModeAuto = "auto";
+    public const string ModePost = "post";
+    public static readonly string[] ConnectionModes = [ModeAuto, ModePost];
+
+    // Protocol revisions an admin may pin when ConnectionMode is "post". Null means the
+    // SDK negotiates its own default.
+    public static readonly string[] ProtocolVersions =
+        ["2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25", "2026-07-28"];
+
+    public string ConnectionMode { get; set; } = ModeAuto;
+    public string? ProtocolVersion { get; set; }
+
     // Auth material as an encrypted McpAuthConfig JSON document.
     //
     // Encrypted rather than the ${secret:...} references Integration uses, because

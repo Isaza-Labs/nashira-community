@@ -27,6 +27,9 @@
 	// full URL across that round trip. Once signed in, it joins the module guard.
 	const PUBLIC_PATHS = ['/login', '/link'];
 
+	// Wide data tables (MCP servers: endpoint, auth, status and six row actions) do not
+	// fit the default column and would force a horizontal scroll to reach Edit.
+	const isWide = $derived(page.url.pathname.startsWith('/admin/mcp'));
 	const isLogin = $derived(page.url.pathname === '/login');
 	const isPublic = $derived(PUBLIC_PATHS.includes(page.url.pathname));
 	// Chat is an app-like, full-height surface: it goes edge-to-edge against the
@@ -205,7 +208,7 @@
 					{/if}
 				</div>
 			{:else}
-				<div bind:this={contentEl} class="mx-auto w-full max-w-6xl px-4 py-6 sm:px-6 lg:px-8">
+				<div bind:this={contentEl} class="mx-auto w-full {isWide ? 'max-w-[96rem]' : 'max-w-6xl'} px-4 py-6 sm:px-6 lg:px-8">
 					{#if canViewCurrentPath}
 						{@render children?.()}
 					{:else}

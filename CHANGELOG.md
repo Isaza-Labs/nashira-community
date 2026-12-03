@@ -4,6 +4,24 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 
+## 2026-12-03 — MCP connection mode, an environment ribbon, and modals that stay open
+
+- **MCP servers: connection mode.** Each server now has a **Connection mode**. **Auto** (the
+  default) tries Streamable HTTP (POST) and falls back to SSE (GET) and pins no protocol
+  version, which is what every server did before, so existing servers are unchanged. **POST**
+  is Streamable HTTP only, for systems such as Mist that insist on one revision. With POST, a
+  **Protocol version** can be pinned: Auto (negotiated by the SDK), `2024-11-05`, `2025-03-26`,
+  `2025-06-18`, `2025-11-25` or `2026-07-28`. Both fields are stored per server
+  (`connection_mode`, `protocol_version` on `/api/mcp/servers`, migration
+  `Phase23_McpConnectionMode`); an unknown value is rejected, and switching back to Auto drops
+  the pinned version.
+- **Environment ribbon.** `LINE_TEST` (default `false`) and `LINE_TEST_TEXT` (default `TEST`)
+  in `deploy/docker-compose.yml` and `deploy/.env.example`. With `LINE_TEST=true` the frontend
+  shows a fixed yellow ribbon across the top with that text, so QA is not mistaken for
+  production. It is off in production and no URL is prefixed.
+- **Modals no longer close on an outside click.** A click on the backdrop used to close any
+  modal and discard what was typed. They now close only with the X, Cancel or Esc.
+
 ## 2026-11-27 — Python environments built with uv, and SSH to devices that only offer ssh-rsa
 
 Some switches only offer the `ssh-rsa` host key algorithm (an Extreme EXOS switch on

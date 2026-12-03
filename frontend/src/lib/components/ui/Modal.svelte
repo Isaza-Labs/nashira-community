@@ -66,9 +66,6 @@
 		e.preventDefault();
 		requestClose();
 	}}
-	onclick={(e) => {
-		if (e.target === dialog) requestClose();
-	}}
 >
 	{#if open}
 		<div

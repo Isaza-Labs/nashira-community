@@ -83,7 +83,9 @@ public sealed class McpClient : IMcpClient
         var transportOptions = new HttpClientTransportOptions
         {
             Endpoint = conn.Endpoint,
-            TransportMode = HttpTransportMode.AutoDetect,
+            TransportMode = conn.ConnectionMode == McpServer.ModePost
+                ? HttpTransportMode.StreamableHttp
+                : HttpTransportMode.AutoDetect,
             ConnectionTimeout = ConnectionTimeout,
             Name = server.Name,
         };
@@ -91,10 +93,16 @@ public sealed class McpClient : IMcpClient
 
         var transport = new HttpClientTransport(transportOptions, httpClient, _loggerFactory, ownsHttpClient: false);
 
+        // Pinned only for POST servers that demand a specific revision; otherwise the
+        // shared options (no pin, SDK negotiates) are used unchanged.
+        var clientOptions = conn.ProtocolVersion is { Length: > 0 } pinned
+            ? new McpClientOptions { ClientInfo = ClientOptions.ClientInfo, ProtocolVersion = pinned }
+            : ClientOptions;
+
         SdkClient client;
         try
         {
-            client = await SdkClient.CreateAsync(transport, ClientOptions, _loggerFactory, cts.Token);
+            client = await SdkClient.CreateAsync(transport, clientOptions, _loggerFactory, cts.Token);
         }
         catch
         {

@@ -24,6 +24,20 @@ export const MCP_AUTH_TYPES = [
 	'oauth_authorization_code'
 ] as const;
 
+// "auto" tries Streamable HTTP then SSE and pins no protocol version (the original
+// behaviour); "post" is Streamable HTTP only and may pin a protocol revision.
+export const MCP_CONNECTION_MODES = ['auto', 'post'] as const;
+export type McpConnectionMode = (typeof MCP_CONNECTION_MODES)[number];
+
+// '' = Auto (the SDK negotiates).
+export const MCP_PROTOCOL_VERSIONS = [
+	'2024-11-05',
+	'2025-03-26',
+	'2025-06-18',
+	'2025-11-25',
+	'2026-07-28'
+] as const;
+
 export type McpServer = {
 	id: string;
 	name: string;
@@ -31,6 +45,8 @@ export type McpServer = {
 	url: string;
 	transport: string;
 	authType: string;
+	connectionMode: McpConnectionMode;
+	protocolVersion: string | null;
 	hasCredentials: boolean;
 	authCredentialId: string | null;
 	authCredentialName: string | null;
@@ -57,6 +73,9 @@ export interface McpServerPayload {
 	// The form edits a scheme plus typed fields; the JSON object the backend wants is
 	// built here.
 	authType: string;
+	connectionMode: McpConnectionMode;
+	// Only sent with mode 'post'; '' = Auto.
+	protocolVersion: string;
 	authDraft: AuthDraft;
 
 	// '' means "no stored credential" — the material comes from authDraft instead.
@@ -110,6 +129,8 @@ interface ServerShape {
 	url: string;
 	transport: string;
 	auth_type: string;
+	connection_mode?: McpConnectionMode;
+	protocol_version?: string | null;
 	has_credentials: boolean;
 	auth_credential_id: string | null;
 	auth_credential_name: string | null;
@@ -147,6 +168,8 @@ function toServer(s: ServerShape): McpServer {
 		url: s.url,
 		transport: s.transport,
 		authType: s.auth_type,
+		connectionMode: s.connection_mode ?? 'auto',
+		protocolVersion: s.protocol_version ?? null,
 		hasCredentials: s.has_credentials,
 		authCredentialId: s.auth_credential_id ?? null,
 		authCredentialName: s.auth_credential_name ?? null,
@@ -197,6 +220,8 @@ function toBody(p: McpServerPayload, isUpdate: boolean) {
 		description: p.description || null,
 		url: p.url,
 		auth_type: p.authType,
+		connection_mode: p.connectionMode,
+		protocol_version: p.connectionMode === 'post' ? p.protocolVersion : '',
 		// Explicit null detaches the credential; the backend tells that apart from an
 		// absent field.
 		auth_credential_id: p.authCredentialId || null,
