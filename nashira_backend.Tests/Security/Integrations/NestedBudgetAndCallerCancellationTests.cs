@@ -316,6 +316,21 @@ public class NestedBudgetAndCallerCancellationTests
     }
 
     [Fact]
+    public async Task A_cancelled_caller_of_an_mcp_tool_sync_sees_cancellation_and_stores_nothing()
+    {
+        var rig = await Mcp();
+        await using var _ = rig.Db;
+
+        await AssertCancellation(ct => rig.Service.SyncToolsAsync(rig.Server.McpServerId, ct));
+
+        Assert.False(rig.Db.ChangeTracker.HasChanges()); // no status, error or tool row was touched
+        var stored = await rig.Db.McpServers.AsNoTracking().SingleAsync();
+        Assert.Equal(IntegrationEntity.StatusHealthy, stored.Status);
+        Assert.Null(stored.LastCheckError);
+        Assert.Null((await rig.Db.McpTools.AsNoTracking().SingleAsync()).DisappearedAt);
+    }
+
+    [Fact]
     public async Task A_cancelled_caller_of_the_oauth_callback_sees_cancellation_and_the_status_is_kept()
     {
         var protector = new PlainProtector();
@@ -346,8 +361,8 @@ public class NestedBudgetAndCallerCancellationTests
     }
 
     // A failure too deep to inspect is stored and returned as fixed text with a final code, never as
-    // the exception's own message: the egress search, which runs first with the same limits, fails
-    // closed as an incomplete inspection before the redirect search is asked.
+    // the exception's own message: the egress search runs first over the same shared walk and fails
+    // closed as an incomplete inspection (the boundary depth itself is in ExceptionGraphAgreementTests).
     private sealed class DeepFailureClient : IMcpClient
     {
         private static Exception Deep()
