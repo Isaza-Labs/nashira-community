@@ -204,7 +204,7 @@ public sealed class McpTokenService : IMcpTokenService
             throw new InvalidOperationException(
                 $"MCP server '{server.Name}' uses oauth_client_credentials but has no token_url");
 
-        await _urlGuard.EnsureSafeAsync(auth.TokenUrl!, server.AllowPrivateNetwork, ct);
+        await _urlGuard.EnsureAllowedAsync(auth.TokenUrl!, server.AllowPrivateNetwork, ct);
 
         var form = new Dictionary<string, string> { ["grant_type"] = "client_credentials" };
         if (!string.IsNullOrEmpty(auth.Scope)) form["scope"] = auth.Scope!;

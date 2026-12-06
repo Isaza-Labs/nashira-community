@@ -346,6 +346,79 @@ public class EgressRefusalHandlingAndPolicySelectionTests
         Assert.DoesNotContain("example.test", error!.Message);
     }
 
+    // Fix round 3 (Codex final #2): the same, when the REAL URL guard denies the OAuth URL before any
+    // request (its denial is an InvalidOperationException that names the host). The guard resolves
+    // the MCP server's host to a public address and the denied host to loopback; the transport is a
+    // recording fake that answers the first discovery probe with an authorization server on the
+    // denied host.
+    [Theory]
+    [InlineData(null)]                               // discovery: the protected-resource metadata names a denied AS
+    [InlineData("https://as-denied.test/token")]     // token_url on the denied host
+    public async Task A_url_guard_denial_during_refresh_is_final_and_sends_no_mcp_request(string? tokenUrl)
+    {
+        var protector = new PlainProtector();
+        await using var db = NewDb();
+        var server = new McpServer
+        {
+            McpServerId = Guid.NewGuid(), Name = "srv", Url = "https://mcp.example.test/mcp", IsActive = true, Enabled = true,
+            AuthType = McpServer.AuthOAuthAuthorizationCode, Status = IntegrationEntity.StatusHealthy,
+            AuthConfigEncrypted = McpAuthConfigCodec.Encrypt(new McpAuthConfig
+            {
+                ClientId = "cid", TokenUrl = tokenUrl,
+                AccessToken = "expired", RefreshToken = "refresh-token", ExpiresAt = DateTime.UtcNow.AddHours(-1),
+            }, protector),
+        };
+        db.McpServers.Add(server);
+        await db.SaveChangesAsync();
+
+        var deniedLookups = 0;
+        var guard = new UrlGuard(new ConfigurationBuilder().Build(), NullLogger<UrlGuard>.Instance, host =>
+        {
+            if (host == "as-denied.test") { Interlocked.Increment(ref deniedLookups); return [IPAddress.Loopback]; }
+            return [EgressTestKit.PublicTestAddress];
+        });
+        var transport = new DiscoveryTransport();
+        var http = new TransportClients(transport);
+        var scopes = new ServiceCollection().AddSingleton(db).BuildServiceProvider().GetRequiredService<IServiceScopeFactory>();
+        var oauth = new McpOAuthService(http, guard, NullLogger<McpOAuthService>.Instance);
+        var tokens = new McpTokenService(scopes, protector, guard, http, oauth, NullLogger<McpTokenService>.Instance);
+        var connections = new McpConnectionFactory(protector, guard, tokens, db, NullLogger<McpConnectionFactory>.Instance);
+        var client = new McpClient(connections, http, NullLoggerFactory.Instance, TimeSpan.FromSeconds(20));
+
+        var error = await Record.ExceptionAsync(() => client.ListToolsAsync(server, default));
+
+        Assert.Equal(EgressPrecheck.DeniedReason, EgressRefusedException.Find(error)?.Reason);
+        Assert.Equal(1, deniedLookups);                                              // one attempt at the denied host
+        Assert.DoesNotContain(transport.Requests, u => u.Host == "as-denied.test");   // nothing was sent there
+        Assert.DoesNotContain(transport.Requests, u => u.AbsolutePath == "/mcp");     // no MCP request at all
+        Assert.Equal(tokenUrl is null ? 1 : 0, transport.Requests.Count);            // only the allowed discovery probe
+        Assert.Equal(IntegrationEntity.StatusHealthy, (await db.McpServers.AsNoTracking().SingleAsync()).Status);
+        Assert.DoesNotContain("as-denied", error!.ToString());
+        Assert.DoesNotContain("example.test", error.Message);
+    }
+
+    // Answers the protected-resource probe with an authorization server on the denied host; anything
+    // else would be a request that must not happen (it is recorded, and answered 500).
+    private sealed class DiscoveryTransport : HttpMessageHandler
+    {
+        public List<Uri> Requests { get; } = [];
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
+        {
+            lock (Requests) Requests.Add(request.RequestUri!);
+            if (request.RequestUri!.AbsolutePath == "/.well-known/oauth-protected-resource")
+                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent("""{"authorization_servers":["https://as-denied.test"]}""", Encoding.UTF8, "application/json"),
+                });
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.InternalServerError));
+        }
+    }
+
+    private sealed class TransportClients(HttpMessageHandler transport) : IHttpClientFactory
+    {
+        public HttpClient CreateClient(string name) => new(transport, disposeHandler: false);
+    }
+
     // The MCP step and chat tool see that refusal as final too.
     [Fact]
     public async Task A_refused_discovery_reaches_the_mcp_step_as_final()

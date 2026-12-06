@@ -125,7 +125,7 @@ public sealed class McpOAuthService : IMcpOAuthService
     public async Task<(string clientId, string? clientSecret)> RegisterClientAsync(
         McpServer server, string registrationEndpoint, string redirectUri, CancellationToken ct = default)
     {
-        await _urlGuard.EnsureSafeAsync(registrationEndpoint, server.AllowPrivateNetwork, ct);
+        await _urlGuard.EnsureAllowedAsync(registrationEndpoint, server.AllowPrivateNetwork, ct);
 
         var payload = JsonSerializer.Serialize(new
         {
@@ -192,7 +192,7 @@ public sealed class McpOAuthService : IMcpOAuthService
     private async Task<McpOAuthTokens> PostTokenAsync(
         McpServer server, string tokenEndpoint, Dictionary<string, string> form, CancellationToken ct)
     {
-        await _urlGuard.EnsureSafeAsync(tokenEndpoint, server.AllowPrivateNetwork, ct);
+        await _urlGuard.EnsureAllowedAsync(tokenEndpoint, server.AllowPrivateNetwork, ct);
 
         var http = ClientFor(server);
         using var cts = Budget(ct);
@@ -233,7 +233,7 @@ public sealed class McpOAuthService : IMcpOAuthService
     {
         try
         {
-            await _urlGuard.EnsureSafeAsync(url, server.AllowPrivateNetwork, ct);
+            await _urlGuard.EnsureAllowedAsync(url, server.AllowPrivateNetwork, ct);
             var http = ClientFor(server);
             using var cts = Budget(ct);
             using var resp = await http.GetAsync(url, cts.Token);
