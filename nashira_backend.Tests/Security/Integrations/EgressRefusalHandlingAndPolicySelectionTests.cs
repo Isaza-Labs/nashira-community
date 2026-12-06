@@ -39,28 +39,39 @@ public class EgressRefusalHandlingAndPolicySelectionTests
 {
     // ── doubles ────────────────────────────────────────────────────────────
 
-    // The real guarded clients, every lookup answered with loopback (always refused), names recorded.
+    // The real guarded transport, every lookup answered with loopback (always refused), names and
+    // request URIs recorded. Each client is built exactly as AddGuardedHttpClients builds it (the
+    // pinned handler for the policy the name selects, behind the redirect handler), with a
+    // recording handler in front.
     private sealed class RefusingClients : IHttpClientFactory, IDisposable
     {
         private readonly ServiceProvider _provider;
-        private readonly IHttpClientFactory _inner;
         public ScriptedResolver Resolver { get; } = new([IPAddress.Loopback]);
         public List<string> Names { get; } = [];
+        public List<Uri> Requests { get; } = [];   // every request any client was asked to send
         public int Attempts => Resolver.Calls;
 
-        public RefusingClients()
-        {
-            _provider = EgressTestKit.Provider(Resolver, new ForwardingConnector(1));
-            _inner = _provider.GetRequiredService<IHttpClientFactory>();
-        }
+        public RefusingClients() => _provider = EgressTestKit.Provider(Resolver, new ForwardingConnector(1));
 
         public HttpClient CreateClient(string name)
         {
             lock (Names) Names.Add(name);
-            return _inner.CreateClient(name);
+            var policy = name.EndsWith(EgressClients.PrivateSuffix, StringComparison.Ordinal) ? EgressPolicy.Private : EgressPolicy.Public;
+            var pinned = GuardedHttpClients.CreatePinnedHandler(_provider, policy, insecure: name.Contains("insecure", StringComparison.Ordinal));
+            var redirect = new RejectRedirectHandler(_provider.GetRequiredService<IUrlGuard>()) { InnerHandler = pinned };
+            return new HttpClient(new Recording(Requests) { InnerHandler = redirect });
         }
 
         public void Dispose() => _provider.Dispose();
+
+        private sealed class Recording(List<Uri> requests) : DelegatingHandler
+        {
+            protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
+            {
+                lock (requests) requests.Add(request.RequestUri!);
+                return base.SendAsync(request, ct);
+            }
+        }
     }
 
     // Records names and answers 200 with a small JSON body (a token response where one is expected).
@@ -232,32 +243,80 @@ public class EgressRefusalHandlingAndPolicySelectionTests
                 new HttpRequestException("send failed", new EgressRefusedException("loopback")));
     }
 
-    // A refused token endpoint is not an expired grant: the server's status is left alone and the
-    // refusal reaches the caller (returning no token would send the MCP request without a bearer).
-    [Fact]
-    public async Task A_refused_mcp_token_endpoint_is_rethrown_and_does_not_mark_the_server()
+    // A refused token or metadata endpoint is not an expired grant. Fix round 2 (Codex #2, Gemini
+    // NEW-2): exercised through the authorization-code REFRESH path (expired access token, refresh
+    // token present), the real McpTokenService, McpOAuthService, McpConnectionFactory and McpClient,
+    // and real refusals. Before the fix, a refused discovery probe became "could not discover", the
+    // server was marked needs_authorization and the MCP request went out WITHOUT a bearer.
+    [Theory]
+    [InlineData(null)]                              // no token_url: discovery is refused
+    [InlineData("https://as.example.test/token")]   // token_url set: the token endpoint is refused
+    public async Task A_refused_oauth_endpoint_during_refresh_is_final_and_sends_no_mcp_request(string? tokenUrl)
     {
         var protector = new PlainProtector();
         await using var db = NewDb();
         var server = new McpServer
         {
             McpServerId = Guid.NewGuid(), Name = "srv", Url = "https://mcp.example.test/mcp", IsActive = true, Enabled = true,
-            AuthType = McpServer.AuthOAuthClientCredentials, Status = IntegrationEntity.StatusHealthy,
-            AuthConfigEncrypted = McpAuthConfigCodec.Encrypt(
-                new McpAuthConfig { ClientId = "cid", ClientSecret = "s", TokenUrl = "https://as.example.test/token" }, protector),
+            AuthType = McpServer.AuthOAuthAuthorizationCode, Status = IntegrationEntity.StatusHealthy,
+            AuthConfigEncrypted = McpAuthConfigCodec.Encrypt(new McpAuthConfig
+            {
+                ClientId = "cid", TokenUrl = tokenUrl,
+                AccessToken = "expired", RefreshToken = "refresh-token", ExpiresAt = DateTime.UtcNow.AddHours(-1),
+            }, protector),
         };
         db.McpServers.Add(server);
         await db.SaveChangesAsync();
         using var clients = new RefusingClients();
         var scopes = new ServiceCollection().AddSingleton(db).BuildServiceProvider().GetRequiredService<IServiceScopeFactory>();
-        var tokens = new McpTokenService(scopes, protector, new PermissiveGuard(), clients,
-            new McpOAuthService(clients, new PermissiveGuard(), NullLogger<McpOAuthService>.Instance), NullLogger<McpTokenService>.Instance);
+        var oauth = new McpOAuthService(clients, new PermissiveGuard(), NullLogger<McpOAuthService>.Instance);
+        var tokens = new McpTokenService(scopes, protector, new PermissiveGuard(), clients, oauth, NullLogger<McpTokenService>.Instance);
+        var connections = new McpConnectionFactory(protector, new PermissiveGuard(), tokens, db, NullLogger<McpConnectionFactory>.Instance);
+        var client = new McpClient(connections, clients, NullLoggerFactory.Instance, TimeSpan.FromSeconds(20));
 
-        var error = await Record.ExceptionAsync(() => tokens.GetValidAccessTokenAsync(server, default));
+        var error = await Record.ExceptionAsync(() => client.ListToolsAsync(server, default));
 
         Assert.NotNull(EgressRefusedException.Find(error));
-        Assert.Equal(1, clients.Attempts);
+        Assert.Equal(1, clients.Attempts);                                        // one probe or one token request, no retries
+        Assert.DoesNotContain(clients.Requests, u => u.AbsolutePath == "/mcp");   // the MCP request was never sent
         Assert.Equal(IntegrationEntity.StatusHealthy, (await db.McpServers.AsNoTracking().SingleAsync()).Status);
+        Assert.DoesNotContain("example.test", error!.Message);
+    }
+
+    // The MCP step and chat tool see that refusal as final too.
+    [Fact]
+    public async Task A_refused_discovery_reaches_the_mcp_step_as_final()
+    {
+        var protector = new PlainProtector();
+        await using var db = NewDb();
+        var serverId = Guid.NewGuid();
+        db.McpTools.Add(new McpTool { McpToolId = Guid.NewGuid(), McpServerId = serverId, Name = "t", Enabled = true, IsActive = true, InputSchemaJson = "{}" });
+        db.McpServers.Add(new McpServer
+        {
+            McpServerId = serverId, Name = "srv", Url = "https://mcp.example.test/mcp", IsActive = true, Enabled = true,
+            AuthType = McpServer.AuthOAuthAuthorizationCode, Status = IntegrationEntity.StatusHealthy,
+            AuthConfigEncrypted = McpAuthConfigCodec.Encrypt(new McpAuthConfig
+            {
+                ClientId = "cid", AccessToken = "expired", RefreshToken = "r", ExpiresAt = DateTime.UtcNow.AddHours(-1),
+            }, protector),
+        });
+        await db.SaveChangesAsync();
+        using var clients = new RefusingClients();
+        var services = new ServiceCollection().AddSingleton(db).BuildServiceProvider();
+        var oauth = new McpOAuthService(clients, new PermissiveGuard(), NullLogger<McpOAuthService>.Instance);
+        var tokens = new McpTokenService(services.GetRequiredService<IServiceScopeFactory>(), protector, new PermissiveGuard(), clients, oauth,
+            NullLogger<McpTokenService>.Instance);
+        var connections = new McpConnectionFactory(protector, new PermissiveGuard(), tokens, db, NullLogger<McpConnectionFactory>.Instance);
+        var mcp = new McpServerService(db, new McpClient(connections, clients, NullLoggerFactory.Instance), NullLogger<McpServerService>.Instance);
+
+        var step = await new McpCallSnippetHandler(db, mcp).ExecuteAsync(
+            Mapping.Request(Snippet.TypeMcpCall, new { server = "srv", tool = "t" }), default);
+
+        Assert.False(step.Success);
+        Assert.Equal(EgressRefusedException.Code, step.ErrorCode);
+        Assert.False(step.Retryable);
+        Assert.Equal(1, clients.Attempts);
+        Assert.DoesNotContain(clients.Requests, u => u.AbsolutePath == "/mcp");
     }
 
     [Fact]

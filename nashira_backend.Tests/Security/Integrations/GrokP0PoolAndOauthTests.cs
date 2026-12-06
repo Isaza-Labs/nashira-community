@@ -144,10 +144,13 @@ public class GrokP0PoolAndOauthTests
         var oauth = OAuth(provider);
         var server = Server(listener.Port, allowPrivate: true);
 
-        var error = await Assert.ThrowsAsync<InvalidOperationException>(
-            () => oauth.ResolveMetadataAsync(server, new McpAuthConfig()));
+        // Fix round 2 (brief item 2): the refusal now propagates from the first probe instead of
+        // being turned into "could not discover" after three; it carries no host name.
+        var error = await Record.ExceptionAsync(() => oauth.ResolveMetadataAsync(server, new McpAuthConfig()));
 
-        Assert.Contains("could not discover", error.Message);
+        var refusal = EgressTestKit.FindRefusal(error);
+        Assert.NotNull(refusal);
+        Assert.DoesNotContain(new Uri(server.Url).Host, error!.ToString());
         Assert.Empty(connector.Requested);
         Assert.Equal(0, listener.Connections);
     }

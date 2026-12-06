@@ -248,6 +248,17 @@ public sealed class McpOAuthService : IMcpOAuthService
             // its final address (or token_url set by hand), so the refusal reaches the caller.
             throw;
         }
+        catch (Exception ex) when (EgressRefusedException.Find(ex) is { } refused)
+        {
+            // Fix round 2: the egress policy refused the probe's address. That is not "no metadata here"
+            // either: the same refusal would meet every other probe and every retry. It reaches the
+            // caller after this one probe, as the refusal itself (fixed text, no host), so the token
+            // service treats it as final instead of marking the server needs_authorization and the
+            // MCP request going out without a bearer.
+            _logger.LogWarning("mcp.oauth.discovery_egress_refused server={Server} reason={Reason}", server.McpServerId, refused.Reason);
+            System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(refused).Throw();
+            throw; // unreachable
+        }
         catch (Exception ex) when (ex is not OperationCanceledException || !ct.IsCancellationRequested)
         {
             _logger.LogDebug("mcp.oauth.discovery_probe_failed url={Url} err={Err}", url, ex.Message);

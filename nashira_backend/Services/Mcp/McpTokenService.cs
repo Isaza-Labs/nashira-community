@@ -154,7 +154,9 @@ public sealed class McpTokenService : IMcpTokenService
             // refusal goes to the caller (returning null would send the MCP request without a bearer).
             _logger.LogWarning(
                 "mcp.oauth.token_egress_refused server={Server} reason={Reason}", server.McpServerId, refused.Reason);
-            throw;
+            // The refusal itself goes up (fixed text): the transport exception around it names the host.
+            System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(refused).Throw();
+            throw; // unreachable
         }
         catch (Exception ex)
         {
