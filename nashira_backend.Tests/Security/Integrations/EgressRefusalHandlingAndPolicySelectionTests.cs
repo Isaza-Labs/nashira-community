@@ -177,6 +177,69 @@ public class EgressRefusalHandlingAndPolicySelectionTests
         Assert.Equal(1, clients.Attempts);
     }
 
+    // Fix round 2 (Gemini NEW-7): a refusal at the AUTH stage (the integration's OAuth token request,
+    // before the API is called) is final too, in the REST executor and in integration actions.
+    private sealed class RefusingAuth : IIntegrationAuthApplier
+    {
+        public int Calls;
+        public Task ApplyAsync(HttpRequestMessage request, IntegrationEntity integration, CancellationToken ct)
+        {
+            Calls++;
+            throw new HttpRequestException("token request failed (token-host.example.test:443)", new EgressRefusedException("loopback"));
+        }
+    }
+
+    [Fact]
+    public async Task An_auth_stage_refusal_in_the_rest_executor_is_final()
+    {
+        await using var db = NewDb();
+        var integrationId = Guid.NewGuid();
+        db.Integrations.Add(new IntegrationEntity
+        {
+            IntegrationId = integrationId, Name = "example-api", Slug = "example-api", Type = "generic",
+            BaseUrl = "https://api.example.test", IsActive = true, Enabled = true,
+        });
+        db.AiApiSpecs.Add(new AiApiSpec
+        {
+            AiApiSpecId = Guid.NewGuid(), Api = "example-api", Content = "openapi: 3.0.0", OperationCount = 1,
+            BaseUrl = null, IntegrationId = integrationId, AuthType = "none", IsActive = true,
+        });
+        await db.SaveChangesAsync();
+        using var clients = new RefusingClients();
+        var auth = new RefusingAuth();
+        var executor = new RestOperationExecutor(db, new Mapping.OneOperationIndex(), new Mapping.PassthroughSecrets(),
+            new Mapping.AllowAllGuard(), new HardeningTestUser(), clients, auth, new ConfigurationBuilder().Build(),
+            NullLogger<RestOperationExecutor>.Instance);
+
+        var empty = JsonSerializer.SerializeToElement(new { });
+        var result = await executor.ExecuteAsync("get_status", empty, empty, default, CancellationToken.None);
+
+        Assert.Equal(EgressRefusedException.Code, result.ErrorCode);
+        Assert.DoesNotContain("token-host", result.Error);
+        Assert.Equal(1, auth.Calls);
+        Assert.Equal(0, clients.Attempts); // the API was never called
+    }
+
+    [Fact]
+    public async Task An_auth_stage_refusal_in_an_integration_action_is_final()
+    {
+        var (db, _) = await IntegrationWithAction(allowPrivate: false);
+        await using var _db = db;
+        using var clients = new RefusingClients();
+        var auth = new RefusingAuth();
+        var handler = new IntegrationActionSnippetHandler(
+            db, auth, new Mapping.PassthroughSecrets(), new Mapping.AllowAllGuard(), clients,
+            NullLogger<IntegrationActionSnippetHandler>.Instance);
+
+        var result = await handler.ExecuteAsync(
+            Mapping.Request(Snippet.TypeIntegrationAction, new { integration = "example-api", action = "get_status" }), default);
+
+        AssertFinal(result);
+        Assert.DoesNotContain("token-host", result.Error);
+        Assert.Equal(1, auth.Calls);
+        Assert.Equal(0, clients.Attempts);
+    }
+
     [Fact]
     public async Task A_notification_refusal_is_one_attempt_not_three()
     {

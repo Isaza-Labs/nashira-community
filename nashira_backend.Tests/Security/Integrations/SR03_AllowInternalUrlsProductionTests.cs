@@ -86,6 +86,9 @@ public class SR03_AllowInternalUrlsProductionTests
     [InlineData("http://user:secret@backend:8080")]
     [InlineData("http://backend:8080/?x=1")]
     [InlineData("http://backend:8080/#frag")]
+    [InlineData("/api")]   // fix round 2 (Gemini NEW-4): used to fall back silently to the default
+    [InlineData("/")]
+    [InlineData("/api/")]
     public void A_bad_self_base_url_refuses_to_boot_in_every_environment(string value)
     {
         foreach (var environment in new[] { "Development", "Staging", "Production" })

@@ -442,10 +442,13 @@ public sealed class RestOperationExecutor : IRestOperationExecutor
     // exists for installs where the backend is only reachable through a proxy.
     internal static string ResolveSelfBaseUrl(IConfiguration config)
     {
+        // Only an UNSET value takes the default. A configured value that strips to nothing ("/api",
+        // "/") is returned as it is, so the boot check (EgressStartupCheck) refuses it instead of the
+        // backend silently calling the default address (fix round 2, Gemini NEW-4).
         var configured = config[SelfBaseUrlKey]?.Trim();
-        var value = StripTrailingApiSegment(
-            string.IsNullOrWhiteSpace(configured) ? DefaultSelfBaseUrl : configured);
-        return value.Length > 0 ? value : DefaultSelfBaseUrl;
+        return string.IsNullOrWhiteSpace(configured)
+            ? StripTrailingApiSegment(DefaultSelfBaseUrl)
+            : StripTrailingApiSegment(configured);
     }
 
     // The shipped na_* documents carry absolute paths that already begin with /api —

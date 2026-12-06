@@ -30,6 +30,8 @@ public class PrivateNetworkMigrationReportTests
     {
         var db = NewDb();
         var integrationId = Guid.NewGuid();
+        var deletedIntegrationId = Guid.NewGuid();
+        db.Integrations.Add(new Integration { IntegrationId = deletedIntegrationId, Name = "old", Slug = "old", Type = "rest", AllowPrivateNetwork = false, IsActive = false });
         db.Integrations.Add(new Integration { IntegrationId = integrationId, Name = "netbox", Slug = "netbox", Type = "rest", AllowPrivateNetwork = true, IsActive = true });
         db.Integrations.Add(new Integration { IntegrationId = Guid.NewGuid(), Name = "public-api", Slug = "public-api", Type = "rest", AllowPrivateNetwork = false, IsActive = true });
         db.McpServers.Add(new McpServer { McpServerId = Guid.NewGuid(), Name = "onprem-mcp", Url = "https://mcp.example.test", AllowPrivateNetwork = true, IsActive = true });
@@ -40,6 +42,7 @@ public class PrivateNetworkMigrationReportTests
             Spec("linked", true, null, integrationId),
             Spec("builtin", true, null),
             Spec("orphaned", true, null, Guid.NewGuid()),  // linked to an integration that no longer exists
+            Spec("unlinked-by-delete", true, null, deletedIntegrationId),  // linked to a soft-deleted integration
             Spec("closed", false, "https://api.example.test", explicitChoice: true));
         await db.SaveChangesAsync();
         db.ChangeTracker.Clear();
@@ -60,6 +63,7 @@ public class PrivateNetworkMigrationReportTests
         Assert.Equal(("ai_api_spec", PrivateNetworkMigrationReport.OriginInheritsIntegration), byName["linked"]);
         Assert.Equal(("ai_api_spec", PrivateNetworkMigrationReport.OriginSelfCall), byName["builtin"]);
         Assert.Equal(("ai_api_spec", PrivateNetworkMigrationReport.OriginSelfCall), byName["orphaned"]);
+        Assert.Equal(("ai_api_spec", PrivateNetworkMigrationReport.OriginSelfCall), byName["unlinked-by-delete"]); // Gemini NEW-7
         Assert.Equal(("integration", PrivateNetworkMigrationReport.OriginExplicit), byName["netbox"]);
         Assert.Equal(("mcp_server", PrivateNetworkMigrationReport.OriginExplicit), byName["onprem-mcp"]);
         Assert.DoesNotContain("closed", byName.Keys);      // AllowPrivateNetwork=false
