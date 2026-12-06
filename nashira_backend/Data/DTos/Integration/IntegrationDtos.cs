@@ -131,6 +131,8 @@ public class IntegrationHealthResponse
     [JsonPropertyName("status_code")] public int? StatusCode { get; set; }
     [JsonPropertyName("elapsed_ms")] public int ElapsedMs { get; set; }
     [JsonPropertyName("error")] public string? Error { get; set; }
+    // egress_refused / redirect_refused when the probe was refused by policy; null otherwise.
+    [JsonPropertyName("error_code")] public string? ErrorCode { get; set; }
 }
 
 public class ActionSyncResponse

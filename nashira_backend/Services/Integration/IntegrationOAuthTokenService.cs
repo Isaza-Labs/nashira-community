@@ -42,7 +42,8 @@ public sealed class IntegrationOAuthTokenService : IIntegrationOAuthTokenService
     // Renew this far before the reported expiry, so a token cannot expire in flight
     // between the check and the upstream receiving it.
     private static readonly TimeSpan ExpiryMargin = TimeSpan.FromSeconds(60);
-    private static readonly TimeSpan RequestTimeout = TimeSpan.FromSeconds(15);
+    // Per-request budget (settable by tests only).
+    internal TimeSpan RequestTimeout { get; init; } = TimeSpan.FromSeconds(15);
 
     // Where a cached token came from. Only Literal is served without an admin check;
     // an entry whose origin is not positively known is treated as secret-derived.
@@ -303,7 +304,7 @@ public sealed class IntegrationOAuthTokenService : IIntegrationOAuthTokenService
         using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
         cts.CancelAfter(RequestTimeout);
 
-        using var response = await client.SendAsync(request, cts.Token);
+        using var response = await client.SendGuardedAsync(request, cts.Token, ct);
         var body = await response.Content.ReadAsStringAsync(cts.Token);
         return ((int)response.StatusCode, body);
     }

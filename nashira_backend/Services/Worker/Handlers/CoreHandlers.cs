@@ -477,7 +477,7 @@ public sealed class RestCallSnippetHandler : ISnippetHandler
 
         try
         {
-            using var response = await client.SendAsync(message, cts.Token);
+            using var response = await client.SendGuardedAsync(message, cts.Token, ct);
             var raw = await response.Content.ReadAsStringAsync(cts.Token);
             var code = (int)response.StatusCode;
             var ok = code is >= 200 and < 400;

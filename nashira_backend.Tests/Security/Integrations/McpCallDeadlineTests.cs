@@ -8,6 +8,7 @@ using System.Text.Json.Nodes;
 using Microsoft.Extensions.Logging.Abstractions;
 using nashira_backend.Data.Models;
 using nashira_backend.Services.Mcp;
+using nashira_backend.Services.Net;
 
 namespace nashira_backend.Tests.Security.Integrations;
 
@@ -118,8 +119,10 @@ public class McpCallDeadlineTests
 
     // A REDIRECT during OAuth discovery, whose target's lookup never
     // returns. The redirect handler judges the target with the real UrlGuard; that judgement must
-    // run under the call's token, so the call ends at its deadline (not by the watchdog). Everything
-    // on the way is real: token service, OAuth service, connection factory, redirect handler.
+    // run under the call's token, so the call ends at its deadline (not by the watchdog). The
+    // caller's own token is still live, so the cut-off check is reported as what it is: a refused
+    // redirect whose target was not checked (final), not a timeout. Everything on the way is real:
+    // token service, OAuth service, connection factory, redirect handler.
     [Fact]
     public async Task A_redirect_during_oauth_discovery_with_a_hanging_target_lookup_is_cut_off_by_the_call_deadline()
     {
@@ -160,7 +163,8 @@ public class McpCallDeadlineTests
                 () => client.CallToolAsync(server, "tool", JsonSerializer.SerializeToElement(new { }), CancellationToken.None),
                 "OAuth discovery redirect validation");
 
-            Assert.IsAssignableFrom<OperationCanceledException>(error);
+            var refused = Assert.IsType<RedirectRefusedException>(error);
+            Assert.Equal(RedirectRefusalReason.TargetNotChecked, refused.Reason);
             Assert.Equal(1, redirects.Requests); // the discovery probe was sent and redirected; nothing else
         }
         finally

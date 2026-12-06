@@ -594,7 +594,7 @@ public class GuardDenialAndRefusalTextTests
         var server = OAuthServer(new McpAuthConfig());
         var oauth = new McpOAuthService(new HandlerClients(new FailingTokenTransport()), new PermissiveGuard(), NullLogger<McpOAuthService>.Instance);
 
-        var error = await Assert.ThrowsAsync<InvalidOperationException>(() => oauth.RefreshAsync(
+        var error = await Assert.ThrowsAsync<McpOAuthFailedException>(() => oauth.RefreshAsync(
             server, new McpOAuthMetadata(null, "https://as.example.test/token", null, []), new McpAuthConfig { ClientId = "cid" }, "r", default));
 
         Assert.Equal("token endpoint returned HTTP 400, error=invalid_grant", error.Message);

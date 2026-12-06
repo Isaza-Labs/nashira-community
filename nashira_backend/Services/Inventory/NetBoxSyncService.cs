@@ -95,7 +95,7 @@ public sealed class NetBoxSyncService : INetBoxSyncService
             HttpResponseMessage resp;
             try
             {
-                resp = await client.SendAsync(req, ct);
+                resp = await client.SendGuardedAsync(req, ct, ct);
             }
             catch (RedirectRefusedException ex)
             {

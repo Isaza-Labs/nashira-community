@@ -86,7 +86,7 @@ public sealed class McpOAuthService : IMcpOAuthService
         }
 
         var discovered = await DiscoverAsync(server, ct)
-            ?? throw new InvalidOperationException(
+            ?? throw new McpOAuthFailedException(
                 "could not discover the OAuth authorization server; set token_url (and authorization_endpoint) manually.");
         return discovered;
     }
@@ -140,15 +140,16 @@ public sealed class McpOAuthService : IMcpOAuthService
         var http = ClientFor(server);
         using var cts = Budget(ct);
         using var content = new StringContent(payload, Encoding.UTF8, "application/json");
-        using var resp = await SendFinalOnRedirectAsync(t => http.PostAsync(registrationEndpoint, content, t), cts, ct);
+        using var req = new HttpRequestMessage(HttpMethod.Post, registrationEndpoint) { Content = content };
+        using var resp = await http.SendGuardedAsync(req, cts.Token, ct);
         var body = await resp.Content.ReadAsStringAsync(cts.Token);
         if (!resp.IsSuccessStatusCode)
-            throw new InvalidOperationException($"dynamic client registration failed (HTTP {(int)resp.StatusCode}{OAuthErrorSuffix(body)})");
+            throw new McpOAuthFailedException($"dynamic client registration failed (HTTP {(int)resp.StatusCode}{OAuthErrorSuffix(body)})");
 
         using var doc = JsonDocument.Parse(body);
         var clientId = GetStr(doc.RootElement, "client_id");
         if (string.IsNullOrEmpty(clientId))
-            throw new InvalidOperationException("registration response had no client_id.");
+            throw new McpOAuthFailedException("registration response had no client_id.");
         return (clientId!, GetStr(doc.RootElement, "client_secret"));
     }
 
@@ -198,19 +199,20 @@ public sealed class McpOAuthService : IMcpOAuthService
         var http = ClientFor(server);
         using var cts = Budget(ct);
         using var content = new FormUrlEncodedContent(form);
-        using var resp = await SendFinalOnRedirectAsync(t => http.PostAsync(tokenEndpoint, content, t), cts, ct);
+        using var req = new HttpRequestMessage(HttpMethod.Post, tokenEndpoint) { Content = content };
+        using var resp = await http.SendGuardedAsync(req, cts.Token, ct);
         var body = await resp.Content.ReadAsStringAsync(cts.Token);
         if (!resp.IsSuccessStatusCode)
         {
             _logger.LogWarning("mcp.oauth.token_failed server={Server} status={Status}", server.McpServerId, (int)resp.StatusCode);
-            throw new InvalidOperationException($"token endpoint returned HTTP {(int)resp.StatusCode}{OAuthErrorSuffix(body)}");
+            throw new McpOAuthFailedException($"token endpoint returned HTTP {(int)resp.StatusCode}{OAuthErrorSuffix(body)}");
         }
 
         using var doc = JsonDocument.Parse(body);
         var root = doc.RootElement;
         var accessToken = GetStr(root, "access_token");
         if (string.IsNullOrEmpty(accessToken))
-            throw new InvalidOperationException("token endpoint response had no access_token.");
+            throw new McpOAuthFailedException("token endpoint response had no access_token.");
 
         DateTime? expiresAt = root.TryGetProperty("expires_in", out var ei) && ei.TryGetInt32(out var secs)
             ? DateTime.UtcNow.AddSeconds(secs)
@@ -222,23 +224,6 @@ public sealed class McpOAuthService : IMcpOAuthService
 
     private HttpClient ClientFor(McpServer server)
         => _httpFactory.CreateClient(McpHttpClients.For(server.TlsSkipVerify, server.AllowPrivateNetwork));
-
-    // Sends under the request-local budget. When the budget runs out while a redirect's target is being
-    // checked and the caller's own token is still live, the outcome is a final redirect refusal, not a
-    // timeout: retrying would meet the same redirect, and the token service must not treat it as a
-    // transient failure (which would send the MCP request without a bearer).
-    private static async Task<HttpResponseMessage> SendFinalOnRedirectAsync(
-        Func<CancellationToken, Task<HttpResponseMessage>> send, CancellationTokenSource budget, CancellationToken ct)
-    {
-        try
-        {
-            return await send(budget.Token);
-        }
-        catch (OperationCanceledException ex) when (RedirectRefusedException.FromInterruptedCheck(ex, ct) is { } refused)
-        {
-            throw refused;
-        }
-    }
 
     private CancellationTokenSource Budget(CancellationToken ct)
     {
@@ -254,7 +239,8 @@ public sealed class McpOAuthService : IMcpOAuthService
             await _urlGuard.EnsureAllowedAsync(url, server.AllowPrivateNetwork, ct);
             var http = ClientFor(server);
             using var cts = Budget(ct);
-            using var resp = await SendFinalOnRedirectAsync(t => http.GetAsync(url, t), cts, ct);
+            using var req = new HttpRequestMessage(HttpMethod.Get, url);
+            using var resp = await http.SendGuardedAsync(req, cts.Token, ct);
             if (!resp.IsSuccessStatusCode) return null;
             var body = await resp.Content.ReadAsStringAsync(cts.Token);
             using var doc = JsonDocument.Parse(body);
@@ -336,3 +322,11 @@ public sealed class McpOAuthService : IMcpOAuthService
         return list.Count > 0 ? list : null;
     }
 }
+
+/// <summary>
+/// An OAuth step failed for a reason this service states in its own words: an HTTP status, a
+/// standard OAuth error code, a missing field, or that discovery found nothing. The message never
+/// carries a URL or remote text, so it may be shown to the admin as it is. Every other failure
+/// (transport, parsing) is reported by its caller with fixed text.
+/// </summary>
+public sealed class McpOAuthFailedException(string message) : InvalidOperationException(message);

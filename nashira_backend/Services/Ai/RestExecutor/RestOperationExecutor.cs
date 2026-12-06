@@ -63,7 +63,8 @@ public interface IRestOperationExecutor
 // caller's own session bearer.
 public sealed class RestOperationExecutor : IRestOperationExecutor
 {
-    private static readonly TimeSpan RequestTimeout = TimeSpan.FromSeconds(15);
+    // Per-request budget (settable by tests only).
+    internal TimeSpan RequestTimeout { get; init; } = TimeSpan.FromSeconds(15);
 
     internal const string SelfBaseUrlKey = "Ai:SelfBaseUrl";
 
@@ -261,16 +262,16 @@ public sealed class RestOperationExecutor : IRestOperationExecutor
             ? (verifySsl ? EgressClients.RestSelf : EgressClients.RestSelfInsecure)
             : EgressClients.Name(verifySsl ? "rest_call" : "rest_call_insecure", allowPrivate));
 
-        var host = string.Empty;
-        try { host = new Uri(fullUrl).Host; } catch { /* best effort */ }
+        // The executor's log lines carry the operation id and fixed fields, not the request's host:
+        // a host logged here would also stand next to a connect-time refusal of that host.
         var sw = System.Diagnostics.Stopwatch.StartNew();
         _logger.LogInformation(
-            "rest.executor.begin operation_id={OperationId} method={Method} host={Host} self_call={SelfCall}",
-            operationId, op.Method, host, isSelfCall);
+            "rest.executor.begin operation_id={OperationId} method={Method} self_call={SelfCall}",
+            operationId, op.Method, isSelfCall);
 
         try
         {
-            using var resp = await client.SendAsync(msg, cts.Token);
+            using var resp = await client.SendGuardedAsync(msg, cts.Token, ct);
             var raw = await resp.Content.ReadAsStringAsync(cts.Token);
 
             var headers = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
@@ -294,8 +295,8 @@ public sealed class RestOperationExecutor : IRestOperationExecutor
                     + "unrecognised scheme looks like, not a bad secret — check the integration's auth method "
                     + "rather than the token. NetBox and other Django REST Framework APIs require 'Token'.";
                 _logger.LogWarning(
-                    "rest.executor.auth_scheme_suspect operation_id={OperationId} host={Host} status={Status} scheme={Scheme}",
-                    operationId, host, (int)resp.StatusCode, msg.Headers.Authorization!.Scheme);
+                    "rest.executor.auth_scheme_suspect operation_id={OperationId} status={Status} scheme={Scheme}",
+                    operationId, (int)resp.StatusCode, msg.Headers.Authorization!.Scheme);
             }
 
             return new RestExecutionResult
@@ -329,7 +330,8 @@ public sealed class RestOperationExecutor : IRestOperationExecutor
         }
         catch (HttpRequestException ex)
         {
-            _logger.LogError(ex, "rest.executor.http_error operation_id={OperationId} host={Host}", operationId, host);
+            // The exception's message names host:port, so only its type is logged.
+            _logger.LogError("rest.executor.http_error operation_id={OperationId} error={Error}", operationId, ex.GetType().Name);
             return Fail($"http error: {ex.Message}");
         }
     }

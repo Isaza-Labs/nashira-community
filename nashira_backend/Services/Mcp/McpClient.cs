@@ -6,6 +6,8 @@ using ModelContextProtocol.Client;
 using ModelContextProtocol.Protocol;
 using SdkClient = ModelContextProtocol.Client.McpClient;
 
+using nashira_backend.Services.Net;
+
 namespace nashira_backend.Services.Mcp;
 
 public interface IMcpClient
@@ -88,7 +90,13 @@ public sealed class McpClient : IMcpClient
             return Normalize(result);
         }, ct);
 
-    private async Task<T> WithClientAsync<T>(
+    // The call deadline and the operation timeout are budgets shorter than the caller's: a redirect
+    // whose target check they cut off is a final refusal (GuardedSend), not a timeout.
+    private Task<T> WithClientAsync<T>(
+        McpServer server, Func<SdkClient, CancellationToken, Task<T>> op, CancellationToken ct) =>
+        GuardedSend.FinalOnInterruptedRedirectAsync(() => WithClientCoreAsync(server, op, ct), ct);
+
+    private async Task<T> WithClientCoreAsync<T>(
         McpServer server, Func<SdkClient, CancellationToken, Task<T>> op, CancellationToken ct)
     {
         // One deadline over the whole call, started before the connection is built.

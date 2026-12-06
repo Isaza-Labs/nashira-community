@@ -208,6 +208,7 @@ public class NotificationChannelController : ControllerBase
             success = result.Success,
             status_code = result.StatusCode,
             error = result.Error,
+            error_code = result.ErrorCode,
             attempts = result.Attempts,
             elapsed_ms = result.ElapsedMs,
         });
@@ -225,6 +226,7 @@ public class NotificationChannelController : ControllerBase
         {
             status = result.Success ? "healthy" : "unreachable",
             error = result.Error,
+            error_code = result.ErrorCode,
             elapsed_ms = result.ElapsedMs,
         });
     }

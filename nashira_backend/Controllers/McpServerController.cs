@@ -265,7 +265,7 @@ public class McpServerController : ControllerBase
         var r = await _service.CheckAsync(id, ct);
         return new McpHealthResponse
         {
-            Status = r.Status, ElapsedMs = r.ElapsedMs, Error = r.Error, ToolCount = r.ToolCount,
+            Status = r.Status, ElapsedMs = r.ElapsedMs, Error = r.Error, ToolCount = r.ToolCount, ErrorCode = r.ErrorCode,
         };
     }
 

@@ -156,7 +156,8 @@ public sealed class GitHubService : IGitHubService
         HttpResponseMessage response;
         try
         {
-            response = await client.SendAsync(request, ct);
+            // The client's own timeout is the budget here, so the caller's token is the same token.
+            response = await client.SendGuardedAsync(request, ct, ct);
         }
         catch (RedirectRefusedException ex)
         {

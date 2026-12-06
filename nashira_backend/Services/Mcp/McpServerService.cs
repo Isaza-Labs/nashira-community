@@ -18,7 +18,8 @@ public interface IMcpServerService
 }
 
 // Health shape shared with integrations, so the UI renders one status widget.
-public sealed record IntegrationHealthLike(string Status, int ElapsedMs, string? Error, int ToolCount);
+// ErrorCode is egress_refused or redirect_refused for a refusal by policy, and null otherwise.
+public sealed record IntegrationHealthLike(string Status, int ElapsedMs, string? Error, int ToolCount, string? ErrorCode = null);
 
 public sealed class McpServerService : IMcpServerService
 {
@@ -56,6 +57,16 @@ public sealed class McpServerService : IMcpServerService
             _logger.LogWarning("mcp.sync.egress_refused server={Server} reason={Reason}", server.McpServerId, refused.Reason);
             await MarkAsync(server, IntegrationEntity.StatusUnreachable, refused.PublicMessage, ct);
             throw new ValidationException($"could not list tools on '{server.Name}': {refused.PublicMessage}", EgressRefusedException.Code);
+        }
+        catch (Exception ex) when (RedirectRefusedException.Search(ex).Refusal is { } redirect)
+        {
+            // A refused redirect (including one whose target check ran out of time) is final and
+            // stored as the refusal's fixed text with its code.
+            _logger.LogWarning("mcp.sync.redirect_refused server={Server} status={Status} reason={Reason}",
+                server.McpServerId, redirect.StatusCode, redirect.Reason);
+            var text = RedirectText(redirect);
+            await MarkAsync(server, IntegrationEntity.StatusUnreachable, text, ct);
+            throw new ValidationException($"could not list tools on '{server.Name}': {text}", RedirectRefusedException.Code);
         }
         catch (Exception ex)
         {
@@ -162,7 +173,18 @@ public sealed class McpServerService : IMcpServerService
             _logger.LogWarning("mcp.check.egress_refused server={Server} reason={Reason}", server.McpServerId, refused.Reason);
             await MarkAsync(server, IntegrationEntity.StatusUnreachable, refused.PublicMessage, ct);
             return new IntegrationHealthLike(
-                IntegrationEntity.StatusUnreachable, (int)sw.ElapsedMilliseconds, refused.PublicMessage, 0);
+                IntegrationEntity.StatusUnreachable, (int)sw.ElapsedMilliseconds, refused.PublicMessage, 0,
+                EgressRefusedException.Code);
+        }
+        catch (Exception ex) when (RedirectRefusedException.Search(ex).Refusal is { } redirect)
+        {
+            sw.Stop();
+            _logger.LogWarning("mcp.check.redirect_refused server={Server} status={Status} reason={Reason}",
+                server.McpServerId, redirect.StatusCode, redirect.Reason);
+            var text = RedirectText(redirect);
+            await MarkAsync(server, IntegrationEntity.StatusUnreachable, text, ct);
+            return new IntegrationHealthLike(
+                IntegrationEntity.StatusUnreachable, (int)sw.ElapsedMilliseconds, text, 0, RedirectRefusedException.Code);
         }
         catch (Exception ex)
         {
@@ -172,6 +194,9 @@ public sealed class McpServerService : IMcpServerService
                 IntegrationEntity.StatusUnreachable, (int)sw.ElapsedMilliseconds, ex.Message, 0);
         }
     }
+
+    private static string RedirectText(RedirectRefusedException redirect) =>
+        $"{redirect.Message} (the server answered HTTP {redirect.StatusCode})";
 
     public async Task<McpCallResult> CallAsync(
         Guid serverId, string toolName, JsonElement arguments, CancellationToken ct)

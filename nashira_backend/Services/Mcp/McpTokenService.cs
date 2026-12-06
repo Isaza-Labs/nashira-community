@@ -24,7 +24,8 @@ public interface IMcpTokenService
 public sealed class McpTokenService : IMcpTokenService
 {
     private static readonly TimeSpan ExpiryMargin = TimeSpan.FromSeconds(60);
-    private static readonly TimeSpan RequestTimeout = TimeSpan.FromSeconds(15);
+    // Per-request budget (settable by tests only).
+    internal TimeSpan RequestTimeout { get; init; } = TimeSpan.FromSeconds(15);
 
     // One grant in flight per server; a burst of tool calls on an expired token
     // would otherwise fire N identical grants.
@@ -222,7 +223,7 @@ public sealed class McpTokenService : IMcpTokenService
 
         var client = _httpFactory.CreateClient(McpHttpClients.For(server.TlsSkipVerify, server.AllowPrivateNetwork));
 
-        using var response = await client.SendAsync(request, cts.Token);
+        using var response = await client.SendGuardedAsync(request, cts.Token, ct);
         var body = await response.Content.ReadAsStringAsync(cts.Token);
         if (!response.IsSuccessStatusCode)
         {

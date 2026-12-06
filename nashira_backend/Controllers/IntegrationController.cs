@@ -390,6 +390,7 @@ public class IntegrationController : ControllerBase
             StatusCode = result.StatusCode,
             ElapsedMs = result.ElapsedMs,
             Error = result.Error,
+            ErrorCode = result.ErrorCode,
         };
     }
 

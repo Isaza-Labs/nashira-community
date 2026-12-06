@@ -58,7 +58,7 @@ public class RefusalLogContentTests
         var oauth = new McpOAuthService(new FailingProbes(), new PermissiveGuard(), log);
         var server = new McpServer { McpServerId = Guid.NewGuid(), Name = "srv", Url = "https://probe-host.example.test/mcp" };
 
-        await Assert.ThrowsAsync<InvalidOperationException>(() => oauth.ResolveMetadataAsync(server, new McpAuthConfig(), default));
+        await Assert.ThrowsAsync<McpOAuthFailedException>(() => oauth.ResolveMetadataAsync(server, new McpAuthConfig(), default));
 
         Assert.Contains("mcp.oauth.discovery_probe_failed", log.Text);
         Assert.Contains(server.McpServerId.ToString(), log.Text);
@@ -79,5 +79,36 @@ public class RefusalLogContentTests
         Assert.Equal(RedirectRefusedException.Code, result.ErrorCode);
         var line = Assert.Single(log.Text.Split('\n'), l => l.Contains("rest.executor.redirect_refused"));
         Assert.DoesNotContain("203.0.113.20", line);
+    }
+
+    // Every line the REST executor logs for one operation, including the begin and error lines,
+    // carries the operation id and fixed fields, never the request's host.
+    private sealed class FailingTransport(Exception error) : IHttpClientFactory
+    {
+        public HttpClient CreateClient(string name) => new(new Fails(error));
+        private sealed class Fails(Exception error) : HttpMessageHandler
+        {
+            protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct) => throw error;
+        }
+    }
+
+    [Theory]
+    [InlineData(true)]  // the pinned transport refused the address
+    [InlineData(false)] // an ordinary transport error that names host:port
+    public async Task The_rest_executor_logs_no_host_on_any_line(bool refused)
+    {
+        using var db = Mapping.NewDb();
+        var log = new RedirectTargetRefusalTests.CapturingLogger<RestOperationExecutor>();
+        Exception error = refused
+            ? new HttpRequestException("Connection refused (203.0.113.20:443)", new EgressRefusedException("loopback"))
+            : new HttpRequestException("Connection refused (203.0.113.20:443)");
+        var executor = await Mapping.NewExecutorAsync(db, new FailingTransport(error), log);
+
+        var empty = JsonSerializer.SerializeToElement(new { });
+        await executor.ExecuteAsync("get_status", empty, empty, default, CancellationToken.None);
+
+        Assert.Contains("rest.executor.begin", log.Text);
+        Assert.Contains(refused ? "rest.executor.egress_refused" : "rest.executor.http_error", log.Text);
+        Assert.DoesNotContain("203.0.113.20", log.Text);
     }
 }

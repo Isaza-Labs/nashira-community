@@ -10,7 +10,8 @@ using IntegrationEntity = nashira_backend.Data.Models.Integration;
 
 namespace nashira_backend.Services.Notifications;
 
-public sealed record NotificationResult(bool Success, int? StatusCode, string? Error, int Attempts, int ElapsedMs);
+// ErrorCode is egress_refused or redirect_refused for a refusal by policy, and null otherwise.
+public sealed record NotificationResult(bool Success, int? StatusCode, string? Error, int Attempts, int ElapsedMs, string? ErrorCode = null);
 
 public interface INotificationDispatcher
 {
@@ -121,7 +122,7 @@ public sealed class NotificationDispatcher : INotificationDispatcher
             sw.Stop();
             return new NotificationResult(
                 false, null, "redirect refused; configure the channel's final webhook URL",
-                attempt, (int)sw.ElapsedMilliseconds);
+                attempt, (int)sw.ElapsedMilliseconds, RedirectRefusedException.Code);
         }
 
         for (var attempt = 1; attempt <= MaxAttempts; attempt++)
@@ -141,7 +142,8 @@ public sealed class NotificationDispatcher : INotificationDispatcher
                 var refused = EgressRefusedException.FromGuardDenial(ex);
                 _logger.LogWarning("notifications.url_refused channel={Channel} reason={Reason}", channel.Name, refused.Reason);
                 sw.Stop();
-                return new NotificationResult(false, null, refused.PublicMessage, attempt, (int)sw.ElapsedMilliseconds);
+                return new NotificationResult(false, null, refused.PublicMessage, attempt, (int)sw.ElapsedMilliseconds,
+                    EgressRefusedException.Code);
             }
 
             using var request = new HttpRequestMessage(HttpMethod.Post, url)
@@ -157,7 +159,7 @@ public sealed class NotificationDispatcher : INotificationDispatcher
             {
                 var client = _httpFactory.CreateClient(
                     EgressClients.Name(NotificationHttpClients.Name, channel.AllowPrivateNetwork));
-                using var response = await client.SendAsync(request, cts.Token);
+                using var response = await client.SendGuardedAsync(request, cts.Token, ct);
                 var code = (int)response.StatusCode;
 
                 if (response.IsSuccessStatusCode)
@@ -178,13 +180,6 @@ public sealed class NotificationDispatcher : INotificationDispatcher
                 // 4xx other than 429 is the caller's problem, not a transient one.
                 if (code < 500 && code != 429) break;
             }
-            catch (OperationCanceledException ex) when (RedirectRefusedException.FromInterruptedCheck(ex, ct) is not null)
-            {
-                // The webhook answered with a redirect and the per-attempt budget ran out while its
-                // target was being checked. A redirect is final whatever its target, so this is the
-                // same failed delivery as a refused redirect, not a timeout to retry.
-                return RedirectRefused(attempt);
-            }
             catch (OperationCanceledException) when (!ct.IsCancellationRequested)
             {
                 lastError = $"timed out after {Timeout.TotalSeconds:0}s";
@@ -198,7 +193,7 @@ public sealed class NotificationDispatcher : INotificationDispatcher
                     channel.Name, attempt, refused.Reason);
                 sw.Stop();
                 return new NotificationResult(
-                    false, null, refused.PublicMessage, attempt, (int)sw.ElapsedMilliseconds);
+                    false, null, refused.PublicMessage, attempt, (int)sw.ElapsedMilliseconds, EgressRefusedException.Code);
             }
             catch (HttpRequestException ex)
             {
