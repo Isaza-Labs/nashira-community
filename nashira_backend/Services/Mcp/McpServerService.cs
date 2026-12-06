@@ -49,6 +49,12 @@ public sealed class McpServerService : IMcpServerService
         {
             discovered = await _client.ListToolsAsync(server, ct);
         }
+        catch (Exception ex) when (CallerCancellation.Applies(ct))
+        {
+            // The caller stopped waiting: cancellation, not an error result to retry or store.
+            CallerCancellation.Throw(ex, ct);
+            throw;
+        }
         catch (Exception ex) when (EgressRefusedException.Find(ex) is { } refused)
         {
             // The egress policy refused the server's (or its token endpoint's) address: final, stored
@@ -166,6 +172,12 @@ public sealed class McpServerService : IMcpServerService
             return new IntegrationHealthLike(
                 IntegrationEntity.StatusHealthy, (int)sw.ElapsedMilliseconds, null, tools.Count);
         }
+        catch (Exception ex) when (CallerCancellation.Applies(ct))
+        {
+            // The caller stopped waiting: cancellation, not an error result to retry or store.
+            CallerCancellation.Throw(ex, ct);
+            throw;
+        }
         catch (Exception ex) when (EgressRefusedException.Find(ex) is { } refused)
         {
             // As in SyncToolsAsync: fixed text, never the wrapper's host:port.
@@ -186,6 +198,7 @@ public sealed class McpServerService : IMcpServerService
             return new IntegrationHealthLike(
                 IntegrationEntity.StatusUnreachable, (int)sw.ElapsedMilliseconds, text, 0, RedirectRefusedException.Code);
         }
+
         catch (Exception ex)
         {
             sw.Stop();

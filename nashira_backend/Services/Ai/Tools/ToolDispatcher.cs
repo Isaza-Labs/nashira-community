@@ -191,6 +191,12 @@ public sealed class ToolDispatcher
             var r = await handler.ExecuteAsync(args, ct);
             return (r, ExtractError(r), IsFinalRefusal(r));
         }
+        catch (Exception ex) when (CallerCancellation.Applies(ct))
+        {
+            // The caller stopped waiting: cancellation, not an error result to retry or store.
+            CallerCancellation.Throw(ex, ct);
+            throw;
+        }
         catch (ForbiddenException ex) when (ex.Code == SecretResolver.AccessDeniedCode)
         {
             // An authorization decision, not a malfunction: no stack trace, a stable code

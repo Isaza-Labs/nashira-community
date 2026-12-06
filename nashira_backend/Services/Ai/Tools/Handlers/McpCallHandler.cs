@@ -78,6 +78,12 @@ public sealed class McpCallHandler : IToolHandler
                 structured = result.Structured,
             });
         }
+        catch (Exception ex) when (CallerCancellation.Applies(ct))
+        {
+            // The caller stopped waiting: cancellation, not an error result to retry or store.
+            CallerCancellation.Throw(ex, ct);
+            throw;
+        }
         catch (DomainException ex)
         {
             // Catalog-level refusals (unknown/disabled/retired tool) are the caller's

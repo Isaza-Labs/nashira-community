@@ -176,6 +176,12 @@ public sealed class McpOAuthFlowService : IMcpOAuthFlowService
 
             return FrontendUrl("authorized", server.McpServerId.ToString());
         }
+        catch (Exception ex) when (CallerCancellation.Applies(ct))
+        {
+            // The caller stopped waiting: cancellation, not an error result to retry or store.
+            CallerCancellation.Throw(ex, ct);
+            throw;
+        }
         catch (Exception ex) when (EgressRefusedException.Find(ex) is { } refused)
         {
             // The egress policy refused the metadata or token endpoint. Re-authorizing cannot fix
