@@ -31,6 +31,19 @@ public sealed class UrlGuard : IUrlGuard
 
     public void EnsureSafe(string url, bool allowPrivate = false) => Validate(url, allowPrivate, log: true);
 
+    // The lookup inside Validate is synchronous and takes no token. It runs on the thread pool and the
+    // caller stops waiting when `ct` fires; the abandoned lookup finishes (or times out) on its own,
+    // and its outcome is observed so it is never an unobserved task exception.
+    public async Task EnsureSafeAsync(string url, bool allowPrivate, CancellationToken ct)
+    {
+        ct.ThrowIfCancellationRequested();
+        if (_allowInternal) return;
+        var work = Task.Run(() => Validate(url, allowPrivate, log: true), CancellationToken.None);
+        _ = work.ContinueWith(static t => _ = t.Exception, CancellationToken.None,
+            TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
+        await work.WaitAsync(ct);
+    }
+
     // The address a remote server asked to be redirected to is data the remote server chose: its host,
     // path and query can carry anything. It gets the same checks, in the same order, but is judged
     // without logging and without an error that repeats it, so the only record of it is the caller's
