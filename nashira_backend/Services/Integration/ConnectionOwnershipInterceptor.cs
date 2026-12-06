@@ -5,8 +5,9 @@ using nashira_backend.Data.Models;
 
 namespace nashira_backend.Services.Integration;
 
-// Fills the Hybrid P0 ownership columns on NEW mcp_servers / integrations / ai_api_specs rows.
-// Existing (loaded, Modified, Deleted) rows are never touched here.
+// Fills the Hybrid P0 ownership columns on NEW mcp_servers / integrations / ai_api_specs rows;
+// existing rows are never changed here. Hybrid P1: an mcp_servers or integrations row whose Origin
+// is not exactly a known value (null included) is refused on insert and on update.
 //
 // OwnerUserId: copied from CreatedBy when not set. Metadata only, nothing reads it, and it keeps
 // new rows consistent with the migration's backfill.
@@ -48,11 +49,13 @@ public sealed class ConnectionOwnershipInterceptor : SaveChangesInterceptor
         {
             // An origin that is not exactly one of the known values would silently fall back to the
             // unenforced legacy path ("Hub" is not "hub"), so it is refused on insert and on update.
-            if (entry.State is EntityState.Added or EntityState.Modified
-                && (entry.Entity switch { McpServer m => m.Origin, Data.Models.Integration i => i.Origin, _ => null }) is { } origin
-                && !ConnectionOrigin.All.Contains(origin, StringComparer.Ordinal))
-                throw new InvalidOperationException(
-                    $"refusing to save a {entry.Metadata.ClrType.Name} with an unknown origin");
+            if (entry.State is EntityState.Added or EntityState.Modified && entry.Entity is McpServer or Data.Models.Integration)
+            {
+                var origin = entry.Entity is McpServer m ? m.Origin : ((Data.Models.Integration)entry.Entity).Origin;
+                if (origin is null || !ConnectionOrigin.All.Contains(origin, StringComparer.Ordinal))
+                    throw new InvalidOperationException(
+                        $"refusing to save a {entry.Metadata.ClrType.Name} with an unknown origin");
+            }
 
             if (entry.State != EntityState.Added || entry.Entity is not IOwnedConnection row) continue;
 

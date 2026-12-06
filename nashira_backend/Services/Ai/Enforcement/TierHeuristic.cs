@@ -21,6 +21,8 @@ public static partial class TierHeuristic
     {
         "delete", "drop", "destroy", "remove", "purge", "wipe", "truncate", "revoke", "terminate",
         "shutdown", "reboot", "format", "kill", "erase", "uninstall", "deprovision", "decommission",
+        // The same acts as nouns ("deletion of the database").
+        "deletion", "removal", "destruction", "erasure", "termination", "truncation", "teardown", "wipeout",
     };
 
     private static readonly HashSet<string> WriteWords = new(StringComparer.Ordinal)
@@ -47,7 +49,12 @@ public static partial class TierHeuristic
     /// <summary>The tier for an MCP tool from its name and description, raised (never lowered) by a destructive hint.</summary>
     public static string ForMcpTool(string name, string? description, bool destructiveHint)
     {
-        var tier = FromWords(Words(name), WithNameStems(Words(name)), WithStems(Words(description)));
+        var cleanName = Normalize(name);
+        var cleanDescription = Normalize(description);
+        var tier = FromWords(Words(cleanName), WithNameStems(Words(cleanName)), WithStems(Words(cleanDescription)));
+        // A word spelled with look-alike letters from another script cannot be read for what it says,
+        // so it can never leave a tool at read.
+        if (tier == ToolRiskTier.Read && (MixesScripts(cleanName) || MixesScripts(cleanDescription))) tier = ToolRiskTier.Write;
         return destructiveHint ? Max(tier, ToolRiskTier.Destructive) : tier;
     }
 
@@ -62,7 +69,9 @@ public static partial class TierHeuristic
         var byMethod = ReadMethods.Contains(method)
             ? ToolRiskTier.Read
             : string.Equals(method, "DELETE", StringComparison.OrdinalIgnoreCase) ? ToolRiskTier.Destructive : ToolRiskTier.Write;
-        var words = WithNameStems(Words(operationId));
+        var cleanId = Normalize(operationId);
+        var words = WithNameStems(Words(cleanId));
+        if (MixesScripts(cleanId)) byMethod = Max(byMethod, ToolRiskTier.Write);
         var byName = words.Overlaps(DestructiveWords) ? ToolRiskTier.Destructive
             : words.Overlaps(WriteWords) ? ToolRiskTier.Write
             : ToolRiskTier.Read;
@@ -83,8 +92,9 @@ public static partial class TierHeuristic
 
     /// <summary>
     /// Base forms for prose: -s, -es, -ies, -ing, -ed, -ied, with doubled consonants (dropped, running)
-    /// and a dropped final e (deleting). A wrong stem can only add a word, which can only make a tool
-    /// stricter.
+    /// and a dropped final e (deleting). In a description a wrong stem can only add a word, which can
+    /// only make a tool stricter. In a name the leading word's stem is also checked against the read
+    /// verbs, so there a stem can make a tool read; names are therefore not stemmed for -ed.
     /// </summary>
     internal static HashSet<string> WithStems(IEnumerable<string> words) => Stem(words, pastTense: true);
 
@@ -117,6 +127,38 @@ public static partial class TierHeuristic
         all.Add(stem);
         all.Add(stem + "e");
         if (stem.Length > 2 && stem[^1] == stem[^2] && !"aeiou".Contains(stem[^1])) all.Add(stem[..^1]);
+    }
+
+    /// <summary>
+    /// Removes Unicode format characters (category Cf: zero-width spaces and joiners, bidi controls), which
+    /// a reader does not see and which would otherwise split a word in two ("dr" ZWSP "opping").
+    /// </summary>
+    internal static string Normalize(string? text)
+    {
+        if (string.IsNullOrEmpty(text)) return string.Empty;
+        var sb = new System.Text.StringBuilder(text.Length);
+        foreach (var c in text)
+            if (char.GetUnicodeCategory(c) != System.Globalization.UnicodeCategory.Format) sb.Append(c);
+        return sb.ToString();
+    }
+
+    /// <summary>True when some word mixes ASCII letters with letters outside ASCII (a Cyrillic "o" in "drop").</summary>
+    internal static bool MixesScripts(string text)
+    {
+        var ascii = false;
+        var other = false;
+        foreach (var c in text)
+        {
+            if (!char.IsLetter(c))
+            {
+                if (ascii && other) return true;
+                ascii = other = false;
+                continue;
+            }
+            if (c < 128) ascii = true;
+            else other = true;
+        }
+        return ascii && other;
     }
 
     /// <summary>Lower-case words in order: split on anything not a letter or digit, and at camelCase boundaries.</summary>

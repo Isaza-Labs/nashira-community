@@ -157,6 +157,8 @@ public sealed class ToolGrantService
 
         policy.RiskTier = tier;
         policy.TierSource = admin ? ToolTierSource.Admin : ToolTierSource.Owner;
+        // What the admin saw: a later sync lifts the override only above this.
+        policy.AdminBaselineTier = admin ? policy.HeuristicTier : null;
         policy.UpdatedAt = DateTime.UtcNow;
         await AuditOrRevertAsync(HybridAuditEvents.Tier.EntityType, c.Id, HybridAuditEvents.Tier.Overridden,
             new { connection_kind = c.Kind, connection_id = c.Id, tool, before, after = tier, tool_sha256 = entry.ToolSha256 }, [policy], ct);

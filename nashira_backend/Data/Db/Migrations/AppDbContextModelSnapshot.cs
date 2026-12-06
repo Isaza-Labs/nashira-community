@@ -2882,6 +2882,9 @@ namespace nashira_backend.Data.Db.Migrations
                     b.Property<string>("ToolName")
                         .HasColumnType("text");
 
+                    b.Property<string>("AdminBaselineTier")
+                        .HasColumnType("text");
+
                     b.Property<string>("HeuristicTier")
                         .IsRequired()
                         .HasColumnType("text");

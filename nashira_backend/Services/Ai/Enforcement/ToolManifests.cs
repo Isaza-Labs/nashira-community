@@ -72,7 +72,7 @@ public static class ToolManifests
             }
             canonical = false;
         }
-        return Framed("uninspectable", name, description ?? "\0null", inputSchemaJson);
+        return Framed("uninspectable", name, description is null ? "absent" : "present", description ?? string.Empty, inputSchemaJson);
     }
 
     // Checked before anything parses or copies the text: sizes, well-formed UTF-16, and a name with no
@@ -208,12 +208,17 @@ public static class ToolManifests
                 var previousHeuristic = policy.HeuristicTier;
                 policy.HeuristicTier = tool.HeuristicTier;
                 var raises = ToolRiskTier.Rank(tool.HeuristicTier) > ToolRiskTier.Rank(policy.RiskTier);
+                // An admin override covers every heuristic up to the one in force when the admin set
+                // it, not just up to whatever the last sync stored: a milder sync in between must not
+                // turn the admin's own starting point into a lift.
                 var coveredByOverride = policy.TierSource == ToolTierSource.Admin
-                                        && ToolRiskTier.Rank(tool.HeuristicTier) <= ToolRiskTier.Rank(previousHeuristic);
+                                        && ToolRiskTier.Rank(tool.HeuristicTier)
+                                           <= ToolRiskTier.Rank(policy.AdminBaselineTier ?? previousHeuristic);
                 if (raises && !coveredByOverride)
                 {
                     policy.RiskTier = tool.HeuristicTier;
                     policy.TierSource = ToolTierSource.Heuristic;
+                    policy.AdminBaselineTier = null;
                 }
             }
             if (uninspectable.Contains(tool.Name)) policy.Quarantined = true;

@@ -183,10 +183,15 @@ public sealed class ToolCallGate : IToolCallGate
         var canUse = fresh is not null && fresh.IsHub && ConnectionAccess.CanUse(fresh, _user);
         var enabled = fresh?.Enabled ?? false;
 
-        if (c.Kind == ConnectionKind.Api && fresh is not null && fresh.IsHub && !await EnsureApiManifestAsync(c.Id, ct))
-            return await RefuseAsync(call, surface, ToolCallRefusal.ManifestMismatch, null, null, argsSha, ct);
+        // An API connection's tools are pinned here, on use, but only once the role, access and enabled
+        // gates have passed: nobody else's call writes anything or learns more than "not found". A tool
+        // list that cannot be pinned (a duplicate name) counts as "not in the manifest", even when an
+        // older active manifest exists, and the gates below refuse in their usual order.
+        var pinnable = true;
+        if (c.Kind == ConnectionKind.Api && roleAllowed && canUse && enabled)
+            pinnable = await EnsureApiManifestAsync(c.Id, ct);
 
-        var entry = await _db.ToolManifests.AsNoTracking()
+        var entry = !pinnable ? null : await _db.ToolManifests.AsNoTracking()
             .Where(m => m.ConnectionKind == c.Kind && m.ConnectionId == c.Id && m.Status == ToolManifestStatus.Active)
             .SelectMany(m => m.Entries)
             .FirstOrDefaultAsync(e => e.ToolName == call.ToolName, ct);

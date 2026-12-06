@@ -505,4 +505,68 @@ public class ToolCallGateTests
         services.AddHybridIntegrations(new ConfigurationBuilder().Build());
         Assert.Contains(services, d => d.ServiceType == typeof(IToolCallGate) && d.ImplementationType == typeof(ToolCallGate));
     }
+
+    private static async Task<(AppDbContext Db, Integration Integration, Kit.User Owner)> HubApiWithActionAsync(string visibility)
+    {
+        var (db, integration, owner) = await HubApiAsync();
+        integration.Visibility = visibility;
+        db.IntegrationActions.Add(new IntegrationAction
+        {
+            IntegrationActionId = Guid.NewGuid(), IntegrationId = integration.IntegrationId, Name = "get_device", Method = "GET",
+            Path = "/devices/{id}", Enabled = true, IsActive = true,
+        });
+        await db.SaveChangesAsync();
+        return (db, integration, owner);
+    }
+
+    private static void AddDuplicateAction(AppDbContext db, Guid integrationId) =>
+        db.IntegrationActions.Add(new IntegrationAction
+        {
+            IntegrationActionId = Guid.NewGuid(), IntegrationId = integrationId, Name = "get_device", Method = "DELETE",
+            Path = "/devices/{id}", Enabled = true, IsActive = true,
+        });
+
+    [Fact]
+    public async Task A_hub_api_connection_with_a_duplicate_tool_name_is_refused_even_with_an_older_manifest()
+    {
+        var (db, integration, owner) = await HubApiWithActionAsync(ConnectionVisibility.Shared);
+        await using var owned = db;
+        var action = await db.IntegrationActions.AsNoTracking().SingleAsync();
+        var call = (await ApiGate(db, owner).ResolveActionAsync(integration, action, JsonSerializer.SerializeToElement(new { }), default))!;
+        Assert.Equal(ToolCallRefusal.NotGranted, (await ApiGate(db, owner).EvaluateAsync(call, ToolCallSurface.Workflow, default)).RefusalCode);
+        await new ToolGrantService(db, owner, Kit.Audit(db, owner)).SetGrantAsync(integration.IntegrationId, "action:get_device", owner.UserId, true, default);
+        Assert.True((await ApiGate(db, owner).EvaluateAsync(call, ToolCallSurface.Workflow, default)).Allowed);
+
+        AddDuplicateAction(db, integration.IntegrationId);
+        await db.SaveChangesAsync();
+        var refused = await ApiGate(db, owner).EvaluateAsync(call, ToolCallSurface.Workflow, default);
+
+        Assert.Equal(ToolCallRefusal.ManifestMismatch, refused.RefusalCode);
+        Assert.Single(await db.ToolManifests.AsNoTracking().ToListAsync());
+    }
+
+    [Fact]
+    public async Task An_outsider_on_an_owner_only_hub_api_connection_learns_nothing_and_writes_no_manifest()
+    {
+        var (db, integration, _) = await HubApiWithActionAsync(ConnectionVisibility.OwnerOnly);
+        await using var owned = db;
+        AddDuplicateAction(db, integration.IntegrationId);
+        await db.SaveChangesAsync();
+        var outsider = Kit.NewUser("admin");
+        var action = await db.IntegrationActions.AsNoTracking().FirstAsync();
+        var call = (await ApiGate(db, outsider).ResolveActionAsync(integration, action, JsonSerializer.SerializeToElement(new { }), default))!;
+
+        var refused = await ApiGate(db, outsider).EvaluateAsync(call, ToolCallSurface.Workflow, default);
+
+        Assert.Equal(ToolCallRefusal.NotFound, refused.RefusalCode);
+        Assert.Empty(await db.ToolManifests.AsNoTracking().ToListAsync());
+        Assert.Empty(await db.ToolPolicies.AsNoTracking().ToListAsync());
+
+        // A clean catalog: still nothing pinned on an outsider's call.
+        var duplicate = await db.IntegrationActions.Where(a => a.Method == "DELETE").SingleAsync();
+        duplicate.IsActive = false;
+        await db.SaveChangesAsync();
+        Assert.Equal(ToolCallRefusal.NotFound, (await ApiGate(db, outsider).EvaluateAsync(call, ToolCallSurface.Workflow, default)).RefusalCode);
+        Assert.Empty(await db.ToolManifests.AsNoTracking().ToListAsync());
+    }
 }

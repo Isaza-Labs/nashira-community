@@ -103,6 +103,9 @@ public class ToolPolicy
     // What the heuristic said last time it ran, kept when an admin overrides the tier.
     public string HeuristicTier { get; set; } = ToolRiskTier.Write;
     public string TierSource { get; set; } = ToolTierSource.Heuristic;
+    // The heuristic tier in force when an admin last set the tier. A sync lifts the admin's override
+    // only when the heuristic rises above this, not above whatever the last sync happened to store.
+    public string? AdminBaselineTier { get; set; }
     public bool Quarantined { get; set; }
     public Guid? ReviewedBy { get; set; }
     public string? ReviewedManifestSha256 { get; set; }

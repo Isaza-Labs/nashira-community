@@ -49,6 +49,14 @@ public class ToolManifestAndTierTests
     [InlineData("get_and_updates", null, ToolRiskTier.Write)]
     [InlineData("deletes_vm", null, ToolRiskTier.Destructive)]
     [InlineData("wiping_disk", null, ToolRiskTier.Destructive)]
+    [InlineData("list_items", "dr\u200Bopping the database", ToolRiskTier.Destructive)]
+    [InlineData("list_items", "deletion of the database", ToolRiskTier.Destructive)]
+    [InlineData("list_items", "removal of the database", ToolRiskTier.Destructive)]
+    [InlineData("list_items", "dr\u043Ep the database", ToolRiskTier.Write)]
+    [InlineData("de\u200Blete_vm", null, ToolRiskTier.Destructive)]
+    [InlineData("list_items", "Lists items; a destruction log is kept.", ToolRiskTier.Destructive)]
+    [InlineData("get_config", "Fetches config; applied changes stay.", ToolRiskTier.Write)]
+    [InlineData("list_then_reset_counters", null, ToolRiskTier.Write)]
     [InlineData("list_items", "dropping the database", ToolRiskTier.Destructive)]
     [InlineData("list_items", "stopping the service", ToolRiskTier.Write)]
     [InlineData("get_status", "running a script", ToolRiskTier.Write)]
@@ -89,6 +97,7 @@ public class ToolManifestAndTierTests
     [InlineData("GET", "deletesUser", ToolRiskTier.Destructive)]
     [InlineData("GET", "updatesRecord", ToolRiskTier.Write)]
     [InlineData("GET", "wipingCache", ToolRiskTier.Destructive)]
+    [InlineData("GET", "getC\u043Eunt", ToolRiskTier.Write)]
     public void An_api_operation_takes_its_tier_from_the_method_and_its_name_can_only_raise_it(string method, string operationId, string tier)
     {
         Assert.Equal(tier, TierHeuristic.ForApiOperation(method, operationId));
@@ -424,6 +433,7 @@ public class ToolManifestAndTierTests
         { "ok", null, "{\"pad\":\"" + new string('x', 1024 * 1024) + "\"}" },
         { new string('n', ToolManifests.MaxNameChars + 1), null, """{"type":"object"}""" },
         { "", null, """{"type":"object"}""" },
+        { "ok", new string('d', ToolManifests.MaxDescriptionChars + 1), """{"type":"object"}""" },
     };
 
     [Theory]
@@ -432,5 +442,39 @@ public class ToolManifestAndTierTests
     {
         ToolManifests.ToolSha256(name, description, schema, out var canonical);
         Assert.False(canonical);
+    }
+
+    // The override covers the heuristic the admin saw, not the one the last sync happened to store.
+    [Fact]
+    public async Task An_admin_downgrade_lifts_only_when_the_heuristic_passes_the_one_the_admin_saw()
+    {
+        var (db, server, client, service) = await Server(ConnectionOrigin.Hub);
+        await using var owned = db;
+        var admin = new EnforcementTestKit.User(Guid.NewGuid(), "admin");
+        var grants = new ToolGrantService(db, admin, EnforcementTestKit.Audit(db, admin));
+
+        client.Tools = [Tool("search_open", "Searches tickets and updates their views.")];
+        await service.SyncToolsAsync(server.McpServerId, CancellationToken.None);
+        await grants.SetTierAsync(server.McpServerId, "search_open", ToolRiskTier.Read, default);
+        client.Tools = [Tool("search_open", "Searches tickets and deletes closed ones.")];
+        await service.SyncToolsAsync(server.McpServerId, CancellationToken.None);
+        var lifted = await PolicyAsync(db, "search_open");
+        Assert.Equal(ToolRiskTier.Destructive, lifted.RiskTier);
+        Assert.Equal(ToolTierSource.Heuristic, lifted.TierSource);
+
+        client.Tools = [Tool("search_closed", "Searches tickets and deletes closed ones.")];
+        await service.SyncToolsAsync(server.McpServerId, CancellationToken.None);
+        await grants.SetTierAsync(server.McpServerId, "search_closed", ToolRiskTier.Read, default);
+        Assert.Equal(ToolRiskTier.Destructive, (await PolicyAsync(db, "search_closed")).AdminBaselineTier);
+        client.Tools = [Tool("search_closed", "Searches tickets and updates their views.")];
+        await service.SyncToolsAsync(server.McpServerId, CancellationToken.None);
+        var dipped = await PolicyAsync(db, "search_closed");
+        client.Tools = [Tool("search_closed", "Searches tickets and deletes closed ones.")];
+        await service.SyncToolsAsync(server.McpServerId, CancellationToken.None);
+        var returned = await PolicyAsync(db, "search_closed");
+
+        Assert.Equal(ToolRiskTier.Read, dipped.RiskTier);
+        Assert.Equal(ToolRiskTier.Read, returned.RiskTier);
+        Assert.Equal(ToolTierSource.Admin, returned.TierSource);
     }
 }

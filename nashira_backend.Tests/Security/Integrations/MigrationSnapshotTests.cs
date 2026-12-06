@@ -15,6 +15,7 @@ public class MigrationSnapshotTests
 
     private const string Phase23 = "20261206030000_Phase23_HybridP0";
     private const string Phase24 = "20261206203849_Phase24_HybridP1Enforcement";
+    private const string Phase25 = "20261206230903_Phase25_HybridP1AdminBaseline";
 
     [Fact]
     public void The_model_has_no_changes_pending_against_the_snapshot()
@@ -24,12 +25,25 @@ public class MigrationSnapshotTests
     }
 
     [Fact]
-    public void Phase24_is_the_latest_migration_and_follows_Phase23()
+    public void Phase25_is_the_latest_migration_and_follows_Phase24_and_Phase23()
     {
         using var db = NpgsqlContext();
         var migrations = db.GetService<IMigrationsAssembly>().Migrations.Keys.Order(StringComparer.Ordinal).ToList();
-        Assert.Equal(Phase24, migrations[^1]);
-        Assert.Equal(Phase23, migrations[^2]);
+        Assert.Equal(Phase25, migrations[^1]);
+        Assert.Equal(Phase24, migrations[^2]);
+        Assert.Equal(Phase23, migrations[^3]);
+    }
+
+    [Fact]
+    public void Phase25_adds_and_drops_only_the_admin_baseline_column()
+    {
+        using var db = NpgsqlContext();
+        var migrator = db.GetService<IMigrator>();
+        var up = migrator.GenerateScript(fromMigration: Phase24, toMigration: Phase25);
+        Assert.Contains("ALTER TABLE tool_policies ADD \"AdminBaselineTier\" text;", up);
+        Assert.DoesNotContain("DROP ", up);
+        var down = migrator.GenerateScript(fromMigration: Phase25, toMigration: Phase24);
+        Assert.Contains("ALTER TABLE tool_policies DROP COLUMN \"AdminBaselineTier\";", down);
     }
 
     // The migration's SQL, generated offline on the Npgsql provider

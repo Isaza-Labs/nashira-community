@@ -438,6 +438,9 @@ public class ToolGrantAndTierTests
         Assert.Equal(ConnectionKind.Api, api!.Kind);
         Assert.True(api.IsHub);
         Assert.Null(await ConnectionAccess.FindAsync(db, deleted.McpServerId, default));
+        integration.IsActive = false;
+        await db.SaveChangesAsync();
+        Assert.Null(await ConnectionAccess.FindAsync(db, integration.IntegrationId, default));
     }
 
     // ── audit: failures leave nothing behind, rows say only what they must ──
@@ -543,5 +546,19 @@ public class ToolGrantAndTierTests
         Assert.Throws<InvalidOperationException>(() =>
             new nashira_backend.Services.Integration.ConnectionOwnershipInterceptor(new IntegrationsOptions()).Apply(db));
         await Task.CompletedTask;
+    }
+
+    [Fact]
+    public async Task A_connection_with_no_origin_is_not_saved_on_insert_or_update()
+    {
+        await using var db = Kit.NewDb();
+        var interceptor = new nashira_backend.Services.Integration.ConnectionOwnershipInterceptor(new IntegrationsOptions());
+        db.Integrations.Add(new Integration { IntegrationId = Guid.NewGuid(), Name = "api", Slug = "api", Type = "generic", Origin = null! });
+        Assert.Throws<InvalidOperationException>(() => interceptor.Apply(db));
+
+        await using var other = Kit.NewDb();
+        var server = await Kit.McpServerAsync(other, Guid.NewGuid());
+        server.Origin = null!;
+        Assert.Throws<InvalidOperationException>(() => interceptor.Apply(other));
     }
 }
