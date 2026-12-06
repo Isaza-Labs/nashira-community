@@ -53,11 +53,12 @@ public static class GuardedHttpClients
         Add(services, EgressClients.Name(name, allowPrivate: true), _ => EgressPolicy.Private, insecure, timeout);
     }
 
+    // The same validation as at boot (EgressStartupCheck): a bad Ai:SelfBaseUrl never builds a transport.
     private static EgressPolicy SelfPolicy(IServiceProvider sp)
     {
         var config = sp.GetService<IConfiguration>() ?? new ConfigurationBuilder().Build();
-        var self = new Uri(Ai.RestExecutor.RestOperationExecutor.ResolveSelfBaseUrl(config));
-        return EgressPolicy.Self(self.IdnHost, self.Port);
+        var (scheme, host, port) = EgressStartupCheck.SelfEndpoint(config);
+        return EgressPolicy.Self(scheme, host, port);
     }
 
     private static IHttpClientBuilder Add(

@@ -455,7 +455,9 @@ public sealed class RestOperationExecutor : IRestOperationExecutor
         Uri.TryCreate(a, UriKind.Absolute, out var ua)
         && Uri.TryCreate(b, UriKind.Absolute, out var ub)
         && string.Equals(ua.Scheme, ub.Scheme, StringComparison.OrdinalIgnoreCase)
-        && string.Equals(ua.Host, ub.Host, StringComparison.OrdinalIgnoreCase)
+        // IdnHost, as the self-call transport compares (fix round 1): a Unicode and a punycode
+        // spelling of one host are one origin, and a homoglyph is not.
+        && string.Equals(ua.IdnHost, ub.IdnHost, StringComparison.OrdinalIgnoreCase)
         && ua.Port == ub.Port;
 
     private static string CombineUrl(string baseUrl, string path, List<KeyValuePair<string, string>> query)

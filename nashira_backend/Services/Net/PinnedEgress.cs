@@ -31,11 +31,21 @@ public sealed record EgressPolicy
     /// </summary>
     public (string Host, int Port)? SelfEndpoint { get; private init; }
 
+    /// <summary>
+    /// The scheme the self endpoint was configured with (http or https). When set, a connection the
+    /// transport opens for a request with any other scheme is refused, so an https self endpoint is
+    /// never reached in clear text and the reverse. Null only for policies built without a scheme.
+    /// </summary>
+    public string? SelfScheme { get; private init; }
+
     public static EgressPolicy Public { get; } = new();
     public static EgressPolicy Private { get; } = new() { AllowPrivate = true };
 
     public static EgressPolicy Self(string host, int port) =>
         new() { AllowPrivate = true, SelfEndpoint = (NormalizeHost(host), port) };
+
+    public static EgressPolicy Self(string scheme, string host, int port) =>
+        new() { AllowPrivate = true, SelfEndpoint = (NormalizeHost(host), port), SelfScheme = scheme.ToLowerInvariant() };
 
     internal static string NormalizeHost(string host) => host.Trim().TrimStart('[').TrimEnd(']');
 
@@ -114,7 +124,14 @@ public sealed class PinnedConnector
 
     /// <summary>The SocketsHttpHandler.ConnectCallback.</summary>
     public ValueTask<Stream> ConnectAsync(SocketsHttpConnectionContext context, CancellationToken ct)
-        => ConnectAsync(context.DnsEndPoint.Host, context.DnsEndPoint.Port, ct);
+    {
+        // A self policy bound to a scheme refuses a request with another one; without the request
+        // to look at, it refuses (fail closed).
+        if (_policy.SelfScheme is { } scheme
+            && !string.Equals(context.InitialRequestMessage?.RequestUri?.Scheme, scheme, StringComparison.OrdinalIgnoreCase))
+            throw Refuse("not_self_endpoint", EgressPolicy.NormalizeHost(context.DnsEndPoint.Host));
+        return ConnectAsync(context.DnsEndPoint.Host, context.DnsEndPoint.Port, ct);
+    }
 
     public async ValueTask<Stream> ConnectAsync(string host, int port, CancellationToken ct)
     {
