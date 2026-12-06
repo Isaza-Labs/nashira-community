@@ -165,7 +165,7 @@ public class CallerCancellationTests
     public async Task A_refusal_racing_the_users_cancel_is_logged_without_the_host_and_not_as_an_error()
     {
         var tool = new RacingTool();
-        await using var kit = new RunnerTestKit(new ScriptedHttp(ToolCallRound), tools: user => Tools(tool, user));
+        await using var kit = new RunnerTestKit(new ScriptedHttp(ToolCallRound), tools: (user, _) => Tools(tool, user));
         using var user = new CancellationTokenSource();
 
         var turn = kit.RunAsync(ct: user.Token);

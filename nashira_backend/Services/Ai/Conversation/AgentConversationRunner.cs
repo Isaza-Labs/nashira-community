@@ -25,7 +25,10 @@ public sealed record AgentTurnRequest(
     // Both null means "whatever this conversation already used", falling back to
     // the tenant default for a conversation that has never named one.
     Guid? ProviderId = null,
-    string? Model = null);
+    string? Model = null,
+    // Exact-call approvals the user decided for this turn (hub tools). Each only ever runs the exact
+    // call it was given for.
+    IReadOnlyList<Guid>? ApprovalIds = null);
 
 // The agent tool-calling loop: stream the LLM -> emit text to the sink + collect
 // tool calls -> dispatch each -> feed results back -> repeat until the model
@@ -143,6 +146,8 @@ public sealed class AgentConversationRunner
         var approvals = new HashSet<string>(previouslyApproved, StringComparer.OrdinalIgnoreCase);
         foreach (var name in request.Approvals ?? []) approvals.Add(name);
         _dispatcher.ApproveTools(approvals);
+        _dispatcher.ConversationId = conversationId;
+        _dispatcher.OfferApprovals(request.ApprovalIds ?? []);
         var newlyApproved = approvals.Count > previouslyApproved.Count;
         var composedMessage = ComposeUserMessage(request.Message, request.Attachments);
         var scopedAfterUser = ScopedPromptAfterUserFor(
@@ -368,6 +373,20 @@ public sealed class AgentConversationRunner
                     await sink.ToolStartAsync(tc.Name, tc.Arguments, ct);
                     var callWatch = System.Diagnostics.Stopwatch.StartNew();
                     var output = await _dispatcher.DispatchAsync(tc.Name, tc.Arguments, streamCt);
+                    if (output.Approval is { } approvalTicket)
+                    {
+                        // A hub tool needs this exact call approved: the turn pauses on it, as for a
+                        // confirmation, and the client sends the approval id back after deciding.
+                        if (content.Length == 0)
+                        {
+                            var ask = ConfirmationPrompt(tc.Name, approvalTicket.Tier);
+                            finalText.Append(ask);
+                            await sink.TextAsync(ask, ct);
+                        }
+                        await sink.ApprovalRequiredAsync(tc.Name, approvalTicket, ct);
+                        awaitingConfirmation = true;
+                        break;
+                    }
                     callWatch.Stop();
                     toolCalls.Add(new ToolTelemetryEntry(
                         tc.Name, tc.Arguments, output.Success, output.Result, (int)callWatch.ElapsedMilliseconds));

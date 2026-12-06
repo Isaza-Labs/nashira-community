@@ -41,7 +41,7 @@ public class AiChatController : ControllerBase
         await _runner.RunAsync(
             new AgentTurnRequest(
                 request.ConversationId, request.Message, request.Approvals, request.Attachments,
-                request.ProviderId, request.Model),
+                request.ProviderId, request.Model, request.ApprovalIds),
             sink, ct);
     }
 }

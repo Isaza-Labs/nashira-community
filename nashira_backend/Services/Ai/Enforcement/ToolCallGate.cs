@@ -32,6 +32,20 @@ public sealed record GateResult(bool Allowed, string? RefusalCode, string? Tier,
 {
     public string Message => RefusalCode is null ? string.Empty : ToolCallRefusal.Message(RefusalCode);
     public bool NeedsApproval => Allowed && Tier is ToolRiskTier.Write or ToolRiskTier.Destructive;
+
+    /// <summary>Every gate passed and the tier needs an exact-call approval, which this surface can ask for (chat).</summary>
+    public bool ApprovalPossible { get; init; }
+
+    /// <summary>The server's hints for this tool, as recorded with the manifest (shown next to Nashira's tier).</summary>
+    public string? HintsJson { get; init; }
+}
+
+/// <summary>What became of a call that needs an exact-call approval.</summary>
+public sealed record ApprovalOutcome(bool Authorized, Guid? ApprovalId, ApprovalTicket? Ticket, string? RefusalCode)
+{
+    public static ApprovalOutcome Consumed(Guid id) => new(true, id, null, null);
+    public static ApprovalOutcome Requested(ApprovalTicket ticket) => new(false, null, ticket, ToolCallRefusal.ApprovalRequired);
+    public static ApprovalOutcome Refused(string code) => new(false, null, null, code);
 }
 
 public interface IToolCallGate
@@ -50,6 +64,13 @@ public interface IToolCallGate
     /// Write and destructive calls are refused until exact-call approvals exist.
     /// </summary>
     Task<GateResult> EvaluateAsync(HubToolCall call, string surface, CancellationToken ct);
+
+    /// <summary>
+    /// For a call that passed every gate and needs an approval: consume one of the offered approvals
+    /// that matches this exact call, or mint a new pending one for it. Nothing else authorizes it.
+    /// </summary>
+    Task<ApprovalOutcome> AuthorizeOrRequestAsync(
+        HubToolCall call, GateResult evaluated, IReadOnlyCollection<Guid> offered, Guid? conversationId, CancellationToken ct);
 }
 
 /// <summary>
@@ -68,11 +89,14 @@ public sealed class ToolCallGate : IToolCallGate
     private readonly IAuditLogger _audit;
     private readonly IApiSpecIndex _specs;
     private readonly ILogger<ToolCallGate> _logger;
+    // Null where no approval can be issued (then a call that needs one is refused).
+    private readonly CallApprovalService? _approvals;
 
     public ToolCallGate(
         AppDbContext db, ICurrentUser user, PermissionClassifier permissions, IToolResourceGuard resources,
-        IAuditLogger audit, IApiSpecIndex specs, ILogger<ToolCallGate> logger)
+        IAuditLogger audit, IApiSpecIndex specs, ILogger<ToolCallGate> logger, CallApprovalService? approvals = null)
     {
+        _approvals = approvals;
         _db = db;
         _user = user;
         _permissions = permissions;
@@ -195,6 +219,14 @@ public sealed class ToolCallGate : IToolCallGate
         if (!decision.Allowed)
             return await RefuseAsync(call, surface, decision.RefusalCode!, policy?.RiskTier, entry?.ToolSha256, argsSha, ct);
 
+        // Chat can ask for an exact-call approval; the caller does that next (AuthorizeOrRequestAsync).
+        if (decision.NeedsApproval && surface == ToolCallSurface.Chat)
+            return new GateResult(false, ToolCallRefusal.ApprovalRequired, decision.Tier, entry!.ToolSha256, argsSha)
+            {
+                ApprovalPossible = true,
+                HintsJson = entry.HintsJson,
+            };
+
         if (decision.NeedsApproval)
             return await RefuseAsync(call, surface,
                 surface == ToolCallSurface.Manual ? ToolCallRefusal.ManualWriteRefused : ToolCallRefusal.ApprovalRequired,
@@ -203,7 +235,7 @@ public sealed class ToolCallGate : IToolCallGate
         try
         {
             await _audit.LogRequiredAsync(HybridAuditEvents.Tool.EntityType, c.Id, HybridAuditEvents.Tool.Call,
-                AuditBody(call, surface, "allowed", null, decision.Tier, entry!.ToolSha256, argsSha), ct);
+                AuditBody(call, surface, "allowed", null, decision.Tier, entry!.ToolSha256, argsSha, null), ct);
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
@@ -222,7 +254,7 @@ public sealed class ToolCallGate : IToolCallGate
         try
         {
             await _audit.LogRequiredAsync(HybridAuditEvents.Tool.EntityType, call.Connection.Id, HybridAuditEvents.Tool.Call,
-                AuditBody(call, surface, "refused", code, tier, toolSha, argsSha), ct);
+                AuditBody(call, surface, "refused", code, tier, toolSha, argsSha, null), ct);
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
@@ -232,8 +264,10 @@ public sealed class ToolCallGate : IToolCallGate
         return new GateResult(false, code, tier, toolSha, argsSha);
     }
 
-    private static object AuditBody(HubToolCall call, string surface, string outcome, string? code, string? tier, string? toolSha, string? argsSha) => new
+    private static object AuditBody(HubToolCall call, string surface, string outcome, string? code, string? tier, string? toolSha,
+        string? argsSha, Guid? approvalId) => new
     {
+        approval_id = approvalId,
         surface,
         connection_kind = call.Connection.Kind,
         connection_id = call.Connection.Id,
@@ -244,6 +278,109 @@ public sealed class ToolCallGate : IToolCallGate
         tool_sha256 = toolSha,
         args_sha256 = argsSha,
     };
+
+    public async Task<ApprovalOutcome> AuthorizeOrRequestAsync(
+        HubToolCall call, GateResult evaluated, IReadOnlyCollection<Guid> offered, Guid? conversationId, CancellationToken ct)
+    {
+        if (!evaluated.ApprovalPossible || _approvals is null || !_user.IsAuthenticated
+            || evaluated.Tier is null || evaluated.ToolSha256 is null || evaluated.ArgsSha256 is null)
+        {
+            // No approval can be issued here: refused, and audited as such.
+            var refused = await RefuseAsync(call, ToolCallSurface.Chat, ToolCallRefusal.ApprovalRequired,
+                evaluated.Tier, evaluated.ToolSha256, evaluated.ArgsSha256, ct);
+            return ApprovalOutcome.Refused(refused.RefusalCode!);
+        }
+
+        var c = call.Connection;
+        var binding = new ApprovalBinding(_user.UserId, conversationId, null, null, c.Kind, c.Id,
+            await CredentialBindingAsync(c, ct), call.ToolName, evaluated.ToolSha256, evaluated.ArgsSha256, evaluated.Tier);
+
+        // Only approvals of this user for this tool on this connection are tried, so an id offered for
+        // another call in the same turn is not reported as a mismatch here.
+        var ids = offered.ToList();
+        var candidates = ids.Count == 0 ? [] : await _db.CallApprovals.AsNoTracking()
+            .Where(a => ids.Contains(a.ApprovalId) && a.RequesterUserId == _user.UserId
+                        && a.ConnectionKind == c.Kind && a.ConnectionId == c.Id && a.ToolName == call.ToolName)
+            .Select(a => a.ApprovalId)
+            .ToListAsync(ct);
+        foreach (var id in candidates)
+        {
+            bool consumed;
+            try
+            {
+                consumed = await _approvals.ConsumeAsync(id, binding, ct);
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                _logger.LogWarning("tool.gate.audit_failed connection={Connection} tool={Tool}", c.Id, call.ToolName);
+                return ApprovalOutcome.Refused(ToolCallRefusal.AuditFailed);
+            }
+            if (!consumed) continue;
+            try
+            {
+                await _audit.LogRequiredAsync(HybridAuditEvents.Tool.EntityType, c.Id, HybridAuditEvents.Tool.Call,
+                    AuditBody(call, ToolCallSurface.Chat, "allowed", null, evaluated.Tier, evaluated.ToolSha256, evaluated.ArgsSha256, id), ct);
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                // The approval is spent; the call does not run without its record.
+                _logger.LogWarning("tool.gate.audit_failed connection={Connection} tool={Tool}", c.Id, call.ToolName);
+                return ApprovalOutcome.Refused(ToolCallRefusal.AuditFailed);
+            }
+            return ApprovalOutcome.Consumed(id);
+        }
+
+        try
+        {
+            var ticket = await _approvals.MintAsync(binding, c.Name, HintTier(evaluated.HintsJson), ArgsPreview.For(call.Args), ApprovalTtl.Chat, ct);
+            return ApprovalOutcome.Requested(ticket);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            _logger.LogWarning("tool.gate.audit_failed connection={Connection} tool={Tool}", c.Id, call.ToolName);
+            return ApprovalOutcome.Refused(ToolCallRefusal.AuditFailed);
+        }
+    }
+
+    // What the server claims about the tool, for the card's "tier vs hint" line. Never used to decide.
+    private static string? HintTier(string? hintsJson)
+    {
+        if (string.IsNullOrEmpty(hintsJson)) return null;
+        try
+        {
+            using var doc = JsonDocument.Parse(hintsJson);
+            var root = doc.RootElement;
+            if (root.TryGetProperty("destructiveHint", out var d) && d.ValueKind == JsonValueKind.True) return ToolRiskTier.Destructive;
+            if (root.TryGetProperty("readOnlyHint", out var r) && r.ValueKind == JsonValueKind.True) return ToolRiskTier.Read;
+        }
+        catch (JsonException)
+        {
+        }
+        return null;
+    }
+
+    /// <summary>
+    /// A stable reference to the credential the connection uses (never the credential itself): the
+    /// linked credential's id, or a hash of the stored (encrypted) auth material. Rotating it voids
+    /// any approval given under the old one.
+    /// </summary>
+    private async Task<string> CredentialBindingAsync(ConnectionRef c, CancellationToken ct)
+    {
+        if (c.Kind == ConnectionKind.Mcp)
+        {
+            var s = await _db.McpServers.AsNoTracking().Where(x => x.McpServerId == c.Id)
+                .Select(x => new { x.AuthCredentialId, x.AuthConfigEncrypted }).FirstOrDefaultAsync(ct);
+            return Binding(s?.AuthCredentialId, s?.AuthConfigEncrypted);
+        }
+        var i = await _db.Integrations.AsNoTracking().Where(x => x.IntegrationId == c.Id)
+            .Select(x => new { x.AuthCredentialId, x.AuthConfig }).FirstOrDefaultAsync(ct);
+        return Binding(i?.AuthCredentialId, i?.AuthConfig is null ? null : System.Text.Encoding.UTF8.GetBytes(i.AuthConfig));
+    }
+
+    private static string Binding(Guid? credentialId, byte[]? material) =>
+        credentialId is { } id ? $"credential:{id:N}"
+        : material is { Length: > 0 } m ? "material:" + Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(m))
+        : "none";
 
     private async Task<bool> ToolEnabledAsync(ConnectionRef c, string tool, CancellationToken ct)
     {

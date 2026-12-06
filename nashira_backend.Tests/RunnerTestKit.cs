@@ -34,7 +34,7 @@ internal sealed class RunnerTestKit : IAsyncDisposable
     public RunnerTestKit(
         ScriptedHttp http, RecordingSink? sink = null, int deadlineSeconds = 240, string providerType = "custom",
         ICurrentUser? caller = null, string providerConfig = "{}",
-        Func<ICurrentUser, (ToolRegistry Registry, ToolDispatcher Dispatcher)>? tools = null)
+        Func<ICurrentUser, AppDbContext, (ToolRegistry Registry, ToolDispatcher Dispatcher)>? tools = null)
     {
         Http = http;
         Sink = sink ?? new RecordingSink();
@@ -65,7 +65,7 @@ internal sealed class RunnerTestKit : IAsyncDisposable
         var dispatcher = new ToolDispatcher(registry, null!, user,
             new PermissionClassifier(NullLogger<PermissionClassifier>.Instance), null!, null!, null!, null!,
             NullLogger<ToolDispatcher>.Instance, new NoopTrace());
-        if (tools is not null) (registry, dispatcher) = tools(user);
+        if (tools is not null) (registry, dispatcher) = tools(user, Db);
         Runner = new AgentConversationRunner(
             Db,
             new LlmProviderFactory(Db, user, http, new PassthroughProtector(), NullLoggerFactory.Instance, chat),
@@ -257,6 +257,14 @@ internal sealed class RecordingSink(TimeSpan textDelay = default, TimeSpan toolR
         if (toolResultDelay > TimeSpan.Zero) await Task.Delay(toolResultDelay, CancellationToken.None);
     }
     public Task ConfirmationRequiredAsync(string name, JsonElement args, string tier, CancellationToken ct) => Task.CompletedTask;
+
+    // Exact-call approvals the turn paused on, in order.
+    public List<nashira_backend.Services.Ai.Enforcement.ApprovalTicket> Approvals { get; } = [];
+    public Task ApprovalRequiredAsync(string name, nashira_backend.Services.Ai.Enforcement.ApprovalTicket ticket, CancellationToken ct)
+    {
+        Approvals.Add(ticket);
+        return Task.CompletedTask;
+    }
     public Task DoneAsync(int tokensIn, int tokensOut, int cacheRead, int iterations, CancellationToken ct)
     {
         Done = true;

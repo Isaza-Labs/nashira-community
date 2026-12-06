@@ -1,4 +1,5 @@
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.DependencyInjection.Extensions;
 using nashira_backend.Configuration;
 using nashira_backend.Data.Db;
 
@@ -23,6 +24,9 @@ public static class HybridIntegrationsSetup
         // The policy enforcement point for calls on hub connections (P1). Registered here, with the
         // rest of the hub wiring, so the tests that call this method see exactly what production runs.
         services.AddScoped<nashira_backend.Services.Ai.Enforcement.IToolCallGate, nashira_backend.Services.Ai.Enforcement.ToolCallGate>();
+        // Exact-call approvals (mint, decide, consume) and the clock their expiry is read from.
+        services.AddScoped<nashira_backend.Services.Ai.Enforcement.CallApprovalService>();
+        services.TryAddSingleton(TimeProvider.System);
         return options;
     }
 

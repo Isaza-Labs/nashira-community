@@ -41,6 +41,8 @@ public sealed class ToolDispatcher
     // Calls on hub connections go through the gate (per-tool grants, tiers, exact-call approvals);
     // name approvals do not apply to them. Null only where no hub connection can exist (tests).
     private readonly IToolCallGate? _gate;
+    // Exact-call approvals the client offered for this turn (ids only; each is checked against the call).
+    private IReadOnlyCollection<Guid> _approvalIds = [];
 
     public ToolDispatcher(
         ToolRegistry registry, IServiceProvider sp, ICurrentUser user,
@@ -64,6 +66,13 @@ public sealed class ToolDispatcher
 
     public int MutationBudget { get; set; } = DefaultMutationBudget;
     public int MutationsUsed => _mutationsUsed;
+
+    // The conversation this turn belongs to: an exact-call approval is bound to it.
+    public Guid? ConversationId { get; set; }
+
+    // Approval ids the client sent back for this turn. Each is only ever consumed for the exact call
+    // it was given for; an id never approves anything by itself.
+    public void OfferApprovals(IEnumerable<Guid> ids) => _approvalIds = ids.Distinct().ToList();
 
     // Tools the user approved for this turn — checked by the runner before dispatch.
     public void ApproveTools(IEnumerable<string> names) =>
@@ -149,7 +158,16 @@ public sealed class ToolDispatcher
         if (_gate is not null && await _gate.ResolveChatCallAsync(toolName, args, ct) is { } hubCall)
         {
             var gate = await _gate.EvaluateAsync(hubCall, ToolCallSurface.Chat, ct);
-            if (!gate.Allowed)
+            if (gate.ApprovalPossible)
+            {
+                // Every gate passed and the tier needs this exact call approved: run only on a consumed
+                // approval; otherwise the user is asked (a new pending approval) and nothing runs.
+                var approval = await _gate.AuthorizeOrRequestAsync(hubCall, gate, _approvalIds, ConversationId, ct);
+                if (approval.Ticket is { } ticket) return ToolCallOutput.NeedsApproval(ticket);
+                if (!approval.Authorized)
+                    return ToolCallOutput.Refused(approval.RefusalCode!, ToolCallRefusal.Message(approval.RefusalCode!));
+            }
+            else if (!gate.Allowed)
             {
                 _trace.Event(TraceEvent.CategoryTool, $"tool.{toolName}",
                     new { tool = toolName, gate = "hub", code = gate.RefusalCode }, error: gate.RefusalCode);
@@ -309,6 +327,23 @@ public sealed class ToolCallOutput
     // Serialize the error via the serializer so quotes/backslashes in the
     // message can't break downstream JSON parsing.
     // A refusal by the per-tool enforcement: fixed text and a code the model and the client can read.
+    // An exact-call approval is needed before this call can run. Nothing ran; the client gets the
+    // approval to decide, never the arguments themselves.
+    public ApprovalTicket? Approval { get; init; }
+
+    public static ToolCallOutput NeedsApproval(ApprovalTicket ticket) => new()
+    {
+        Success = false,
+        ErrorMessage = ToolCallRefusal.Message(ToolCallRefusal.ApprovalRequired),
+        Result = JsonSerializer.SerializeToElement(new
+        {
+            error = ToolCallRefusal.Message(ToolCallRefusal.ApprovalRequired),
+            error_code = ToolCallRefusal.ApprovalRequired,
+            approval_id = ticket.ApprovalId,
+        }),
+        Approval = ticket,
+    };
+
     public static ToolCallOutput Refused(string code, string message) => new()
     {
         Success = false,
