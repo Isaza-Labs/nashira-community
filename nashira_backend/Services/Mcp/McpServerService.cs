@@ -5,6 +5,7 @@ using nashira_backend.Data.Models;
 using nashira_backend.Exceptions;
 using IntegrationEntity = nashira_backend.Data.Models.Integration;
 using nashira_backend.Services.Net;
+using nashira_backend.Services.Ai.Enforcement;
 
 namespace nashira_backend.Services.Mcp;
 
@@ -149,6 +150,22 @@ public sealed class McpServerService : IMcpServerService
         server.LastCheckError = null;
         server.LastCheckedAt = now;
         server.UpdatedAt = now;
+
+        // A hub connection pins what this sync saw (tool hashes, Nashira's tiers) in the same save,
+        // so the enforcement never sees tool rows and a manifest from different syncs. Legacy
+        // connections are not touched.
+        if (server.Origin == ConnectionOrigin.Hub)
+        {
+            var inputs = discovered
+                .Where(t => !string.IsNullOrWhiteSpace(t.Name))
+                .Select(t => new ToolManifestInput(
+                    t.Name, t.Description,
+                    t.InputSchema.ValueKind == JsonValueKind.Undefined ? "{}" : t.InputSchema.GetRawText(),
+                    ToolManifests.HintsJson(t.ReadOnlyHint, t.DestructiveHint),
+                    TierHeuristic.ForMcpTool(t.Name, t.Description, t.DestructiveHint)))
+                .ToList();
+            await ToolManifests.StageAsync(_db, ConnectionKind.Mcp, server.McpServerId, inputs, now, ct);
+        }
 
         await _db.SaveChangesAsync(ct);
         _logger.LogInformation(

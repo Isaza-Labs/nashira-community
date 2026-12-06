@@ -81,7 +81,9 @@ public sealed class McpClient : IMcpClient
                 .Select(t => new McpToolDescriptor(
                     t.Name, t.Title, t.Description, t.JsonSchema.Clone(),
                     // An absent annotation is not a claim of harmlessness.
-                    t.ProtocolTool.Annotations?.ReadOnlyHint ?? false))
+                    t.ProtocolTool.Annotations?.ReadOnlyHint ?? false,
+                    // Only an explicit claim counts; it can raise Nashira's tier, never lower it.
+                    t.ProtocolTool.Annotations?.DestructiveHint == true))
                 .ToList();
             return result;
         }, ct);

@@ -8,8 +8,10 @@ namespace nashira_backend.Services.Mcp;
 // ReadOnlyHint is the server's own claim about itself. Carried through so it can be
 // shown and, on a server an admin has vouched for, spare the user a confirmation —
 // never believed on its own.
+// DestructiveHint is carried for the same reason, and may only ever raise Nashira's own tier.
 public sealed record McpToolDescriptor(
-    string Name, string? Title, string? Description, JsonElement InputSchema, bool ReadOnlyHint = false);
+    string Name, string? Title, string? Description, JsonElement InputSchema, bool ReadOnlyHint = false,
+    bool DestructiveHint = false);
 
 // Normalized result of a tools/call: text blocks concatenated, the optional
 // structured payload, and the server's own error flag.
