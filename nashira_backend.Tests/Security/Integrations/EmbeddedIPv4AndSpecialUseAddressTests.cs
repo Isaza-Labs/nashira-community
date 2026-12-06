@@ -118,7 +118,7 @@ public class EmbeddedIPv4AndSpecialUseAddressTests
         var metadata = IPAddress.Parse("169.254.169.254");
         foreach (var form in new[] { "64:ff9b:1::a9fe:a9fe", "64:ff9b:1:0:a9:fea9:fe00:0", "64:ff9b:1:a9:fe:a9fe::", "64:ff9b:1:a9fe:a9:fe00::" })
         {
-            Assert.Contains(metadata, EgressAddressPolicy.LocalUseNat64Candidates(IPAddress.Parse(form)));
+            Assert.Contains(metadata, EgressAddressPolicy.LocalUseNat64Readings(IPAddress.Parse(form)));
             EgressAddressPolicy.DenyReason(IPAddress.Parse(form), true, out var judged);
             Assert.Equal(metadata, judged);
         }

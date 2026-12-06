@@ -15,9 +15,10 @@ namespace nashira_backend.Services.Net;
 // site-local, multicast, unspecified, IPv4-compatible, 6to4 and Teredo; and, also always, the
 // CGNAT-hosted metadata address 100.100.100.200 and the special-use IPv4 ranges 198.18.0.0/15,
 // 192.0.0.0/24 and 192.88.99.0/24. Addresses that embed an IPv4 address are judged by the
-// address they embed: IPv4-mapped (::ffff:a.b.c.d), IPv4-translated (::ffff:0:a.b.c.d), the
-// NAT64 well-known prefix (64:ff9b::a.b.c.d) and the local-use NAT64 prefix 64:ff9b:1::/48 at
-// every well-formed RFC 6052 position.
+// address they embed: IPv4-mapped (::ffff:a.b.c.d), IPv4-translated (::ffff:0:a.b.c.d) and the
+// NAT64 well-known prefix (64:ff9b::a.b.c.d) by the one IPv4 address in their last four bytes,
+// and the local-use NAT64 prefix 64:ff9b:1::/48 by the IPv4 address read at EVERY RFC 6052
+// position (see DenyReason for the exact rule). Any other address in ::/8 is refused as reserved.
 public static class EgressAddressPolicy
 {
     /// <summary>
@@ -27,25 +28,33 @@ public static class EgressAddressPolicy
     /// </summary>
     public static string? DenyReason(IPAddress address, bool allowPrivate, out IPAddress judged, bool allowLoopback = false)
     {
-        // RFC 8215 local-use NAT64 (64:ff9b:1::/48): the IPv4 address can sit at any of the RFC 6052
-        // positions for a prefix inside the /48 (/48, /56, /64, /96). Every well-formed embedding is
-        // judged and one refused candidate refuses the address; an address in the prefix with no
-        // well-formed embedding cannot be translated safely and is refused.
+        // RFC 8215 local-use NAT64 (64:ff9b:1::/48). The IPv4 address can sit at any of the RFC 6052
+        // positions for a prefix inside the /48 (/48, /56, /64, /96), and a translator reads its own
+        // position whatever the other bits hold (RFC 6052 says translators should ignore non-zero
+        // suffix bits). So the IPv4 read at EVERY position is judged, whatever the suffix bits, and
+        // one refused reading refuses the address. A reading in 0.0.0.0/8 is skipped: that block is
+        // never a destination (RFC 1122 section 3.2.1.3, RFC 6890), and the zero padding of every
+        // well-formed embedding produces such readings at the other positions (the /96 reading of a
+        // /48 embedding is 0.0.0.0). An address whose readings are all in 0.0.0.0/8 names no
+        // destination and is refused, and so is one whose bits 64-71 (which must be zero) are not.
         if (IsNat64LocalUsePrefix(address))
         {
             judged = address;
-            var candidates = LocalUseNat64Candidates(address).ToList();
-            if (candidates.Count == 0) return "malformed NAT64 address";
-            foreach (var candidate in candidates)
+            if (address.GetAddressBytes()[8] != 0) return "malformed NAT64 address";
+            IPAddress? firstAllowed = null;
+            foreach (var reading in LocalUseNat64Readings(address))
             {
-                var reason = DenyReason(candidate, allowPrivate, out var inner, allowLoopback);
+                if (reading.GetAddressBytes()[0] == 0) continue;
+                var reason = DenyReason(reading, allowPrivate, out var inner, allowLoopback);
                 if (reason is not null)
                 {
                     judged = inner;
                     return reason;
                 }
+                firstAllowed ??= reading;
             }
-            judged = candidates[0];
+            if (firstAllowed is null) return "NAT64 address with no destination";
+            judged = firstAllowed;
             return null;
         }
 
@@ -109,6 +118,11 @@ public static class EgressAddressPolicy
             // IPv4 address that a relay connects to, so they can spell any IPv4 target.
             if (bytes[0] == 0x20 && bytes[1] == 0x02) return "6to4 IPv6 address";
             if (bytes[0] == 0x20 && bytes[1] == 0x01 && bytes[2] == 0 && bytes[3] == 0) return "Teredo IPv6 address";
+            // The rest of ::/8 is reserved by the IETF. The forms in it that carry an IPv4 address
+            // (mapped, translated, both NAT64 prefixes) were unwrapped above; anything else there is
+            // a near miss of one of them (for example the well-known prefix with the IPv4 address at
+            // a /48 position) and is refused rather than passed as an ordinary IPv6 address.
+            if (bytes[0] == 0) return "reserved IPv6 address";
             return null;
         }
 
@@ -133,26 +147,16 @@ public static class EgressAddressPolicy
         return b[0] == 0x00 && b[1] == 0x64 && b[2] == 0xff && b[3] == 0x9b && b[4] == 0x00 && b[5] == 0x01;
     }
 
-    // The IPv4 addresses an RFC 6052 translator with a prefix of length 48, 56, 64 or 96 inside
-    // 64:ff9b:1::/48 would connect to. A form counts only when it is well formed: bits 64-71 (the
-    // "u" octet, byte 8) are zero and every suffix byte after the IPv4 address is zero.
-    internal static IEnumerable<IPAddress> LocalUseNat64Candidates(IPAddress address)
+    // The IPv4 address a translator with a prefix of length 48, 56, 64 or 96 inside 64:ff9b:1::/48
+    // would read from this address, one per prefix length, whatever the u-octet (byte 8) and the
+    // suffix bytes hold: the RFC 6052 positions are [6,7,9,10], [7,9,10,11], [9,10,11,12] and
+    // [12,13,14,15]. None of them includes byte 8.
+    internal static IEnumerable<IPAddress> LocalUseNat64Readings(IPAddress address)
     {
         var b = address.GetAddressBytes();
-        if (b[8] != 0) yield break;
-        // prefix length -> (IPv4 byte positions, first suffix byte)
-        (int[] Positions, int SuffixFrom)[] layouts =
-        [
-            ([6, 7, 9, 10], 11),   // /48
-            ([7, 9, 10, 11], 12),  // /56
-            ([9, 10, 11, 12], 13), // /64
-            ([12, 13, 14, 15], 16), // /96
-        ];
-        foreach (var (positions, suffixFrom) in layouts)
-        {
-            if (suffixFrom < 16 && b.AsSpan(suffixFrom).IndexOfAnyExcept((byte)0) >= 0) continue;
+        int[][] layouts = [[6, 7, 9, 10], [7, 9, 10, 11], [9, 10, 11, 12], [12, 13, 14, 15]];
+        foreach (var positions in layouts)
             yield return new IPAddress(positions.Select(p => b[p]).ToArray());
-        }
     }
 
     // 64:ff9b::/96 (RFC 6052), the NAT64 well-known prefix: the last four bytes are an IPv4 address.
