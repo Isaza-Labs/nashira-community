@@ -159,7 +159,8 @@ public sealed class ToolCallGate : IToolCallGate
         var canUse = fresh is not null && fresh.IsHub && ConnectionAccess.CanUse(fresh, _user);
         var enabled = fresh?.Enabled ?? false;
 
-        if (c.Kind == ConnectionKind.Api && fresh is not null && fresh.IsHub) await EnsureApiManifestAsync(c.Id, ct);
+        if (c.Kind == ConnectionKind.Api && fresh is not null && fresh.IsHub && !await EnsureApiManifestAsync(c.Id, ct))
+            return await RefuseAsync(call, surface, ToolCallRefusal.ManifestMismatch, null, null, argsSha, ct);
 
         var entry = await _db.ToolManifests.AsNoTracking()
             .Where(m => m.ConnectionKind == c.Kind && m.ConnectionId == c.Id && m.Status == ToolManifestStatus.Active)
@@ -262,7 +263,7 @@ public sealed class ToolCallGate : IToolCallGate
     /// An API connection's tools are known locally (its catalogued actions and the spec operations
     /// linked to it), so its manifest is brought up to date here rather than at a sync.
     /// </summary>
-    private async Task EnsureApiManifestAsync(Guid integrationId, CancellationToken ct)
+    private async Task<bool> EnsureApiManifestAsync(Guid integrationId, CancellationToken ct)
     {
         var inputs = new List<ToolManifestInput>();
         var actions = await _db.IntegrationActions.AsNoTracking()
@@ -285,8 +286,18 @@ public sealed class ToolCallGate : IToolCallGate
                     TierHeuristic.ForApiOperation(op.Method, op.OperationId)));
         }
 
-        await ToolManifests.StageAsync(_db, ConnectionKind.Api, integrationId, inputs, DateTime.UtcNow, ct);
+        try
+        {
+            await ToolManifests.StageAsync(_db, ConnectionKind.Api, integrationId, inputs, DateTime.UtcNow, ct);
+        }
+        catch (DuplicateToolNamesException)
+        {
+            // Two catalogued actions (or operations) with one name: nothing can be pinned, so nothing runs.
+            _logger.LogWarning("tool.gate.duplicate_tool_names connection={Connection}", integrationId);
+            return false;
+        }
         await _db.SaveChangesAsync(ct);
+        return true;
     }
 
     private static string Target(string method, string path) =>

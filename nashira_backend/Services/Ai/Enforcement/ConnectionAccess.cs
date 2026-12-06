@@ -29,7 +29,7 @@ public static class ConnectionAccess
 
     /// <summary>False means "not found" to this user: nothing about the connection may be revealed.</summary>
     public static bool CanSee(ConnectionRef c, ICurrentUser user) =>
-        c.Visibility == ConnectionVisibility.Shared || IsOwner(c, user);
+        user.IsAuthenticated && (c.Visibility == ConnectionVisibility.Shared || IsOwner(c, user));
 
     public static bool CanUse(ConnectionRef c, ICurrentUser user) => user.IsAuthenticated && CanSee(c, user);
 

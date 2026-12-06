@@ -1,3 +1,4 @@
+using System.Text.Json;
 using System.Text.Json.Serialization;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
@@ -11,11 +12,14 @@ using nashira_backend.Services.Security;
 namespace nashira_backend.Controllers;
 
 // Per-tool grants and tier overrides on hub connections (Hybrid P1). Every route answers 404 while
-// Integrations:Hub is off. The service checks the connection and the caller before it reads or
-// writes anything else, and audits every change in the same save (required audit).
+// Integrations:Hub is off, before the body is read (RequireIntegrationsHub). The service checks the
+// connection and the caller before it reads or writes anything else, and audits every change in the
+// same save (required audit). Request bodies are strict: an unknown field is a 400, and every field
+// whose absence could be read as something else must be present.
 [ApiController]
 [Route("api/integrations/{id:guid}")]
 [Authorize(Policy = "Viewer")]
+[RequireIntegrationsHub]
 public class IntegrationEnforcementController : ControllerBase
 {
     private readonly ToolGrantService _grants;
@@ -27,6 +31,7 @@ public class IntegrationEnforcementController : ControllerBase
         _options = options;
     }
 
+    // The resource filter answers first; this keeps a direct call (or a missing filter) closed too.
     private void RequireHub()
     {
         if (!_options.Hub) throw new NotFoundException("not found");
@@ -40,11 +45,17 @@ public class IntegrationEnforcementController : ControllerBase
         return await _grants.ListAsync(id, ct);
     }
 
+    [JsonUnmappedMemberHandling(JsonUnmappedMemberHandling.Disallow)]
     public sealed class GrantRequest
     {
         [JsonPropertyName("tool")] public string Tool { get; set; } = string.Empty;
-        [JsonPropertyName("principal_user_id")] public Guid? PrincipalUserId { get; set; }
-        [JsonPropertyName("granted")] public bool Granted { get; set; } = true;
+
+        // Required. A user id grants that user; an explicit null grants everyone the connection is
+        // shared with (admin only). Absent is an error, never "everyone".
+        [JsonPropertyName("principal_user_id")] public JsonElement PrincipalUserId { get; set; }
+
+        // Required: true grants, false revokes. Absent is an error, never "grant".
+        [JsonPropertyName("granted")] public bool? Granted { get; set; }
     }
 
     [SkipAudit] // audited by the service, in the same save as the change
@@ -56,9 +67,19 @@ public class IntegrationEnforcementController : ControllerBase
     {
         RequireHub();
         if (string.IsNullOrWhiteSpace(req.Tool)) throw new ValidationException("tool is required");
-        return await _grants.SetGrantAsync(id, req.Tool, req.PrincipalUserId, req.Granted, ct);
+        if (req.Granted is not { } granted) throw new ValidationException("granted is required (true or false)");
+        Guid? principal = req.PrincipalUserId.ValueKind switch
+        {
+            JsonValueKind.Null => null,
+            JsonValueKind.String when req.PrincipalUserId.TryGetGuid(out var g) && g != Guid.Empty => g,
+            JsonValueKind.Undefined => throw new ValidationException(
+                "principal_user_id is required: a user id, or null for everyone the connection is shared with"),
+            _ => throw new ValidationException("principal_user_id must be a user id (GUID) or null"),
+        };
+        return await _grants.SetGrantAsync(id, req.Tool, principal, granted, ct);
     }
 
+    [JsonUnmappedMemberHandling(JsonUnmappedMemberHandling.Disallow)]
     public sealed class TierRequest
     {
         [JsonPropertyName("tool")] public string Tool { get; set; } = string.Empty;

@@ -46,6 +46,14 @@ public sealed class ConnectionOwnershipInterceptor : SaveChangesInterceptor
         if (context is null) return;
         foreach (var entry in context.ChangeTracker.Entries())
         {
+            // An origin that is not exactly one of the known values would silently fall back to the
+            // unenforced legacy path ("Hub" is not "hub"), so it is refused on insert and on update.
+            if (entry.State is EntityState.Added or EntityState.Modified
+                && (entry.Entity switch { McpServer m => m.Origin, Data.Models.Integration i => i.Origin, _ => null }) is { } origin
+                && !ConnectionOrigin.All.Contains(origin, StringComparer.Ordinal))
+                throw new InvalidOperationException(
+                    $"refusing to save a {entry.Metadata.ClrType.Name} with an unknown origin");
+
             if (entry.State != EntityState.Added || entry.Entity is not IOwnedConnection row) continue;
 
             row.OwnerUserId ??= row.CreatedBy;

@@ -5,11 +5,15 @@ namespace nashira_backend.Services.Ai.Enforcement;
 
 /// <summary>
 /// Nashira's own first guess at a tool's risk tier, from facts it can see: an API operation's HTTP
-/// method, and the words in a tool's name and description. It is deterministic and does not
-/// believe the server. A server hint may only raise the tier (a destructive hint); a read-only hint
-/// never lowers it. Unknown means write: a tool is <c>read</c> only when its name says it reads and
-/// nothing in its name or description says it changes anything. An admin can override the result
-/// (lowering is admin only).
+/// method, and the words in a tool's name and description. It is deterministic, does not believe
+/// the server, and leans strict:
+/// - a destructive verb anywhere in the name or the description makes the tool destructive;
+/// - a write verb in the name makes it write;
+/// - it is read only when the name's leading word is a read verb and the description has no write
+///   verb; anything else (an unknown leading verb such as <c>clear_list</c> or <c>db_query</c>) is write.
+/// Words are matched with their common inflections (deletes, deleting, dropped, applies, modified).
+/// A server hint may only raise the tier (a destructive hint); a read-only hint never lowers it. An
+/// admin can override the result (lowering is admin only).
 /// </summary>
 public static partial class TierHeuristic
 {
@@ -26,12 +30,16 @@ public static partial class TierHeuristic
         "add", "insert", "upload", "edit", "modify", "change", "enable", "disable", "approve",
         "reject", "close", "open", "submit", "trigger", "invoke", "sync", "import", "publish",
         "rollback", "reset", "commit", "grant", "transfer", "pay", "notify", "email", "message",
+        "clear", "save", "flush", "replace", "upsert", "cancel", "toggle", "prune", "archive", "rotate",
+        "mutate", "restore", "migrate", "lock", "unlock", "ban", "block", "unblock", "suspend", "resume",
+        "deactivate", "activate", "register", "unregister", "increment", "decrement",
     };
 
-    private static readonly HashSet<string> ReadWords = new(StringComparer.Ordinal)
+    // Verbs only: a read-sounding noun (status, info, health) as the leading word is not enough.
+    private static readonly HashSet<string> ReadVerbs = new(StringComparer.Ordinal)
     {
-        "get", "list", "read", "search", "describe", "show", "fetch", "query", "status", "count",
-        "find", "lookup", "view", "inspect", "check", "info", "stat", "stats", "ping", "health",
+        "get", "list", "read", "search", "describe", "show", "fetch", "query", "find", "lookup",
+        "view", "inspect", "check", "count", "ping",
     };
 
     private static readonly HashSet<string> ReadMethods = new(StringComparer.OrdinalIgnoreCase) { "GET", "HEAD", "OPTIONS" };
@@ -39,32 +47,34 @@ public static partial class TierHeuristic
     /// <summary>The tier for an MCP tool from its name and description, raised (never lowered) by a destructive hint.</summary>
     public static string ForMcpTool(string name, string? description, bool destructiveHint)
     {
-        var tier = FromWords(Words(name), WithStems(Words(description)));
+        var tier = FromWords(Words(name), WithNameStems(Words(name)), WithStems(Words(description)));
         return destructiveHint ? Max(tier, ToolRiskTier.Destructive) : tier;
     }
 
     /// <summary>
     /// The tier for an API operation: GET, HEAD and OPTIONS read; DELETE is destructive; anything else
-    /// writes. The operation id's words can only raise it: a GET named <c>deleteUser</c> is
-    /// destructive, and a POST named <c>searchDevices</c> stays write (lowering it is an admin override).
+    /// writes. The operation id's words can only raise it: a GET named <c>deleteUser</c> (or
+    /// <c>deletesUser</c>) is destructive, and a POST named <c>searchDevices</c> stays write (lowering it
+    /// is an admin override).
     /// </summary>
     public static string ForApiOperation(string method, string operationId)
     {
         var byMethod = ReadMethods.Contains(method)
             ? ToolRiskTier.Read
             : string.Equals(method, "DELETE", StringComparison.OrdinalIgnoreCase) ? ToolRiskTier.Destructive : ToolRiskTier.Write;
-        var words = Words(operationId);
+        var words = WithNameStems(Words(operationId));
         var byName = words.Overlaps(DestructiveWords) ? ToolRiskTier.Destructive
             : words.Overlaps(WriteWords) ? ToolRiskTier.Write
             : ToolRiskTier.Read;
         return Max(byMethod, byName);
     }
 
-    private static string FromWords(HashSet<string> name, HashSet<string> description)
+    private static string FromWords(List<string> nameInOrder, HashSet<string> name, HashSet<string> description)
     {
-        if (name.Overlaps(DestructiveWords)) return ToolRiskTier.Destructive;
+        if (name.Overlaps(DestructiveWords) || description.Overlaps(DestructiveWords)) return ToolRiskTier.Destructive;
         if (name.Overlaps(WriteWords)) return ToolRiskTier.Write;
-        if (name.Overlaps(ReadWords) && !description.Overlaps(DestructiveWords) && !description.Overlaps(WriteWords))
+        var leading = nameInOrder.Count > 0 ? nameInOrder[0] : null;
+        if (leading is not null && WithNameStems([leading]).Overlaps(ReadVerbs) && !description.Overlaps(WriteWords))
             return ToolRiskTier.Read;
         return ToolRiskTier.Write;
     }
@@ -72,27 +82,47 @@ public static partial class TierHeuristic
     private static string Max(string a, string b) => ToolRiskTier.Rank(a) >= ToolRiskTier.Rank(b) ? a : b;
 
     /// <summary>
-    /// The words plus their likely base forms (deletes, deleted, deleting: delete), for prose. Only a
-    /// description is stemmed: it can only stop a tool from counting as read, so a stem that is wrong
-    /// costs an approval, never a missing one.
+    /// Base forms for prose: -s, -es, -ies, -ing, -ed, -ied, with doubled consonants (dropped, running)
+    /// and a dropped final e (deleting). A wrong stem can only add a word, which can only make a tool
+    /// stricter.
     /// </summary>
-    internal static HashSet<string> WithStems(HashSet<string> words)
+    internal static HashSet<string> WithStems(IEnumerable<string> words) => Stem(words, pastTense: true);
+
+    /// <summary>
+    /// Base forms for names and operation ids: as for prose, but past-tense forms are kept as they are,
+    /// so <c>list_deleted_items</c> is not a delete.
+    /// </summary>
+    internal static HashSet<string> WithNameStems(IEnumerable<string> words) => Stem(words, pastTense: false);
+
+    private static HashSet<string> Stem(IEnumerable<string> words, bool pastTense)
     {
-        var all = new HashSet<string>(words, StringComparer.Ordinal);
+        var all = new HashSet<string>(StringComparer.Ordinal);
         foreach (var w in words)
         {
-            if (w.Length > 4 && w.EndsWith("ing", StringComparison.Ordinal)) { all.Add(w[..^3]); all.Add(w[..^3] + "e"); }
-            if (w.Length > 3 && w.EndsWith("ed", StringComparison.Ordinal)) { all.Add(w[..^2]); all.Add(w[..^1]); }
+            all.Add(w);
+            if (w.Length > 4 && w.EndsWith("ies", StringComparison.Ordinal)) all.Add(w[..^3] + "y");
             if (w.Length > 3 && w.EndsWith("es", StringComparison.Ordinal)) all.Add(w[..^2]);
             if (w.Length > 2 && w.EndsWith('s')) all.Add(w[..^1]);
+            if (w.Length > 4 && w.EndsWith("ing", StringComparison.Ordinal)) AddBase(all, w[..^3]);
+            if (!pastTense) continue;
+            if (w.Length > 4 && w.EndsWith("ied", StringComparison.Ordinal)) all.Add(w[..^3] + "y");
+            if (w.Length > 3 && w.EndsWith("ed", StringComparison.Ordinal)) AddBase(all, w[..^2]);
         }
         return all;
     }
 
-    /// <summary>Lower-case words: split on anything not a letter or digit, and at camelCase boundaries.</summary>
-    internal static HashSet<string> Words(string? text)
+    // "delet" -> delet, delete; "dropp" -> dropp, drop; "runn" -> run.
+    private static void AddBase(HashSet<string> all, string stem)
     {
-        var words = new HashSet<string>(StringComparer.Ordinal);
+        all.Add(stem);
+        all.Add(stem + "e");
+        if (stem.Length > 2 && stem[^1] == stem[^2] && !"aeiou".Contains(stem[^1])) all.Add(stem[..^1]);
+    }
+
+    /// <summary>Lower-case words in order: split on anything not a letter or digit, and at camelCase boundaries.</summary>
+    internal static List<string> Words(string? text)
+    {
+        var words = new List<string>();
         if (string.IsNullOrEmpty(text)) return words;
         foreach (Match m in WordPattern().Matches(text))
             words.Add(m.Value.ToLowerInvariant());

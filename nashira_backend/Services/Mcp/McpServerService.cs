@@ -82,6 +82,18 @@ public sealed class McpServerService : IMcpServerService
             throw new ValidationException($"could not list tools on '{server.Name}': {ex.Message}");
         }
 
+        // A hub server that lists one tool name twice cannot be pinned: which of the two would the
+        // tool rows, the manifest and the grants describe? The sync is refused before anything is
+        // changed, so the tool rows and the pinned manifest stay as they were.
+        if (server.Origin == ConnectionOrigin.Hub
+            && ToolManifests.DuplicateNames(discovered.Where(t => !string.IsNullOrWhiteSpace(t.Name)).Select(t => t.Name)) is { Count: > 0 })
+        {
+            _logger.LogWarning("mcp.tools.duplicate_names server={Server}", server.McpServerId);
+            throw new ValidationException(
+                $"could not sync '{server.Name}': it lists the same tool name more than once; nothing was changed",
+                DuplicateToolNamesException.Code);
+        }
+
         var existing = await _db.McpTools.Where(t => t.McpServerId == serverId).ToListAsync(ct);
         var byName = existing.ToDictionary(t => t.Name, StringComparer.Ordinal);
 

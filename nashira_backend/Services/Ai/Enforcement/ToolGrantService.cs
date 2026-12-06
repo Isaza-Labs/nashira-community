@@ -1,4 +1,5 @@
 using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.ChangeTracking;
 using nashira_backend.Data.Db;
 using nashira_backend.Data.Models;
 using nashira_backend.Exceptions;
@@ -83,6 +84,7 @@ public sealed class ToolGrantService
     public async Task<GrantView?> SetGrantAsync(Guid connectionId, string tool, Guid? principalUserId, bool granted, CancellationToken ct)
     {
         var c = await ManagedHubConnectionAsync(connectionId, ct);
+        if (principalUserId == Guid.Empty) throw new ValidationException("principal_user_id must be a user id or null");
         if (principalUserId is null)
         {
             if (!ConnectionAccess.IsAdmin(_user))
@@ -90,7 +92,7 @@ public sealed class ToolGrantService
             if (c.Visibility != ConnectionVisibility.Shared)
                 throw new ValidationException("an owner-only connection can only be enabled for its owner");
         }
-        else if (c.Visibility == ConnectionVisibility.OwnerOnly && principalUserId != c.OwnerUserId)
+        else if (c.Visibility != ConnectionVisibility.Shared && principalUserId != c.OwnerUserId)
         {
             throw new ValidationException("an owner-only connection can only be enabled for its owner");
         }
@@ -105,8 +107,8 @@ public sealed class ToolGrantService
         {
             if (live.Count == 0) return null;
             foreach (var g in live) g.RevokedAt = now;
-            await _audit.LogRequiredAsync(HybridAuditEvents.Grant.EntityType, live[0].ToolGrantId, HybridAuditEvents.Grant.Cleared,
-                new { connection_kind = c.Kind, connection_id = c.Id, tool, principal_user_id = principalUserId }, ct);
+            await AuditOrRevertAsync(HybridAuditEvents.Grant.EntityType, live[0].ToolGrantId, HybridAuditEvents.Grant.Cleared,
+                new { connection_kind = c.Kind, connection_id = c.Id, tool, principal_user_id = principalUserId }, live, ct);
             return null;
         }
 
@@ -127,8 +129,9 @@ public sealed class ToolGrantService
             PrincipalUserId = principalUserId, GrantedBy = _user.UserId, GrantedToolSha256 = entry.ToolSha256, CreatedAt = now,
         };
         _db.ToolGrants.Add(grant);
-        await _audit.LogRequiredAsync(HybridAuditEvents.Grant.EntityType, grant.ToolGrantId, HybridAuditEvents.Grant.Set,
-            new { connection_kind = c.Kind, connection_id = c.Id, tool, principal_user_id = principalUserId, tool_sha256 = entry.ToolSha256 }, ct);
+        await AuditOrRevertAsync(HybridAuditEvents.Grant.EntityType, grant.ToolGrantId, HybridAuditEvents.Grant.Set,
+            new { connection_kind = c.Kind, connection_id = c.Id, tool, principal_user_id = principalUserId, tool_sha256 = entry.ToolSha256 },
+            [.. live, grant], ct);
         return ToView(grant, true);
     }
 
@@ -138,8 +141,8 @@ public sealed class ToolGrantService
     /// </summary>
     public async Task<ToolView> SetTierAsync(Guid connectionId, string tool, string tier, CancellationToken ct)
     {
-        if (!ToolRiskTier.All.Contains(tier)) throw new ValidationException("tier must be read, write, destructive or blocked");
         var c = await ManagedHubConnectionAsync(connectionId, ct);
+        if (!ToolRiskTier.All.Contains(tier)) throw new ValidationException("tier must be read, write, destructive or blocked");
         var entry = await ActiveEntryAsync(c, tool, ct)
             ?? throw new NotFoundException("the tool is not in this connection's current tool list", ToolCallRefusal.ManifestMismatch);
         var policy = await _db.ToolPolicies
@@ -155,9 +158,36 @@ public sealed class ToolGrantService
         policy.RiskTier = tier;
         policy.TierSource = admin ? ToolTierSource.Admin : ToolTierSource.Owner;
         policy.UpdatedAt = DateTime.UtcNow;
-        await _audit.LogRequiredAsync(HybridAuditEvents.Tier.EntityType, c.Id, HybridAuditEvents.Tier.Overridden,
-            new { connection_kind = c.Kind, connection_id = c.Id, tool, before, after = tier, tool_sha256 = entry.ToolSha256 }, ct);
+        await AuditOrRevertAsync(HybridAuditEvents.Tier.EntityType, c.Id, HybridAuditEvents.Tier.Overridden,
+            new { connection_kind = c.Kind, connection_id = c.Id, tool, before, after = tier, tool_sha256 = entry.ToolSha256 }, [policy], ct);
         return ToView(entry, policy);
+    }
+
+    // The required audit commits the staged change with it. When it fails nothing was saved, and the
+    // staged rows are taken back out of the shared change tracker, so a later save in the same scope
+    // cannot persist an unaudited change.
+    private async Task AuditOrRevertAsync(string entityType, Guid entityId, string action, object after,
+        IEnumerable<object> staged, CancellationToken ct)
+    {
+        try
+        {
+            await _audit.LogRequiredAsync(entityType, entityId, action, after, ct);
+        }
+        catch
+        {
+            foreach (var row in staged) Revert(_db.Entry(row));
+            throw;
+        }
+    }
+
+    private static void Revert(EntityEntry entry)
+    {
+        if (entry.State == EntityState.Added) entry.State = EntityState.Detached;
+        else if (entry.State == EntityState.Modified)
+        {
+            entry.CurrentValues.SetValues(entry.OriginalValues);
+            entry.State = EntityState.Unchanged;
+        }
     }
 
     private static GrantView ToView(ToolGrant g, bool current) =>
