@@ -287,141 +287,49 @@ public sealed class RedirectRefusedException(int statusCode, RedirectRefusalReas
     ///   <see cref="EgressRefusedException.IncompleteReason"/> reason, wrapped in an HttpRequestException
     ///   as a transport refusal is: the failure is a budget cut with a live caller, a redirect may have
     ///   been in hand, so it is not reported as a timeout to retry (fail closed).
-    /// The search is the same bounded, de-duplicated walk as <see cref="Search"/>.
+    /// The search is the shared bounded, de-duplicated walk (<see cref="ExceptionGraph"/>).
     /// </summary>
     public static Exception? FromInterruptedCheck(Exception failure, CancellationToken callerToken)
     {
         if (RequestBudget.OriginalOf(callerToken).IsCancellationRequested) return null;
-        var outcome = SearchGraph(failure, static e => e is RedirectCheckInterruptedException, out var found);
+        var outcome = ExceptionGraph.Search(failure, static e => e is RedirectCheckInterruptedException, out var found);
         return outcome switch
         {
-            RedirectSearchOutcome.Found => new RedirectRefusedException(
+            ExceptionGraphOutcome.Found => new RedirectRefusedException(
                 ((RedirectCheckInterruptedException)found!).StatusCode, RedirectRefusalReason.TargetNotChecked),
-            RedirectSearchOutcome.Incomplete => new HttpRequestException(
+            ExceptionGraphOutcome.Incomplete => new HttpRequestException(
                 EgressRefusedException.FinalMessage, new EgressRefusedException(EgressRefusedException.IncompleteReason)),
             _ => null,
         };
     }
 
-    /// <summary>The deepest level of an exception graph that is searched (the failure itself is level 0).</summary>
-    internal const int MaxSearchDepth = 8;
+    /// <summary>Levels of an exception graph that are searched (see <see cref="ExceptionGraph.MaxDepth"/>).</summary>
+    internal const int MaxSearchDepth = ExceptionGraph.MaxDepth;
 
     /// <summary>The most distinct exceptions examined in one search, however the graph is shaped.</summary>
-    internal const int MaxSearchNodes = 64;
+    internal const int MaxSearchNodes = ExceptionGraph.MaxNodes;
 
-    /// <summary>
-    /// The most child links followed in one search. Links to an exception that was already examined cost
-    /// nothing against <see cref="MaxSearchNodes"/>, so this is what bounds a very wide or repetitive list.
-    /// </summary>
-    internal const int MaxSearchLinks = 256;
+    /// <summary>The most child links followed in one search (see <see cref="ExceptionGraph.MaxLinks"/>).</summary>
+    internal const int MaxSearchLinks = ExceptionGraph.MaxLinks;
 
     /// <summary>
     /// Looks for the refusal behind a failure. A client library between the transport and the caller (the
     /// MCP SDK, for one) may wrap what the handler threw, so the graph of inner exceptions (every child of an
     /// <see cref="AggregateException"/> included) is searched instead of relying on the outermost type.
-    /// The walk is depth-first and visits children in order. An exception reached again by a shorter path
-    /// is searched again from there, so what is found does not depend on which path got to it first.
-    /// One node budget, one link budget and one depth limit cover the whole search. There are three answers:
+    /// The walk is the one every refusal search shares (<see cref="ExceptionGraph"/>), with its limits.
+    /// There are three answers:
     /// <see cref="RedirectSearchOutcome.Found"/>; <see cref="RedirectSearchOutcome.NotFound"/>, which means
     /// every exception in the graph was examined; and <see cref="RedirectSearchOutcome.Incomplete"/>, which
     /// means a limit stopped the search before it could say. A caller must treat the last one as unknown:
     /// it neither reports a refusal nor reads the exception graph's text.
     /// </summary>
     public static RedirectSearch Search(Exception? error) =>
-        SearchGraph(error, static e => e is RedirectRefusedException, out var found) switch
+        ExceptionGraph.Search(error, static e => e is RedirectRefusedException, out var found) switch
         {
-            RedirectSearchOutcome.Found => RedirectSearch.FoundResult((RedirectRefusedException)found!),
-            RedirectSearchOutcome.Incomplete => RedirectSearch.IncompleteResult,
+            ExceptionGraphOutcome.Found => RedirectSearch.FoundResult((RedirectRefusedException)found!),
+            ExceptionGraphOutcome.Incomplete => RedirectSearch.IncompleteResult,
             _ => RedirectSearch.NotFoundResult,
         };
-
-    // The bounded walk behind Search and FromInterruptedCheck: depth-first, children in order, each
-    // distinct exception examined once per depth (references are compared, so a repeated child costs a
-    // link, not a node), and one node budget, one link budget and one depth limit for the whole graph.
-    private static RedirectSearchOutcome SearchGraph(Exception? error, Func<Exception, bool> match, out Exception? found)
-    {
-        found = null;
-        if (error is null) return RedirectSearchOutcome.NotFound;
-
-        var depthOf = new Dictionary<Exception, int>(ReferenceEqualityComparer.Instance);
-        var cutShort = new HashSet<Exception>(ReferenceEqualityComparer.Instance);
-        var path = new Stack<SearchFrame>();
-        var links = 0;
-
-        Exception? entering = error;
-        var enteringDepth = 0;
-        while (true)
-        {
-            if (entering is not null)
-            {
-                var node = entering;
-                var depth = enteringDepth;
-                entering = null;
-
-                if (depthOf.TryGetValue(node, out var seenAt))
-                {
-                    // Already searched from here or from a shallower point: nothing new below it.
-                    if (seenAt <= depth) continue;
-                }
-                else if (depthOf.Count >= MaxSearchNodes)
-                {
-                    return RedirectSearchOutcome.Incomplete;
-                }
-                depthOf[node] = depth;
-
-                if (match(node))
-                {
-                    found = node;
-                    return RedirectSearchOutcome.Found;
-                }
-
-                var children = ChildrenOf(node);
-                if (children.Count == 0)
-                {
-                    cutShort.Remove(node);
-                }
-                else if (depth + 1 >= MaxSearchDepth)
-                {
-                    cutShort.Add(node);
-                }
-                else
-                {
-                    cutShort.Remove(node);
-                    path.Push(new SearchFrame(depth, children));
-                }
-                continue;
-            }
-
-            if (path.Count == 0) break;
-            var frame = path.Peek();
-            if (frame.Next >= frame.Children.Count)
-            {
-                path.Pop();
-                continue;
-            }
-            if (++links > MaxSearchLinks) return RedirectSearchOutcome.Incomplete;
-            entering = frame.Children[frame.Next++];
-            enteringDepth = frame.Depth + 1;
-        }
-
-        // An exception whose children sat below the depth limit, and that was not searched again from a
-        // shallower point, leaves the answer open.
-        return cutShort.Count > 0 ? RedirectSearchOutcome.Incomplete : RedirectSearchOutcome.NotFound;
-    }
-
-    private static IReadOnlyList<Exception> ChildrenOf(Exception error) => error switch
-    {
-        AggregateException aggregate => aggregate.InnerExceptions,
-        { InnerException: { } inner } => [inner],
-        _ => [],
-    };
-
-    private sealed class SearchFrame(int depth, IReadOnlyList<Exception> children)
-    {
-        public int Depth { get; } = depth;
-        public IReadOnlyList<Exception> Children { get; } = children;
-        public int Next { get; set; }
-    }
 }
 
 public enum RedirectSearchOutcome

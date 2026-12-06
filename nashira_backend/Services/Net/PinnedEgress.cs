@@ -151,19 +151,21 @@ public sealed class EgressRefusedException(string reason)
     /// <summary>Reason of the refusal <see cref="Find"/> returns when a search limit stopped it.</summary>
     public const string IncompleteReason = "inspection_incomplete";
 
-    internal const int MaxSearchDepth = 8;
-    internal const int MaxSearchNodes = 64;
-    internal const int MaxSearchLinks = 256;
+    internal const int MaxSearchDepth = ExceptionGraph.MaxDepth;
+    internal const int MaxSearchNodes = ExceptionGraph.MaxNodes;
+    internal const int MaxSearchLinks = ExceptionGraph.MaxLinks;
 
     /// <summary>
     /// The refusal behind a failure, or null when the whole exception graph was searched and holds none.
     /// The transport wraps what the ConnectCallback threw in an HttpRequestException, and a client library
     /// (the MCP SDK) may wrap that again, so inner exceptions and every child of an AggregateException are
-    /// searched, breadth-first. The work is bounded three ways: at most 8 levels deep, 64
-    /// distinct exceptions examined, and 256 child links followed (so a very wide aggregate, or one that
-    /// repeats the same exception many times, costs no more than that). When a limit stops the search
-    /// before it can say, the answer is NOT "absent": it fails closed and returns a refusal with reason
-    /// <see cref="IncompleteReason"/>, which callers treat as final (no retry) like any other refusal.
+    /// searched. The walk is the one every refusal search shares (<see cref="ExceptionGraph"/>): eight
+    /// levels (the failure is level 0), 64 distinct exceptions examined and 256 child links followed (so a
+    /// very wide aggregate, or one that repeats the same exception many times, costs no more than that).
+    /// When a limit stops the search before it can say, the answer is NOT "absent": it fails closed and
+    /// returns a refusal with reason <see cref="IncompleteReason"/>, which callers treat as final (no
+    /// retry) like any other refusal. Because the walk is shared, a null here also means a redirect search
+    /// of the same graph finishes.
     /// </summary>
     public static EgressRefusedException? Find(Exception? error)
     {
@@ -181,34 +183,9 @@ public sealed class EgressRefusedException(string reason)
 
     private static EgressRefusedException? Search(Exception? error, out bool incomplete)
     {
-        incomplete = false;
-        if (error is null) return null;
-        var queue = new Queue<(Exception Node, int Depth)>();
-        var seen = new HashSet<Exception>(ReferenceEqualityComparer.Instance);
-        var links = 0;
-        queue.Enqueue((error, 0));
-        while (queue.Count > 0)
-        {
-            var (node, depth) = queue.Dequeue();
-            if (!seen.Add(node)) continue;
-            if (seen.Count > MaxSearchNodes) { incomplete = true; return null; }
-            if (node is EgressRefusedException refused) return refused;
-
-            IReadOnlyList<Exception> children = node switch
-            {
-                AggregateException aggregate => aggregate.InnerExceptions,
-                { InnerException: { } inner } => [inner],
-                _ => [],
-            };
-            if (children.Count == 0) continue;
-            if (depth + 1 > MaxSearchDepth) { incomplete = true; return null; }
-            foreach (var child in children)
-            {
-                if (++links > MaxSearchLinks) { incomplete = true; return null; }
-                queue.Enqueue((child, depth + 1));
-            }
-        }
-        return null;
+        var outcome = ExceptionGraph.Search(error, static e => e is EgressRefusedException, out var found);
+        incomplete = outcome == ExceptionGraphOutcome.Incomplete;
+        return found as EgressRefusedException;
     }
 }
 
