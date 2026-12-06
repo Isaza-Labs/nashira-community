@@ -98,8 +98,7 @@ public sealed class IntegrationHealthChecker : IIntegrationHealthChecker
                     "with a redirect; configure the final token URL", RedirectRefusedException.Code);
             }
 
-            using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-            cts.CancelAfter(Timeout);
+            using var cts = RequestBudget.Start(ct, Timeout);
 
             var client = _httpFactory.CreateClient(EgressClients.Name(
                 integration.VerifySsl ? IntegrationHttpClients.Secure : IntegrationHttpClients.Insecure,

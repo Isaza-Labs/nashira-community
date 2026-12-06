@@ -100,13 +100,11 @@ public sealed class McpClient : IMcpClient
         McpServer server, Func<SdkClient, CancellationToken, Task<T>> op, CancellationToken ct)
     {
         // One deadline over the whole call, started before the connection is built.
-        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct);
-        deadline.CancelAfter(_callDeadline);
+        using var deadline = RequestBudget.Start(ct, _callDeadline);
 
         var conn = await _factory.CreateAsync(server, deadline.Token);
 
-        using var cts = CancellationTokenSource.CreateLinkedTokenSource(deadline.Token);
-        cts.CancelAfter(OperationTimeout);
+        using var cts = RequestBudget.Start(deadline.Token, OperationTimeout);
 
         var httpClient = _httpFactory.CreateClient(McpHttpClients.For(conn.TlsSkipVerify, conn.AllowPrivateNetwork));
 

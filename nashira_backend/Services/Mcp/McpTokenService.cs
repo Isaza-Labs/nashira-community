@@ -218,8 +218,7 @@ public sealed class McpTokenService : IMcpTokenService
             "Basic",
             Convert.ToBase64String(Encoding.UTF8.GetBytes($"{auth.ClientId}:{auth.ClientSecret}")));
 
-        using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-        cts.CancelAfter(RequestTimeout);
+        using var cts = RequestBudget.Start(ct, RequestTimeout);
 
         var client = _httpFactory.CreateClient(McpHttpClients.For(server.TlsSkipVerify, server.AllowPrivateNetwork));
 

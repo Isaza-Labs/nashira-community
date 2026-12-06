@@ -301,8 +301,7 @@ public sealed class IntegrationOAuthTokenService : IIntegrationOAuthTokenService
                 "Basic", Convert.ToBase64String(Encoding.UTF8.GetBytes($"{clientId}:{clientSecret}")));
         }
 
-        using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-        cts.CancelAfter(RequestTimeout);
+        using var cts = RequestBudget.Start(ct, RequestTimeout);
 
         using var response = await client.SendGuardedAsync(request, cts.Token, ct);
         var body = await response.Content.ReadAsStringAsync(cts.Token);

@@ -1,3 +1,5 @@
+using System.Runtime.ExceptionServices;
+using System.Collections.Concurrent;
 using nashira_backend.Services.Integration;
 using nashira_backend.Services.Mcp;
 using System.Net.Security;
@@ -157,9 +159,9 @@ public static class GuardedSend
         {
             return await client.SendAsync(request, completion, budget);
         }
-        catch (OperationCanceledException ex) when (RedirectRefusedException.FromInterruptedCheck(ex, caller) is { } refused)
+        catch (OperationCanceledException ex) when (RedirectRefusedException.FromInterruptedCheck(ex, caller) is { } final)
         {
-            throw refused;
+            throw final;
         }
     }
 
@@ -174,10 +176,75 @@ public static class GuardedSend
         {
             return await operation();
         }
-        catch (Exception ex) when (RedirectRefusedException.FromInterruptedCheck(ex, caller) is { } refused)
+        catch (Exception ex) when (RedirectRefusedException.FromInterruptedCheck(ex, caller) is { } final)
         {
-            throw refused;
+            throw final;
         }
+    }
+}
+
+/// <summary>
+/// A time budget a sender owns on top of its caller's token (a per-request timeout, an attempt
+/// budget, the MCP call deadline). Every such budget in front of a guarded send is created here, so
+/// the token of the ORIGINAL caller can always be found behind any number of nested budgets: a
+/// budget started from another budget's token records the first one's caller, not the budget. The
+/// redirect classifier and <see cref="CallerCancellation"/> ask "did the caller stop waiting?" of
+/// that original token, so a budget cancelled at any nesting depth is never mistaken for the caller.
+/// </summary>
+public sealed class RequestBudget : IDisposable
+{
+    private static readonly ConcurrentDictionary<CancellationToken, CancellationToken> Originals = new();
+
+    private readonly CancellationTokenSource _source;
+
+    private RequestBudget(CancellationToken caller, TimeSpan budget)
+    {
+        Caller = OriginalOf(caller);
+        _source = CancellationTokenSource.CreateLinkedTokenSource(caller);
+        Token = _source.Token;
+        Originals[Token] = Caller;
+        _source.CancelAfter(budget);
+    }
+
+    /// <summary>Starts a budget of <paramref name="budget"/> on top of <paramref name="caller"/>.</summary>
+    public static RequestBudget Start(CancellationToken caller, TimeSpan budget) => new(caller, budget);
+
+    /// <summary>The token to send under: cancelled when the budget runs out or the caller cancels.</summary>
+    public CancellationToken Token { get; }
+
+    /// <summary>The original caller's token behind this budget (never a budget's own token).</summary>
+    public CancellationToken Caller { get; }
+
+    /// <summary>True once the budget or the caller has cancelled.</summary>
+    public bool IsCancellationRequested => Token.IsCancellationRequested;
+
+    /// <summary>The original caller behind <paramref name="token"/>: itself unless it is a budget's token.</summary>
+    public static CancellationToken OriginalOf(CancellationToken token) =>
+        Originals.TryGetValue(token, out var original) ? original : token;
+
+    public void Dispose()
+    {
+        Originals.TryRemove(Token, out _);
+        _source.Dispose();
+    }
+}
+
+/// <summary>
+/// One rule for every place that maps a failure to an error result: when the original caller (see
+/// <see cref="RequestBudget"/>) has cancelled, the failure is cancellation, whatever it looks like.
+/// It is rethrown as such (an OperationCanceledException as it is, anything else wrapped in one), never
+/// turned into a retryable error, a needs-authorization status or a stored error text. Used as the
+/// first catch: <c>catch (Exception ex) when (CallerCancellation.Applies(ct)) { CallerCancellation.Throw(ex, ct); throw; }</c>.
+/// </summary>
+public static class CallerCancellation
+{
+    public static bool Applies(CancellationToken caller) => RequestBudget.OriginalOf(caller).IsCancellationRequested;
+
+    [System.Diagnostics.CodeAnalysis.DoesNotReturn]
+    public static void Throw(Exception failure, CancellationToken caller)
+    {
+        if (failure is OperationCanceledException) ExceptionDispatchInfo.Capture(failure).Throw();
+        throw new OperationCanceledException("the caller cancelled the request", failure, RequestBudget.OriginalOf(caller));
     }
 }
 
@@ -210,32 +277,30 @@ public sealed class RedirectRefusedException(int statusCode, RedirectRefusalReas
     public RedirectRefusalReason Reason { get; } = reason;
 
     /// <summary>
-    /// The final refusal for a redirect whose target check was cancelled by a request-local budget,
-    /// or null when <paramref name="callerToken"/> (the caller's own token) is cancelled (the caller
-    /// stopped waiting, which stays cancellation) or no interrupted check is in the failure. Inner
-    /// exceptions and aggregate children are followed to a bounded depth and count: HttpClient wraps a
-    /// cancellation in TaskCanceledException and, for its own timeout, TimeoutException, and the MCP
-    /// SDK can wrap again.
+    /// What a failure means for a redirect whose target check may have been cut off, judged against
+    /// the ORIGINAL caller behind <paramref name="callerToken"/> (see <see cref="RequestBudget"/>):
+    /// - null when that caller is cancelled (it stopped waiting, which stays cancellation), or when
+    ///   the whole exception graph was searched and holds no interrupted check;
+    /// - a <see cref="RedirectRefusedException"/> with <see cref="RedirectRefusalReason.TargetNotChecked"/>
+    ///   when an interrupted check is in the graph;
+    /// - when a search limit stopped the search before it could say, a final egress refusal with the
+    ///   <see cref="EgressRefusedException.IncompleteReason"/> reason, wrapped in an HttpRequestException
+    ///   as a transport refusal is: the failure is a budget cut with a live caller, a redirect may have
+    ///   been in hand, so it is not reported as a timeout to retry (fail closed).
+    /// The search is the same bounded, de-duplicated walk as <see cref="Search"/>.
     /// </summary>
-    public static RedirectRefusedException? FromInterruptedCheck(Exception failure, CancellationToken callerToken)
+    public static Exception? FromInterruptedCheck(Exception failure, CancellationToken callerToken)
     {
-        if (callerToken.IsCancellationRequested) return null;
-        // Breadth-first over inner exceptions and aggregate children, bounded by depth and node count.
-        var pending = new Queue<(Exception E, int Depth)>();
-        pending.Enqueue((failure, 0));
-        var visited = 0;
-        while (pending.Count > 0 && visited++ < 64)
+        if (RequestBudget.OriginalOf(callerToken).IsCancellationRequested) return null;
+        var outcome = SearchGraph(failure, static e => e is RedirectCheckInterruptedException, out var found);
+        return outcome switch
         {
-            var (e, depth) = pending.Dequeue();
-            if (e is RedirectCheckInterruptedException interrupted)
-                return new RedirectRefusedException(interrupted.StatusCode, RedirectRefusalReason.TargetNotChecked);
-            if (depth >= MaxSearchDepth) continue;
-            if (e is AggregateException aggregate)
-                foreach (var child in aggregate.InnerExceptions) pending.Enqueue((child, depth + 1));
-            else if (e.InnerException is { } inner)
-                pending.Enqueue((inner, depth + 1));
-        }
-        return null;
+            RedirectSearchOutcome.Found => new RedirectRefusedException(
+                ((RedirectCheckInterruptedException)found!).StatusCode, RedirectRefusalReason.TargetNotChecked),
+            RedirectSearchOutcome.Incomplete => new HttpRequestException(
+                EgressRefusedException.FinalMessage, new EgressRefusedException(EgressRefusedException.IncompleteReason)),
+            _ => null,
+        };
     }
 
     /// <summary>The deepest level of an exception graph that is searched (the failure itself is level 0).</summary>
@@ -262,9 +327,21 @@ public sealed class RedirectRefusedException(int statusCode, RedirectRefusalReas
     /// means a limit stopped the search before it could say. A caller must treat the last one as unknown:
     /// it neither reports a refusal nor reads the exception graph's text.
     /// </summary>
-    public static RedirectSearch Search(Exception? error)
+    public static RedirectSearch Search(Exception? error) =>
+        SearchGraph(error, static e => e is RedirectRefusedException, out var found) switch
+        {
+            RedirectSearchOutcome.Found => RedirectSearch.FoundResult((RedirectRefusedException)found!),
+            RedirectSearchOutcome.Incomplete => RedirectSearch.IncompleteResult,
+            _ => RedirectSearch.NotFoundResult,
+        };
+
+    // The bounded walk behind Search and FromInterruptedCheck: depth-first, children in order, each
+    // distinct exception examined once per depth (references are compared, so a repeated child costs a
+    // link, not a node), and one node budget, one link budget and one depth limit for the whole graph.
+    private static RedirectSearchOutcome SearchGraph(Exception? error, Func<Exception, bool> match, out Exception? found)
     {
-        if (error is null) return RedirectSearch.NotFoundResult;
+        found = null;
+        if (error is null) return RedirectSearchOutcome.NotFound;
 
         var depthOf = new Dictionary<Exception, int>(ReferenceEqualityComparer.Instance);
         var cutShort = new HashSet<Exception>(ReferenceEqualityComparer.Instance);
@@ -288,11 +365,15 @@ public sealed class RedirectRefusedException(int statusCode, RedirectRefusalReas
                 }
                 else if (depthOf.Count >= MaxSearchNodes)
                 {
-                    return RedirectSearch.IncompleteResult;
+                    return RedirectSearchOutcome.Incomplete;
                 }
                 depthOf[node] = depth;
 
-                if (node is RedirectRefusedException refused) return RedirectSearch.FoundResult(refused);
+                if (match(node))
+                {
+                    found = node;
+                    return RedirectSearchOutcome.Found;
+                }
 
                 var children = ChildrenOf(node);
                 if (children.Count == 0)
@@ -318,14 +399,14 @@ public sealed class RedirectRefusedException(int statusCode, RedirectRefusalReas
                 path.Pop();
                 continue;
             }
-            if (++links > MaxSearchLinks) return RedirectSearch.IncompleteResult;
+            if (++links > MaxSearchLinks) return RedirectSearchOutcome.Incomplete;
             entering = frame.Children[frame.Next++];
             enteringDepth = frame.Depth + 1;
         }
 
         // An exception whose children sat below the depth limit, and that was not searched again from a
         // shallower point, leaves the answer open.
-        return cutShort.Count > 0 ? RedirectSearch.IncompleteResult : RedirectSearch.NotFoundResult;
+        return cutShort.Count > 0 ? RedirectSearchOutcome.Incomplete : RedirectSearchOutcome.NotFound;
     }
 
     private static IReadOnlyList<Exception> ChildrenOf(Exception error) => error switch

@@ -77,8 +77,7 @@ public sealed class PingSnippetHandler : ISnippetHandler
             ? TimeSpan.FromMilliseconds(Math.Clamp(ms, 100, 60_000))
             : TimeSpan.FromSeconds(Math.Clamp(request.TimeoutSeconds, 1, 60));
 
-        using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-        cts.CancelAfter(timeout);
+        using var cts = RequestBudget.Start(ct, timeout);
 
         var sw = Stopwatch.StartNew();
         bool reachable;
@@ -468,8 +467,7 @@ public sealed class RestCallSnippetHandler : ISnippetHandler
             message.Content = new StringContent(text, Encoding.UTF8, mediaType);
         }
 
-        using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-        cts.CancelAfter(TimeSpan.FromSeconds(Math.Clamp(request.TimeoutSeconds, 1, (int)MaxTimeout.TotalSeconds)));
+        using var cts = RequestBudget.Start(ct, TimeSpan.FromSeconds(Math.Clamp(request.TimeoutSeconds, 1, (int)MaxTimeout.TotalSeconds)));
 
         var client = _httpFactory.CreateClient(EgressClients.Name(
             Bool(request.Input, "verify_ssl", true) ? "rest_call" : "rest_call_insecure",
@@ -633,6 +631,12 @@ public sealed class McpCallSnippetHandler : ISnippetHandler
                 Error = result.IsError ? result.Content : string.Empty,
                 ErrorCode = result.IsError ? "tool_error" : null,
             };
+        }
+        catch (Exception ex) when (CallerCancellation.Applies(ct))
+        {
+            // The caller stopped waiting: cancellation, not an error result to retry or store.
+            CallerCancellation.Throw(ex, ct);
+            throw;
         }
         catch (Exceptions.DomainException ex)
         {

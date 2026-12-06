@@ -225,12 +225,7 @@ public sealed class McpOAuthService : IMcpOAuthService
     private HttpClient ClientFor(McpServer server)
         => _httpFactory.CreateClient(McpHttpClients.For(server.TlsSkipVerify, server.AllowPrivateNetwork));
 
-    private CancellationTokenSource Budget(CancellationToken ct)
-    {
-        var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-        cts.CancelAfter(HttpTimeout);
-        return cts;
-    }
+    private RequestBudget Budget(CancellationToken ct) => RequestBudget.Start(ct, HttpTimeout);
 
     private async Task<JsonElement?> TryGetJsonAsync(McpServer server, string url, CancellationToken ct)
     {

@@ -126,6 +126,12 @@ public sealed class IntegrationActionSnippetHandler : ISnippetHandler
         {
             await _auth.ApplyAsync(message, integration, ct);
         }
+        catch (Exception ex) when (CallerCancellation.Applies(ct))
+        {
+            // The caller stopped waiting: cancellation, not an error result to retry or store.
+            CallerCancellation.Throw(ex, ct);
+            throw;
+        }
         catch (ForbiddenException)
         {
             // A denied secret lookup is an authorization decision, not a broken grant:
@@ -153,8 +159,7 @@ public sealed class IntegrationActionSnippetHandler : ISnippetHandler
             return SnippetResult.Fail($"authentication failed: {ex.Message}", "auth_failed", retryable: true);
         }
 
-        using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-        cts.CancelAfter(TimeSpan.FromSeconds(Math.Clamp(request.TimeoutSeconds, 1, (int)MaxTimeout.TotalSeconds)));
+        using var cts = RequestBudget.Start(ct, TimeSpan.FromSeconds(Math.Clamp(request.TimeoutSeconds, 1, (int)MaxTimeout.TotalSeconds)));
 
         var client = _httpFactory.CreateClient(EgressClients.Name(
             integration.VerifySsl ? IntegrationHttpClients.Secure : IntegrationHttpClients.Insecure,

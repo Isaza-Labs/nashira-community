@@ -106,8 +106,7 @@ public sealed class RestOperationExecutor : IRestOperationExecutor
         string operationId, JsonElement pathParams, JsonElement queryParams, JsonElement body,
         CancellationToken ct, string? source = null)
     {
-        using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-        cts.CancelAfter(RequestTimeout);
+        using var cts = RequestBudget.Start(ct, RequestTimeout);
 
         await _index.EnsureLoadedAsync(cts.Token);
         var op = _index.GetByOperationId(operationId, source);
@@ -244,6 +243,13 @@ public sealed class RestOperationExecutor : IRestOperationExecutor
                 return Fail(
                     $"authentication did not complete: the OAuth token endpoint answered HTTP {ex.StatusCode} " +
                     "with a redirect; configure the final token URL", RedirectRefusedException.Code);
+            }
+            catch (OperationCanceledException) when (!CallerCancellation.Applies(ct))
+            {
+                // A budget (this request's, or the token request's own) ran out while authenticating,
+                // with no redirect in hand: the same retryable timeout as for the API call itself. A
+                // cut-off redirect check never reaches here: the token request reports it as a refusal.
+                return Fail($"request timed out after {RequestTimeout.TotalSeconds:n0}s");
             }
         }
         else if (!applied && specDeclaresAuth)

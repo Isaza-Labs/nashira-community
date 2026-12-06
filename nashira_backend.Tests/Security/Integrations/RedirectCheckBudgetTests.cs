@@ -185,9 +185,9 @@ public class RedirectCheckBudgetTests
         var wrapped = new TaskCanceledException("wrapped", new TimeoutException("timeout", interrupted));
 
         Assert.IsAssignableFrom<OperationCanceledException>(interrupted);
-        var refusal = RedirectRefusedException.FromInterruptedCheck(wrapped, CancellationToken.None);
-        Assert.Equal(RedirectRefusalReason.TargetNotChecked, refusal?.Reason);
-        Assert.Equal(307, refusal?.StatusCode);
+        var refusal = Assert.IsType<RedirectRefusedException>(RedirectRefusedException.FromInterruptedCheck(wrapped, CancellationToken.None));
+        Assert.Equal(RedirectRefusalReason.TargetNotChecked, refusal.Reason);
+        Assert.Equal(307, refusal.StatusCode);
 
         Assert.Null(RedirectRefusedException.FromInterruptedCheck(wrapped, budget.Token));         // caller cancelled
         Assert.Null(RedirectRefusedException.FromInterruptedCheck(new TaskCanceledException(), CancellationToken.None)); // a plain timeout

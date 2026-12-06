@@ -597,7 +597,8 @@ public class BudgetCutRedirectCheckTests
         var interrupted = new RedirectCheckInterruptedException(307, budget.Token);
         var wrapped = new AggregateException(new InvalidOperationException("sdk"), new TaskCanceledException("wrapped", interrupted));
 
-        Assert.Equal(RedirectRefusalReason.TargetNotChecked, RedirectRefusedException.FromInterruptedCheck(wrapped, CancellationToken.None)?.Reason);
+        Assert.Equal(RedirectRefusalReason.TargetNotChecked,
+            Assert.IsType<RedirectRefusedException>(RedirectRefusedException.FromInterruptedCheck(wrapped, CancellationToken.None)).Reason);
         Assert.Null(RedirectRefusedException.FromInterruptedCheck(wrapped, budget.Token));
         Assert.Null(RedirectRefusedException.FromInterruptedCheck(new TaskCanceledException("plain"), CancellationToken.None));
     }

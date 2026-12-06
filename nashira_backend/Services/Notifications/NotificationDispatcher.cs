@@ -152,8 +152,7 @@ public sealed class NotificationDispatcher : INotificationDispatcher
             };
             ApplyHeaders(request, channel.HeadersJson);
 
-            using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-            cts.CancelAfter(Timeout);
+            using var cts = RequestBudget.Start(ct, Timeout);
 
             try
             {
