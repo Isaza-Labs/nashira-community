@@ -175,10 +175,17 @@ try
     var jwt = builder.Configuration.GetSection(JwtOptions.SectionName).Get<JwtOptions>();
     JwtOptions.ValidateForBoot(jwt, builder.Environment.EnvironmentName);
     EgressStartupCheck.ValidateForBoot(builder.Configuration, builder.Environment.EnvironmentName);
+    var integrationsOptions = IntegrationsOptions.FromConfiguration(builder.Configuration);
+    IntegrationsOptions.ValidateForBoot(integrationsOptions);
+    builder.Services.AddSingleton(integrationsOptions);
+    builder.Services.AddSingleton<ConnectionOwnershipInterceptor>();
+    builder.Services.AddScoped<IPrivateNetworkMigrationReport, PrivateNetworkMigrationReport>();
 
     // ── Data ──────────────────────────────────────────────────────
     var connectionString = builder.Configuration.GetConnectionString("DefaultConnection");
-    builder.Services.AddDbContext<AppDbContext>(options => options.UseNpgsql(connectionString));
+    builder.Services.AddDbContext<AppDbContext>((sp, options) => options
+        .UseNpgsql(connectionString)
+        .AddInterceptors(sp.GetRequiredService<ConnectionOwnershipInterceptor>()));
 
     // Data Protection: encrypts Secret values at rest. Keyring persists to disk
     // (mount a volume in prod; wrap with a KMS provider later if required).
@@ -607,6 +614,23 @@ try
         "deployment.modules.seeders ran={Ran} of={Total}",
         SeederModuleCatalog.Enabled(moduleSelection, app.Environment.IsDevelopment()).Count,
         SeederModuleCatalog.All.Count);
+
+    // Integrations:PrivateNetworkMigration=report: list rows that reach private networks and
+    // where that came from. Read-only; a failure to report never blocks startup.
+    if (integrationsOptions.ReportEnabled)
+    {
+        try
+        {
+            using var reportScope = app.Services.CreateScope();
+            var rows = await reportScope.ServiceProvider.GetRequiredService<IPrivateNetworkMigrationReport>()
+                .BuildAsync(CancellationToken.None);
+            PrivateNetworkMigrationReport.Log(app.Logger, rows);
+        }
+        catch (Exception ex)
+        {
+            app.Logger.LogWarning("integrations.private_network_report.failed error={Error}", ex.GetType().Name);
+        }
+    }
 
     // Populate the tool registry (metadata) from the registered handlers.
     using (var toolScope = app.Services.CreateScope())

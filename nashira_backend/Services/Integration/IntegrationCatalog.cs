@@ -357,6 +357,8 @@ public sealed class IntegrationCatalog : IIntegrationCatalog
             spec.AuthConfig = null;
             spec.VerifySsl = true;
             spec.AllowPrivateNetwork = true;
+            // Reset to the default, not chosen: the spec now inherits the integration's policy.
+            spec.AllowPrivateNetworkExplicit = false;
         }
 
         return spec;

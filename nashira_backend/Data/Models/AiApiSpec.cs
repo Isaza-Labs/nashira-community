@@ -32,6 +32,21 @@ public class AiApiSpec : BaseModel
 
     public Guid? CreatedBy { get; set; }
 
+    // Hybrid P0 ownership metadata (see ConnectionOwnership.cs). Not enforced yet.
+    // OwnerUserId: the creator; backfilled from CreatedBy, null when that is null.
+    public Guid? OwnerUserId { get; set; }
+    // ConnectionVisibility.*. "shared" is today's behaviour; new rows get "owner_only"
+    // only when Integrations:Hub is on (ConnectionOwnershipInterceptor).
+    public string Visibility { get; set; } = ConnectionVisibility.Shared;
+    // ConnectionTrustState.*.
+    public string TrustState { get; set; } = ConnectionTrustState.Custom;
+
+    // True once AllowPrivateNetwork was set by an explicit request (API create/update with the
+    // field present). False for every row that took the legacy default of true, including all
+    // rows that existed before this column (whether an admin chose true then is not recorded).
+    // Read only by the private-network migration report (Integrations:PrivateNetworkMigration).
+    public bool AllowPrivateNetworkExplicit { get; set; }
+
     // Optional link to an integration. When set, the operations in this spec are
     // understood to target that integration and to resolve credentials from it;
     // the spec's own BaseUrl/AuthType/AuthConfig stay authoritative when they are

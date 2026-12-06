@@ -73,4 +73,13 @@ public class Integration : BaseModel
     public bool Enabled { get; set; } = true;
 
     public Guid? CreatedBy { get; set; }
+
+    // Hybrid P0 ownership metadata (see ConnectionOwnership.cs). Not enforced yet.
+    // OwnerUserId: the creator; backfilled from CreatedBy, null when that is null.
+    public Guid? OwnerUserId { get; set; }
+    // ConnectionVisibility.*. "shared" is today's behaviour; new rows get "owner_only"
+    // only when Integrations:Hub is on (ConnectionOwnershipInterceptor).
+    public string Visibility { get; set; } = ConnectionVisibility.Shared;
+    // ConnectionTrustState.*.
+    public string TrustState { get; set; } = ConnectionTrustState.Custom;
 }

@@ -131,6 +131,8 @@ public class AiApiSpecController : ControllerBase
             AuthConfig = dto.AuthConfig,
             VerifySsl = dto.VerifySsl ?? true,
             AllowPrivateNetwork = dto.AllowPrivateNetwork ?? true,
+            // Recorded for the private-network migration report; behaviour is unchanged.
+            AllowPrivateNetworkExplicit = dto.AllowPrivateNetwork is not null,
             IntegrationId = dto.IntegrationId,
             CreatedBy = _user.UserId,
             IsActive = true,
@@ -166,7 +168,11 @@ public class AiApiSpecController : ControllerBase
         if (dto.AuthType is not null) row.AuthType = NormalizeAuthType(dto.AuthType);
         if (dto.AuthConfig is not null) row.AuthConfig = dto.AuthConfig;
         if (dto.VerifySsl is not null) row.VerifySsl = dto.VerifySsl.Value;
-        if (dto.AllowPrivateNetwork is not null) row.AllowPrivateNetwork = dto.AllowPrivateNetwork.Value;
+        if (dto.AllowPrivateNetwork is not null)
+        {
+            row.AllowPrivateNetwork = dto.AllowPrivateNetwork.Value;
+            row.AllowPrivateNetworkExplicit = true;
+        }
         if (dto.ClearIntegration == true) row.IntegrationId = null;
         else if (dto.IntegrationId is not null)
         {

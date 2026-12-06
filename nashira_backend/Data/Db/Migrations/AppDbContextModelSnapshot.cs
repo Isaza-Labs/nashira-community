@@ -281,6 +281,9 @@ namespace nashira_backend.Data.Db.Migrations
                     b.Property<bool>("AllowPrivateNetwork")
                         .HasColumnType("boolean");
 
+                    b.Property<bool>("AllowPrivateNetworkExplicit")
+                        .HasColumnType("boolean");
+
                     b.Property<string>("Api")
                         .IsRequired()
                         .HasColumnType("text");
@@ -314,7 +317,14 @@ namespace nashira_backend.Data.Db.Migrations
                     b.Property<int>("OperationCount")
                         .HasColumnType("integer");
 
+                    b.Property<Guid?>("OwnerUserId")
+                        .HasColumnType("uuid");
+
                     b.Property<string>("ShippedContentHash")
+                        .HasColumnType("text");
+
+                    b.Property<string>("TrustState")
+                        .IsRequired()
                         .HasColumnType("text");
 
                     b.Property<DateTime>("UpdatedAt")
@@ -322,6 +332,10 @@ namespace nashira_backend.Data.Db.Migrations
 
                     b.Property<bool>("VerifySsl")
                         .HasColumnType("boolean");
+
+                    b.Property<string>("Visibility")
+                        .IsRequired()
+                        .HasColumnType("text");
 
                     b.HasKey("AiApiSpecId");
 
@@ -1154,11 +1168,18 @@ namespace nashira_backend.Data.Db.Migrations
                         .IsRequired()
                         .HasColumnType("text");
 
+                    b.Property<Guid?>("OwnerUserId")
+                        .HasColumnType("uuid");
+
                     b.Property<string>("Slug")
                         .IsRequired()
                         .HasColumnType("text");
 
                     b.Property<string>("Status")
+                        .IsRequired()
+                        .HasColumnType("text");
+
+                    b.Property<string>("TrustState")
                         .IsRequired()
                         .HasColumnType("text");
 
@@ -1171,6 +1192,10 @@ namespace nashira_backend.Data.Db.Migrations
 
                     b.Property<bool>("VerifySsl")
                         .HasColumnType("boolean");
+
+                    b.Property<string>("Visibility")
+                        .IsRequired()
+                        .HasColumnType("text");
 
                     b.HasKey("IntegrationId");
 
@@ -1452,6 +1477,9 @@ namespace nashira_backend.Data.Db.Migrations
                         .IsRequired()
                         .HasColumnType("text");
 
+                    b.Property<Guid?>("OwnerUserId")
+                        .HasColumnType("uuid");
+
                     b.Property<string>("Status")
                         .IsRequired()
                         .HasColumnType("text");
@@ -1469,6 +1497,10 @@ namespace nashira_backend.Data.Db.Migrations
                         .IsRequired()
                         .HasColumnType("text");
 
+                    b.Property<string>("TrustState")
+                        .IsRequired()
+                        .HasColumnType("text");
+
                     b.Property<bool>("TrustToolHints")
                         .HasColumnType("boolean");
 
@@ -1476,6 +1508,10 @@ namespace nashira_backend.Data.Db.Migrations
                         .HasColumnType("timestamp with time zone");
 
                     b.Property<string>("Url")
+                        .IsRequired()
+                        .HasColumnType("text");
+
+                    b.Property<string>("Visibility")
                         .IsRequired()
                         .HasColumnType("text");
 
