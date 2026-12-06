@@ -157,7 +157,8 @@ public class PrivateNetworkExplicitRecordingTests
         db.Integrations.Add(new Integration
         {
             IntegrationId = id, Name = "NetBox", Slug = "netbox", Type = "netbox", BaseUrl = "https://netbox.example.test",
-            IsActive = true, Enabled = true,
+            // Private, so a spec that inherits from it reaches private networks and is in the report.
+            AllowPrivateNetwork = true, IsActive = true, Enabled = true,
         });
         await db.SaveChangesAsync();
         return id;

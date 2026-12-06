@@ -1,12 +1,14 @@
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Configuration;
 using nashira_backend.Data.Db;
+using nashira_backend.Services.Ai.RestExecutor;
 
 namespace nashira_backend.Services.Integration;
 
 // Integrations:PrivateNetworkMigration = "report" (the default).
 //
-// Lists the live rows that may reach private networks (AllowPrivateNetwork = true) and says
-// where that came from. It only reads: no row, flag or behaviour changes. The point is to let
+// Lists the live rows that may reach private networks under the policy that applies to them
+// (for an API spec, the one RestOperationExecutor would apply) and says where that came from. It only reads: no row, flag or behaviour changes. The point is to let
 // an operator review what a later "enforce" step would affect before any such step exists.
 //
 // Origins:
@@ -38,8 +40,15 @@ public sealed class PrivateNetworkMigrationReport : IPrivateNetworkMigrationRepo
     public const string OriginSelfCall = "self_call";
 
     private readonly AppDbContext _db;
+    private readonly string _selfBaseUrl;
 
-    public PrivateNetworkMigrationReport(AppDbContext db) => _db = db;
+    // The self URL is resolved the way RestOperationExecutor resolves it, so a spec whose own URL is
+    // this process's origin is reported as the self call it is.
+    public PrivateNetworkMigrationReport(AppDbContext db, IConfiguration? config = null)
+    {
+        _db = db;
+        _selfBaseUrl = RestOperationExecutor.ResolveSelfBaseUrl(config ?? new ConfigurationBuilder().Build());
+    }
 
     public async Task<IReadOnlyList<PrivateNetworkReportRow>> BuildAsync(CancellationToken ct)
     {
@@ -58,23 +67,36 @@ public sealed class PrivateNetworkMigrationReport : IPrivateNetworkMigrationRepo
         rows.AddRange(integrations.Select(i =>
             new PrivateNetworkReportRow("integration", i.IntegrationId, i.Name, OriginExplicit)));
 
+        // Every active spec, judged by the policy RestOperationExecutor would apply to it (not by the
+        // spec's own flag alone):
+        // - no URL of its own and no active integration: the executor calls this process (self_call),
+        //   and so does an own URL with this process's origin; the flag plays no part, so it is listed;
+        // - no URL of its own and an active integration: the integration's URL and flag apply
+        //   (inherits_integration), listed when the integration allows private networks;
+        // - its own URL: its own flag applies, listed when it allows private networks.
+        // A link to a soft-deleted integration is no link (the executor finds no active integration).
         var specs = await _db.AiApiSpecs.AsNoTracking()
-            .Where(s => s.IsActive && s.AllowPrivateNetwork)
-            .Select(s => new { s.AiApiSpecId, s.Api, s.BaseUrl, s.IntegrationId, s.AllowPrivateNetworkExplicit })
+            .Where(s => s.IsActive)
+            .Select(s => new { s.AiApiSpecId, s.Api, s.BaseUrl, s.IntegrationId, s.AllowPrivateNetwork, s.AllowPrivateNetworkExplicit })
             .ToListAsync(ct);
-        // As RestOperationExecutor resolves it: a link to an integration that is soft-deleted is no
-        // link (the executor finds no active integration and falls back to the self URL).
-        var activeIntegrations = (await _db.Integrations.AsNoTracking()
-            .Where(i => i.IsActive).Select(i => i.IntegrationId).ToListAsync(ct)).ToHashSet();
+        var activeIntegrations = await _db.Integrations.AsNoTracking()
+            .Where(i => i.IsActive)
+            .ToDictionaryAsync(i => i.IntegrationId, i => i.AllowPrivateNetwork, ct);
         foreach (var s in specs)
         {
             var ownUrl = !string.IsNullOrWhiteSpace(s.BaseUrl);
-            var linked = s.IntegrationId is { } id && activeIntegrations.Contains(id);
-            var origin = !ownUrl && !linked ? OriginSelfCall
-                : !ownUrl ? OriginInheritsIntegration
-                : s.AllowPrivateNetworkExplicit ? OriginExplicit
-                : OriginLegacyDefault;
-            rows.Add(new PrivateNetworkReportRow("ai_api_spec", s.AiApiSpecId, s.Api, origin));
+            var linked = s.IntegrationId is { } id && activeIntegrations.ContainsKey(id);
+            string? origin;
+            if ((!ownUrl && !linked) || (ownUrl && RestOperationExecutor.IsSameOrigin(s.BaseUrl!, _selfBaseUrl)))
+                origin = OriginSelfCall;
+            else if (!ownUrl)
+                origin = activeIntegrations[s.IntegrationId!.Value] ? OriginInheritsIntegration : null;
+            else if (s.AllowPrivateNetwork)
+                origin = s.AllowPrivateNetworkExplicit ? OriginExplicit : OriginLegacyDefault;
+            else
+                origin = null;
+            if (origin is not null)
+                rows.Add(new PrivateNetworkReportRow("ai_api_spec", s.AiApiSpecId, s.Api, origin));
         }
 
         return rows

@@ -71,6 +71,39 @@ public class PrivateNetworkMigrationReportTests
         Assert.DoesNotContain("deleted-mcp", byName.Keys); // soft-deleted
     }
 
+    // A spec is judged by the policy the executor applies to it, not by its own flag alone: an
+    // inheriting spec follows its integration's flag, and a spec that calls this process is a self
+    // call whatever its flag says (including one whose own URL has this process's origin).
+    [Fact]
+    public async Task Specs_are_reported_by_the_policy_the_executor_applies()
+    {
+        await using var db = NewDb();
+        var privateIntegration = Guid.NewGuid();
+        var publicIntegration = Guid.NewGuid();
+        db.Integrations.Add(new Integration { IntegrationId = privateIntegration, Name = "onprem", Slug = "onprem", Type = "rest", AllowPrivateNetwork = true, IsActive = true });
+        db.Integrations.Add(new Integration { IntegrationId = publicIntegration, Name = "saas", Slug = "saas", Type = "rest", AllowPrivateNetwork = false, IsActive = true });
+        db.AiApiSpecs.AddRange(
+            Spec("closed-flag-inherits-private", false, null, privateIntegration),
+            Spec("open-flag-inherits-public", true, null, publicIntegration),
+            Spec("closed-flag-builtin", false, null),
+            Spec("closed-flag-own-self-origin", false, "http://NASHIRA.internal:8080/api"),
+            Spec("open-flag-own-self-origin", true, "http://nashira.internal:8080"),
+            Spec("closed-flag-own-url", false, "https://api.example.test"));
+        await db.SaveChangesAsync();
+        var config = new ConfigurationBuilder()
+            .AddInMemoryCollection([new("Ai:SelfBaseUrl", "http://nashira.internal:8080")]).Build();
+
+        var rows = await new PrivateNetworkMigrationReport(db, config).BuildAsync(CancellationToken.None);
+
+        var byName = rows.ToDictionary(r => r.Name, r => r.Origin);
+        Assert.Equal(PrivateNetworkMigrationReport.OriginInheritsIntegration, byName["closed-flag-inherits-private"]);
+        Assert.DoesNotContain("open-flag-inherits-public", byName.Keys);
+        Assert.Equal(PrivateNetworkMigrationReport.OriginSelfCall, byName["closed-flag-builtin"]);
+        Assert.Equal(PrivateNetworkMigrationReport.OriginSelfCall, byName["closed-flag-own-self-origin"]);
+        Assert.Equal(PrivateNetworkMigrationReport.OriginSelfCall, byName["open-flag-own-self-origin"]);
+        Assert.DoesNotContain("closed-flag-own-url", byName.Keys);
+    }
+
     [Fact]
     public async Task The_report_changes_no_row_and_logs_no_url()
     {
