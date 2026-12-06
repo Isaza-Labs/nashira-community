@@ -34,7 +34,8 @@ public class SR02_AlwaysDeniedAddressTests
         {
             var error = Assert.Throws<InvalidOperationException>(
                 () => Guard().EnsureSafe($"http://{host}:8080/", allowPrivate));
-            Assert.Contains("SSRF blocked", error.Message);
+            Assert.StartsWith("Egress refused", error.Message);
+            Assert.DoesNotContain(host.Trim('[', ']'), error.Message, StringComparison.OrdinalIgnoreCase);
         }
     }
 

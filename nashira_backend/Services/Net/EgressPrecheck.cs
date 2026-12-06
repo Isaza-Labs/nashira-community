@@ -17,10 +17,11 @@ public static class EgressPrecheck
         {
             await guard.EnsureSafeAsync(url, allowPrivate, ct);
         }
-        catch (InvalidOperationException)
+        catch (InvalidOperationException ex)
         {
-            // The guard already logged the denial with its reason; its message names the host.
-            throw new EgressRefusedException(DeniedReason);
+            // The refusal UrlGuard's denial carries (with its reason category), or a generic one for
+            // another guard implementation. Either way: final, fixed text, no host.
+            throw EgressRefusedException.FromGuardDenial(ex);
         }
     }
 }

@@ -387,7 +387,7 @@ public class EgressRefusalHandlingAndPolicySelectionTests
 
         var error = await Record.ExceptionAsync(() => client.ListToolsAsync(server, default));
 
-        Assert.Equal(EgressPrecheck.DeniedReason, EgressRefusedException.Find(error)?.Reason);
+        Assert.Equal("loopback", EgressRefusedException.Find(error)?.Reason);           // the guard's reason category
         Assert.Equal(1, deniedLookups);                                              // one attempt at the denied host
         Assert.DoesNotContain(transport.Requests, u => u.Host == "as-denied.test");   // nothing was sent there
         Assert.DoesNotContain(transport.Requests, u => u.AbsolutePath == "/mcp");     // no MCP request at all

@@ -93,15 +93,60 @@ internal sealed class TcpEgressSocketConnector : IEgressSocketConnector
 /// code; it never carries the resolved address or anything a remote party chose.
 /// </summary>
 public sealed class EgressRefusedException(string reason)
-    : IOException($"Egress refused: the destination is not allowed ({reason})")
+    : IOException(IsDnsReason(reason)
+        ? $"Egress refused: the destination's name could not be resolved ({reason})"
+        : $"Egress refused: the destination is not allowed ({reason})")
 {
     public const string Code = "egress_refused";
 
-    /// <summary>A bounded reason: an EgressAddressPolicy phrase, or dns_resolution_failed / dns_no_answer / not_self_endpoint.</summary>
+    /// <summary>
+    /// A bounded reason category, never a host or address: an EgressAddressPolicy phrase
+    /// ("private address", "loopback", ...), or one of blocked_hostname, invalid_url,
+    /// dns_resolution_failed, dns_no_answer, not_self_endpoint, url_check_refused,
+    /// inspection_incomplete.
+    /// </summary>
     public string Reason { get; } = reason;
 
-    /// <summary>The message callers report: fixed text, no host and no address.</summary>
+    /// <summary>The message callers report for a policy refusal: fixed text, no host and no address.</summary>
     public const string FinalMessage = "the destination is not allowed by the egress policy; the request was not sent";
+
+    /// <summary>
+    /// The message callers report when the destination's name could not be resolved. Such a failure
+    /// may be transient, but it is still reported once and not retried automatically: the check that
+    /// failed is the one that decides where the request may go.
+    /// </summary>
+    public const string DnsMessage =
+        "the destination's name could not be resolved, so the request was not sent; this is not retried automatically";
+
+    public const string BlockedHostnameReason = "blocked_hostname";
+    public const string InvalidUrlReason = "invalid_url";
+    public const string DnsResolutionFailedReason = "dns_resolution_failed";
+    public const string DnsNoAnswerReason = "dns_no_answer";
+
+    internal static bool IsDnsReason(string reason) => reason is DnsResolutionFailedReason or DnsNoAnswerReason;
+
+    /// <summary>The fixed text to show or store for this refusal (no host, no address).</summary>
+    public string PublicMessage => IsDnsReason(Reason) ? DnsMessage : FinalMessage;
+
+    /// <summary>
+    /// The refusal behind a URL-check denial (UrlGuard's denial, built by <see cref="GuardDenial"/>,
+    /// carries one), or a generic one for a guard that threw a plain InvalidOperationException
+    /// (a test double, or another implementation): a guard denial is always a refusal (fail closed).
+    /// </summary>
+    public static EgressRefusedException FromGuardDenial(Exception denial) =>
+        FindConclusive(denial) ?? new EgressRefusedException(EgressPrecheck.DeniedReason);
+
+    /// <summary>
+    /// UrlGuard's denial of a URL: a plain InvalidOperationException (what callers and tests catch),
+    /// whose message is fixed text with the reason category and never the host, the resolved address
+    /// or the URL. The refusal itself is the inner exception, so <see cref="Find"/> and
+    /// <see cref="FromGuardDenial"/> recognise the denial wherever it ends up.
+    /// </summary>
+    public static InvalidOperationException GuardDenial(string reason)
+    {
+        var refusal = new EgressRefusedException(reason);
+        return new InvalidOperationException(refusal.Message, refusal);
+    }
 
     /// <summary>Reason of the refusal <see cref="Find"/> returns when a search limit stopped it.</summary>
     public const string IncompleteReason = "inspection_incomplete";
@@ -264,7 +309,9 @@ public sealed class PinnedConnector
 
     private EgressRefusedException Refuse(string reason, string host)
     {
-        _logger?.LogWarning("net.egress.refused host={Host} policy={Policy} reason={Reason}", host, _policy, reason);
+        // The reason category and the policy only: the host is the request's, and logging it here
+        // would record every name a refused caller tried.
+        _logger?.LogWarning("net.egress.refused policy={Policy} reason={Reason}", _policy, reason);
         return new EgressRefusedException(reason);
     }
 }

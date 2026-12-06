@@ -26,7 +26,7 @@ public class UrlGuardTests
         {
             var error = Assert.Throws<InvalidOperationException>(
                 () => Guard().EnsureSafe($"http://[{address}]:8080", allowPrivate));
-            Assert.Contains("SSRF blocked", error.Message);
+            Assert.StartsWith("Egress refused", error.Message);
         }
     }
 
@@ -55,7 +55,7 @@ public class UrlGuardTests
         {
             var error = Assert.Throws<InvalidOperationException>(
                 () => Guard().EnsureSafe($"http://[{address}]:8080", allowPrivate));
-            Assert.Contains("SSRF blocked", error.Message);
+            Assert.StartsWith("Egress refused", error.Message);
         }
     }
 
@@ -72,7 +72,7 @@ public class UrlGuardTests
 
             var error = Assert.Throws<InvalidOperationException>(
                 () => guard.EnsureSafe("https://test.invalid", allowPrivate));
-            Assert.Contains("SSRF blocked", error.Message);
+            Assert.StartsWith("Egress refused", error.Message);
         }
     }
 
@@ -92,7 +92,7 @@ public class UrlGuardTests
         {
             var error = Assert.Throws<InvalidOperationException>(
                 () => Guard().EnsureSafe($"http://[{address}]", allowPrivate));
-            Assert.Contains("SSRF blocked", error.Message);
+            Assert.StartsWith("Egress refused", error.Message);
         }
     }
 
@@ -133,7 +133,7 @@ public class UrlGuardTests
         {
             var error = Assert.Throws<InvalidOperationException>(
                 () => Guard().EnsureSafe($"http://[{address}]", allowPrivate));
-            Assert.Contains("SSRF blocked", error.Message);
+            Assert.StartsWith("Egress refused", error.Message);
         }
     }
 
@@ -162,7 +162,7 @@ public class UrlGuardTests
             _ => [IPAddress.Parse("64:ff9b::203.0.113.10"), IPAddress.Parse("64:ff9b::127.0.0.1")]);
 
         var error = Assert.Throws<InvalidOperationException>(() => guard.EnsureSafe("https://test.invalid"));
-        Assert.Contains("SSRF blocked", error.Message);
+        Assert.StartsWith("Egress refused", error.Message);
     }
 
     // 6to4 and Teredo are deprecated tunnelling forms that carry an arbitrary IPv4 target
@@ -179,7 +179,7 @@ public class UrlGuardTests
         {
             var error = Assert.Throws<InvalidOperationException>(
                 () => Guard().EnsureSafe($"http://[{address}]", allowPrivate));
-            Assert.Contains("SSRF blocked", error.Message);
+            Assert.StartsWith("Egress refused", error.Message);
         }
     }
 
@@ -243,7 +243,7 @@ public class UrlGuardTests
         var error = Assert.Throws<InvalidOperationException>(() => guard.EnsureSafe("https://test.invalid"));
 
         Assert.Equal(1, calls);
-        Assert.Contains("SSRF blocked", error.Message);
+        Assert.StartsWith("Egress refused", error.Message);
     }
 
     [Fact]

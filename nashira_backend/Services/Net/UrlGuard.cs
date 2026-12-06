@@ -72,49 +72,56 @@ public sealed class UrlGuard : IUrlGuard
         }
     }
 
+    // Every denial is an InvalidOperationException (what callers catch) whose text is fixed, with a reason category, and never the URL, the host or the resolved
+    // address. That text can reach stored errors, tool results and the model, and a denial that
+    // names what an internal name resolves to would make this check a DNS oracle. Logs carry the
+    // reason category only; callers log their own ids.
     private void Validate(string url, bool allowPrivate, bool log)
     {
         if (_allowInternal) return;
 
         if (!Uri.TryCreate(url, UriKind.Absolute, out var uri)
             || (uri.Scheme != Uri.UriSchemeHttp && uri.Scheme != Uri.UriSchemeHttps))
-            throw new InvalidOperationException($"Invalid URL: {url}");
+            throw Deny(EgressRefusedException.InvalidUrlReason, log);
 
         var host = uri.IdnHost;
 
         if (host.Equals("localhost", StringComparison.OrdinalIgnoreCase)
             || host is "127.0.0.1" or "0.0.0.0" or "::1" or "169.254.169.254")
-        {
-            if (log) _logger.LogWarning("net.url_guard.blocked host={Host} reason=blocked_hostname", host);
-            throw new InvalidOperationException($"SSRF blocked: requests to {host} are not allowed");
-        }
+            throw Deny(EgressRefusedException.BlockedHostnameReason, log);
 
         IPAddress[] addresses;
         try { addresses = IPAddress.TryParse(host, out var literal) ? [literal] : _resolve(host); }
-        catch (SocketException ex)
+        catch (Exception)
         {
-            if (log) _logger.LogWarning("net.url_guard.blocked host={Host} reason=dns_resolution_failed", host);
-            throw new InvalidOperationException($"SSRF blocked: cannot resolve host {host}", ex);
+            // A lookup error of any kind refuses (fail closed); its text names the host, so it is not kept.
+            throw Deny(EgressRefusedException.DnsResolutionFailedReason, log);
         }
 
-        if (addresses.Length == 0)
-            throw new InvalidOperationException($"SSRF blocked: cannot resolve host {host}");
+        if (addresses is null || addresses.Length == 0)
+            throw Deny(EgressRefusedException.DnsNoAnswerReason, log);
 
         // Check every DNS answer as well as literals: one refused answer refuses the URL, since
         // the transport may connect to any of them. The rules live in EgressAddressPolicy, which
-        // the pinned connector applies again at the socket. IPv4-mapped and NAT64 addresses are
-        // judged by the IPv4 address they carry: on an IPv6-only network with DNS64 every
-        // IPv4-only public host resolves into 64:ff9b::/96, so the prefix itself cannot be
-        // refused, but the IPv4 address it carries is what the NAT64 gateway connects to.
+        // the pinned connector applies again at the socket. Addresses that carry an IPv4 address
+        // (mapped, translated, NAT64) are judged by the IPv4 address they carry.
         foreach (var address in addresses)
         {
-            var reason = EgressAddressPolicy.DenyReason(address, allowPrivate, out var ip);
-            if (reason is null) continue;
-            if (log && reason == "private address")
-                _logger.LogWarning("net.url_guard.blocked host={Host} reason=private_address", host);
-            throw new InvalidOperationException($"SSRF blocked: {host} resolves to {reason} {ip}");
+            var reason = EgressAddressPolicy.DenyReason(address, allowPrivate, out _);
+            if (reason is not null) throw Deny(reason, log);
         }
 
-        if (log) _logger.LogDebug("net.url_guard.ok host={Host}", host);
+        if (log) _logger.LogDebug("net.url_guard.ok");
     }
+
+    // The refusal (EgressRefusedException) is the inner exception, so callers recover it with
+    // EgressRefusedException.FromGuardDenial / Find.
+    private InvalidOperationException Deny(string reason, bool log)
+    {
+        if (log) _logger.LogWarning("net.url_guard.blocked reason={Reason}", Category(reason));
+        return EgressRefusedException.GuardDenial(reason);
+    }
+
+    // The log form of a reason: "private address" -> private_address.
+    internal static string Category(string reason) => reason.Replace(' ', '_').Replace('-', '_').ToLowerInvariant();
 }
