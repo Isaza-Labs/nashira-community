@@ -80,6 +80,7 @@ public class PrivateNetworkMigrationReportTests
         await using var db = NewDb();
         var privateIntegration = Guid.NewGuid();
         var publicIntegration = Guid.NewGuid();
+        var selfIntegration = Guid.NewGuid();
         db.Integrations.Add(new Integration { IntegrationId = privateIntegration, Name = "onprem", Slug = "onprem", Type = "rest", AllowPrivateNetwork = true, IsActive = true });
         db.Integrations.Add(new Integration { IntegrationId = publicIntegration, Name = "saas", Slug = "saas", Type = "rest", AllowPrivateNetwork = false, IsActive = true });
         db.AiApiSpecs.AddRange(
@@ -88,7 +89,14 @@ public class PrivateNetworkMigrationReportTests
             Spec("closed-flag-builtin", false, null),
             Spec("closed-flag-own-self-origin", false, "http://NASHIRA.internal:8080/api"),
             Spec("open-flag-own-self-origin", true, "http://nashira.internal:8080"),
-            Spec("closed-flag-own-url", false, "https://api.example.test"));
+            Spec("closed-flag-own-url", false, "https://api.example.test"),
+            Spec("inherits-self-origin", false, null, selfIntegration),
+            Spec("inherits-self-origin-open-flag", true, null, selfIntegration));
+        db.Integrations.Add(new Integration
+        {
+            IntegrationId = selfIntegration, Name = "self", Slug = "self", Type = "rest", AllowPrivateNetwork = false, IsActive = true,
+            BaseUrl = "http://nashira.internal:8080/api",
+        });
         await db.SaveChangesAsync();
         var config = new ConfigurationBuilder()
             .AddInMemoryCollection([new("Ai:SelfBaseUrl", "http://nashira.internal:8080")]).Build();
@@ -102,6 +110,10 @@ public class PrivateNetworkMigrationReportTests
         Assert.Equal(PrivateNetworkMigrationReport.OriginSelfCall, byName["closed-flag-own-self-origin"]);
         Assert.Equal(PrivateNetworkMigrationReport.OriginSelfCall, byName["open-flag-own-self-origin"]);
         Assert.DoesNotContain("closed-flag-own-url", byName.Keys);
+        // Inherits an integration whose URL is this process's origin: the executor calls itself,
+        // whatever the spec's or the integration's flag says.
+        Assert.Equal(PrivateNetworkMigrationReport.OriginSelfCall, byName["inherits-self-origin"]);
+        Assert.Equal(PrivateNetworkMigrationReport.OriginSelfCall, byName["inherits-self-origin-open-flag"]);
     }
 
     [Fact]

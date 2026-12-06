@@ -72,7 +72,8 @@ public sealed class PrivateNetworkMigrationReport : IPrivateNetworkMigrationRepo
         // - no URL of its own and no active integration: the executor calls this process (self_call),
         //   and so does an own URL with this process's origin; the flag plays no part, so it is listed;
         // - no URL of its own and an active integration: the integration's URL and flag apply
-        //   (inherits_integration), listed when the integration allows private networks;
+        //   (inherits_integration), listed when the integration allows private networks; when the
+        //   integration's URL has this process's origin, the executor makes a self call (self_call);
         // - its own URL: its own flag applies, listed when it allows private networks.
         // A link to a soft-deleted integration is no link (the executor finds no active integration).
         var specs = await _db.AiApiSpecs.AsNoTracking()
@@ -81,16 +82,21 @@ public sealed class PrivateNetworkMigrationReport : IPrivateNetworkMigrationRepo
             .ToListAsync(ct);
         var activeIntegrations = await _db.Integrations.AsNoTracking()
             .Where(i => i.IsActive)
-            .ToDictionaryAsync(i => i.IntegrationId, i => i.AllowPrivateNetwork, ct);
+            .ToDictionaryAsync(i => i.IntegrationId, i => new { i.AllowPrivateNetwork, i.BaseUrl }, ct);
         foreach (var s in specs)
         {
             var ownUrl = !string.IsNullOrWhiteSpace(s.BaseUrl);
             var linked = s.IntegrationId is { } id && activeIntegrations.ContainsKey(id);
+            var inherited = linked ? activeIntegrations[s.IntegrationId!.Value] : null;
+            // The URL the executor would call: the spec's own, else the integration's. (The report
+            // reads the stored value; a ${secret:...} placeholder is not resolved here.)
+            var effectiveUrl = ownUrl ? s.BaseUrl : inherited?.BaseUrl;
             string? origin;
-            if ((!ownUrl && !linked) || (ownUrl && RestOperationExecutor.IsSameOrigin(s.BaseUrl!, _selfBaseUrl)))
+            if ((!ownUrl && !linked)
+                || (!string.IsNullOrWhiteSpace(effectiveUrl) && RestOperationExecutor.IsSameOrigin(effectiveUrl!, _selfBaseUrl)))
                 origin = OriginSelfCall;
             else if (!ownUrl)
-                origin = activeIntegrations[s.IntegrationId!.Value] ? OriginInheritsIntegration : null;
+                origin = inherited!.AllowPrivateNetwork ? OriginInheritsIntegration : null;
             else if (s.AllowPrivateNetwork)
                 origin = s.AllowPrivateNetworkExplicit ? OriginExplicit : OriginLegacyDefault;
             else
