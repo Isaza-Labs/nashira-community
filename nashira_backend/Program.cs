@@ -174,6 +174,7 @@ try
     builder.Services.Configure<AuthOptions>(builder.Configuration.GetSection(AuthOptions.SectionName));
     var jwt = builder.Configuration.GetSection(JwtOptions.SectionName).Get<JwtOptions>();
     JwtOptions.ValidateForBoot(jwt, builder.Environment.EnvironmentName);
+    EgressStartupCheck.ValidateForBoot(builder.Configuration, builder.Environment.EnvironmentName);
 
     // ── Data ──────────────────────────────────────────────────────
     var connectionString = builder.Configuration.GetConnectionString("DefaultConnection");

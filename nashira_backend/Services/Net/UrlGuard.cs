@@ -24,7 +24,7 @@ public sealed class UrlGuard : IUrlGuard
 
     internal UrlGuard(IConfiguration configuration, ILogger<UrlGuard> logger, Func<string, IPAddress[]> resolve)
     {
-        _allowInternal = configuration.GetValue<bool>("Security:AllowInternalUrls");
+        _allowInternal = configuration.GetValue<bool>(EgressStartupCheck.AllowInternalUrlsKey);
         _logger = logger;
         _resolve = resolve;
     }
