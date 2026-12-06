@@ -5,9 +5,9 @@ using Microsoft.AspNetCore.Mvc.Filters;
 namespace nashira_backend.Configuration;
 
 // Body size limits for the Hybrid integrations endpoints (mcp.json paste, OpenAPI import,
-// grants, approvals). Nothing in the backend set a request size limit before, so the server
-// default (about 30 MB) applied to every endpoint; the new endpoints take untrusted documents
-// and get a small explicit cap instead. Existing endpoints are not changed.
+// grants, approvals). Most endpoints run with the server default (about 30 MB); the webhook
+// ingress has its own 256 KiB cap (WorkflowWebhookController). The new endpoints take untrusted
+// documents and get a small explicit cap instead. Existing endpoints are not changed.
 public static class RequestBodyLimits
 {
     /// <summary>Small JSON commands: grants, tier overrides, approval decisions.</summary>
@@ -21,27 +21,50 @@ public static class RequestBodyLimits
 }
 
 /// <summary>
-/// Caps a controller's or action's request body at <c>maxBytes</c> and answers 413 when it is larger.
-/// A declared Content-Length over the limit is refused before anything reads the body. A body without
-/// a length (chunked) is capped through the server's per-request limit, and a read that runs past it
-/// is refused while it is read, before model binding sees it: the filter reads at most the limit plus
-/// one byte and passes model binding an in-memory copy. A server-level read limit that trips anyway
-/// is turned into the same 413 instead of a 500.
+/// Caps a controller's or action's request body at <c>maxBytes</c> and answers 413
+/// (problem+json, <c>payload_too_large</c>) when it is larger, before model binding.
+/// <list type="bullet">
+/// <item>A declared Content-Length over the limit is refused before anything reads the body.</item>
+/// <item>Otherwise, unless the request cannot have a body, the filter itself reads at most
+/// <c>maxBytes + 1</c> bytes in total and passes model binding an in-memory copy. Whether a body
+/// may be present is asked of the server (IHttpRequestBodyDetectionFeature), not inferred from
+/// HTTP/1.1 framing headers, so HTTP/2 and HTTP/3 bodies with neither Content-Length nor
+/// Transfer-Encoding are read and capped the same way. When the server cannot say, the body is
+/// read (an absent body reads as zero bytes): fail closed.</item>
+/// <item>The server's per-request limit is lowered too when it can be; a server-level 413 that
+/// trips anyway becomes the same 413 instead of a 500.</item>
+/// <item>It runs after the global ModuleAvailabilityFilter (order 0), so a disabled module still
+/// answers 503 without the body being read.</item>
+/// <item>On a controller and an action at once, only the most specific one (the action's) acts,
+/// as with ASP.NET Core's [RequestSizeLimit]: one read, one possible 413, and an action can set a
+/// larger limit than its controller's default.</item>
+/// </list>
 /// </summary>
 [AttributeUsage(AttributeTargets.Class | AttributeTargets.Method, AllowMultiple = false, Inherited = true)]
 public sealed class BoundedRequestBodyAttribute(long maxBytes) : Attribute, IAsyncResourceFilter, IOrderedFilter
 {
     public const string Code = "payload_too_large";
 
+    /// <summary>After the global filters at order 0 (ModuleAvailabilityFilter); still a resource filter, so before model binding.</summary>
+    public const int FilterOrder = 10;
+
+    private const int ChunkSize = 16 * 1024;
+
     public long MaxBytes { get; } = maxBytes > 0
         ? maxBytes
         : throw new ArgumentOutOfRangeException(nameof(maxBytes), "the limit must be positive");
 
-    // Run before other resource filters, and therefore before model binding reads the body.
-    public int Order => int.MinValue + 100;
+    public int Order => FilterOrder;
 
     public async Task OnResourceExecutionAsync(ResourceExecutingContext context, ResourceExecutionDelegate next)
     {
+        // Controller + action: only the last (most specific) instance in the pipeline acts.
+        if (!ReferenceEquals(context.Filters.OfType<BoundedRequestBodyAttribute>().LastOrDefault(), this))
+        {
+            await next();
+            return;
+        }
+
         var http = context.HttpContext;
         var request = http.Request;
 
@@ -59,30 +82,36 @@ public sealed class BoundedRequestBodyAttribute(long maxBytes) : Attribute, IAsy
             feature.MaxRequestBodySize = MaxBytes;
         }
 
-        // Read the body here, at most MaxBytes + 1 bytes, and hand model binding an in-memory copy.
-        // This decides "too large" in one place whatever the body's framing (Content-Length or
-        // chunked) and however a formatter would report a failed read. The limits are small.
-        if (HasBody(request))
+        if (MayHaveBody(http))
         {
             var buffer = new MemoryStream();
-            var chunk = new byte[16 * 1024];
+            var keep = false;
             try
             {
-                int read;
-                while ((read = await request.Body.ReadAsync(chunk, http.RequestAborted)) > 0)
+                var chunk = new byte[ChunkSize];
+                while (true)
                 {
-                    if (buffer.Length + read > MaxBytes)
+                    // Never ask for more than one byte past the limit in total.
+                    var allowance = (int)Math.Min(chunk.Length, MaxBytes + 1 - buffer.Length);
+                    var read = await request.Body.ReadAsync(chunk.AsMemory(0, allowance), http.RequestAborted);
+                    if (read == 0) break;
+                    buffer.Write(chunk, 0, read);
+                    if (buffer.Length > MaxBytes)
                     {
                         context.Result = TooLarge(http);
                         return;
                     }
-                    buffer.Write(chunk, 0, read);
                 }
+                keep = true;
             }
             catch (Exception ex) when (IsTooLarge(ex))
             {
                 context.Result = TooLarge(http);
                 return;
+            }
+            finally
+            {
+                if (!keep) buffer.Dispose();
             }
             buffer.Position = 0;
             request.Body = buffer;
@@ -97,8 +126,13 @@ public sealed class BoundedRequestBodyAttribute(long maxBytes) : Attribute, IAsy
         }
     }
 
-    private static bool HasBody(HttpRequest request) =>
-        request.Headers.TransferEncoding.Count > 0 || request.ContentLength is > 0;
+    // A declared zero length is the only framing that proves there is no body. Otherwise the
+    // server's own body detection decides (HTTP/1.1, HTTP/2 and HTTP/3 alike); without it, read.
+    internal static bool MayHaveBody(HttpContext http)
+    {
+        if (http.Request.ContentLength == 0) return false;
+        return http.Features.Get<IHttpRequestBodyDetectionFeature>()?.CanHaveBody ?? true;
+    }
 
     internal static bool IsTooLarge(Exception error)
     {

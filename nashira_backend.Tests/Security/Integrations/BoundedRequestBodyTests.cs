@@ -1,17 +1,27 @@
+using System.Collections.Concurrent;
 using System.Net;
 using System.Text;
 using System.Text.Json;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting;
+using Microsoft.AspNetCore.Http;
+using Microsoft.AspNetCore.Http.Features;
 using Microsoft.AspNetCore.Mvc;
+using Microsoft.AspNetCore.Mvc.Abstractions;
+using Microsoft.AspNetCore.Mvc.Controllers;
+using Microsoft.AspNetCore.Mvc.Filters;
+using Microsoft.AspNetCore.Mvc.ModelBinding;
+using Microsoft.AspNetCore.Routing;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
 using nashira_backend.Configuration;
+using nashira_backend.Configuration.Modules;
+using nashira_backend.Services.Modules;
 
 namespace nashira_backend.Tests.Security.Integrations;
 
-// Hybrid P0: [BoundedRequestBody] caps a request body and answers 413, for a declared length and
-// for a chunked body alike, before model binding. Exercised on a real Kestrel bound to loopback.
+// Hybrid P0 (+ fix round 1): [BoundedRequestBody] caps a request body and answers 413 before model
+// binding, whatever the body's framing; runs after the module gate; and acts once when stacked.
 public class BoundedRequestBodyTests : IAsyncLifetime
 {
     private WebApplication? _app;
@@ -22,7 +32,10 @@ public class BoundedRequestBodyTests : IAsyncLifetime
         var builder = WebApplication.CreateSlimBuilder();
         builder.WebHost.UseUrls("http://127.0.0.1:0");
         builder.Logging.ClearProviders();
-        builder.Services.AddControllers().AddApplicationPart(typeof(BoundedBodyProbeController).Assembly);
+        builder.Services.AddControllers(options =>
+                // The real global module gate, registered as Program.cs does (order 0). Automation is off.
+                options.Filters.Add(new ModuleAvailabilityFilter(ModuleSelection.Parse("chat,ai-studio,integrations"))))
+            .AddApplicationPart(typeof(BoundedBodyProbeController).Assembly);
         _app = builder.Build();
         _app.MapControllers();
         await _app.StartAsync();
@@ -37,46 +50,94 @@ public class BoundedRequestBodyTests : IAsyncLifetime
 
     private static string Json(int padding) => JsonSerializer.Serialize(new { pad = new string('a', padding) });
 
+    // Every request carries its own id; the probe records ids, so no test sees another's hits.
+    private async Task<(HttpResponseMessage Response, string Id)> PostAsync(string path, HttpContent content)
+    {
+        var id = Guid.NewGuid().ToString("N");
+        using var request = new HttpRequestMessage(HttpMethod.Post, path) { Content = content };
+        request.Headers.Add(ProbeControllerBase.IdHeader, id);
+        return (await _http!.SendAsync(request), id);
+    }
+
+    private static async Task AssertTooLarge(HttpResponseMessage response)
+    {
+        Assert.Equal(HttpStatusCode.RequestEntityTooLarge, response.StatusCode);
+        Assert.Equal("application/problem+json", response.Content.Headers.ContentType?.MediaType);
+        using var problem = JsonDocument.Parse(await response.Content.ReadAsStringAsync());
+        Assert.Equal(BoundedRequestBodyAttribute.Code, problem.RootElement.GetProperty("code").GetString());
+    }
+
     [Fact]
     public async Task A_body_within_the_limit_reaches_the_action()
     {
-        using var response = await _http!.PostAsync("/p0-probe/bounded", new StringContent(Json(100), Encoding.UTF8, "application/json"));
+        var (response, id) = await PostAsync("/p0-probe/bounded", new StringContent(Json(100), Encoding.UTF8, "application/json"));
         Assert.Equal(HttpStatusCode.OK, response.StatusCode);
         Assert.Contains("\"pad_length\":100", await response.Content.ReadAsStringAsync());
+        Assert.True(ProbeControllerBase.Ran(id));
     }
 
     [Fact]
-    public async Task A_declared_length_over_the_limit_is_413()
+    public async Task A_declared_length_over_the_limit_is_413_and_the_action_never_runs()
     {
-        using var response = await _http!.PostAsync("/p0-probe/bounded", new StringContent(Json(2000), Encoding.UTF8, "application/json"));
-        Assert.Equal(HttpStatusCode.RequestEntityTooLarge, response.StatusCode);
-        var body = await response.Content.ReadAsStringAsync();
-        Assert.Contains("payload_too_large", body);
-        Assert.Equal(0, BoundedBodyProbeController.Hits(Json(2000).Length));
+        var (response, id) = await PostAsync("/p0-probe/bounded", new StringContent(Json(2000), Encoding.UTF8, "application/json"));
+        await AssertTooLarge(response);
+        Assert.False(ProbeControllerBase.Ran(id));
     }
 
     [Fact]
-    public async Task A_chunked_body_over_the_limit_is_413()
+    public async Task A_chunked_body_over_the_limit_is_413_and_the_action_never_runs()
     {
-        var content = new ChunkedContent(Encoding.UTF8.GetBytes(Json(5000)));
-        using var response = await _http!.PostAsync("/p0-probe/bounded", content);
-        Assert.Equal(HttpStatusCode.RequestEntityTooLarge, response.StatusCode);
-        Assert.Contains("payload_too_large", await response.Content.ReadAsStringAsync());
+        var (response, id) = await PostAsync("/p0-probe/bounded", new ChunkedContent(Encoding.UTF8.GetBytes(Json(5000))));
+        await AssertTooLarge(response);
+        Assert.False(ProbeControllerBase.Ran(id));
     }
 
     [Fact]
     public async Task A_chunked_body_within_the_limit_reaches_the_action()
     {
-        var content = new ChunkedContent(Encoding.UTF8.GetBytes(Json(50)));
-        using var response = await _http!.PostAsync("/p0-probe/bounded", content);
+        var (response, id) = await PostAsync("/p0-probe/bounded", new ChunkedContent(Encoding.UTF8.GetBytes(Json(50))));
         Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        Assert.True(ProbeControllerBase.Ran(id));
     }
 
     [Fact]
     public async Task An_unbounded_action_is_unchanged()
     {
-        using var response = await _http!.PostAsync("/p0-probe/unbounded", new StringContent(Json(5000), Encoding.UTF8, "application/json"));
+        var (response, id) = await PostAsync("/p0-probe/unbounded", new StringContent(Json(5000), Encoding.UTF8, "application/json"));
         Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        Assert.True(ProbeControllerBase.Ran(id));
+    }
+
+    // Fix round 1 (Gemini MF-2): a disabled module answers 503 before the size filter reads anything.
+    [Fact]
+    public async Task A_disabled_module_answers_503_not_413_even_for_an_oversize_body()
+    {
+        var (response, id) = await PostAsync("/p0-probe/module-off", new ChunkedContent(Encoding.UTF8.GetBytes(Json(5000))));
+        Assert.Equal(HttpStatusCode.ServiceUnavailable, response.StatusCode);
+        Assert.Contains(ModuleAvailabilityFilter.ModuleDisabledCode, await response.Content.ReadAsStringAsync());
+        Assert.False(ProbeControllerBase.Ran(id));
+    }
+
+    [Fact]
+    public void The_size_filter_is_ordered_after_the_global_module_gate()
+        => Assert.True(BoundedRequestBodyAttribute.FilterOrder > 0); // filters added with Filters.Add are order 0
+
+    // Fix round 1 (Gemini MF-2): controller 64 bytes, action 1024 bytes. The action's limit applies.
+    [Fact]
+    public async Task On_controller_and_action_the_action_limit_wins()
+    {
+        var (ok, okId) = await PostAsync("/p0-stacked/larger", new StringContent(Json(500), Encoding.UTF8, "application/json"));
+        Assert.Equal(HttpStatusCode.OK, ok.StatusCode);
+        Assert.True(ProbeControllerBase.Ran(okId));
+
+        var (tooLarge, tooLargeId) = await PostAsync("/p0-stacked/larger", new ChunkedContent(Encoding.UTF8.GetBytes(Json(2000))));
+        await AssertTooLarge(tooLarge);
+        Assert.False(ProbeControllerBase.Ran(tooLargeId));
+
+        // An action without its own attribute gets the controller's limit.
+        var (inherited, inheritedId) = await PostAsync("/p0-stacked/inherited", new StringContent(Json(500), Encoding.UTF8, "application/json"));
+        await AssertTooLarge(inherited);
+        Assert.False(ProbeControllerBase.Ran(inheritedId));
     }
 
     [Fact]
@@ -85,6 +146,227 @@ public class BoundedRequestBodyTests : IAsyncLifetime
         Assert.Throws<ArgumentOutOfRangeException>(() => new BoundedRequestBodyAttribute(0));
         Assert.Equal(64 * 1024, RequestBodyLimits.McpJsonPaste);
         Assert.Equal(2 * 1024 * 1024, RequestBodyLimits.OpenApiSpec);
+    }
+
+    // ── filter-level tests: framings Kestrel's HTTP/1.1 client cannot produce ──────────────
+
+    private sealed class FilterRun
+    {
+        public bool NextRan;
+        public IActionResult? Result;
+        public string? BodySeenByNext;
+    }
+
+    private static async Task<FilterRun> RunFilters(HttpContext http, params BoundedRequestBodyAttribute[] filters)
+    {
+        var actionContext = new ActionContext(http, new RouteData(), new ControllerActionDescriptor());
+        var filterList = new List<IFilterMetadata>(filters);
+        var run = new FilterRun();
+
+        // Run the filters as MVC would: each one's next() invokes the following one, then the action.
+        async Task<ResourceExecutedContext> Invoke(int i)
+        {
+            if (i == filters.Length)
+            {
+                run.NextRan = true;
+                // Bounded, so a regressed filter that lets an endless body through fails here
+                // instead of running the test host out of memory.
+                var seen = new char[1024 * 1024];
+                var n = await new StreamReader(http.Request.Body).ReadBlockAsync(seen, 0, seen.Length);
+                run.BodySeenByNext = new string(seen, 0, n);
+                return new ResourceExecutedContext(actionContext, filterList);
+            }
+            var context = new ResourceExecutingContext(actionContext, filterList, new List<IValueProviderFactory>());
+            ResourceExecutedContext? executed = null;
+            await filters[i].OnResourceExecutionAsync(context, async () => executed = await Invoke(i + 1));
+            run.Result ??= context.Result;
+            return executed ?? new ResourceExecutedContext(actionContext, filterList) { Result = context.Result };
+        }
+
+        await Invoke(0);
+        return run;
+    }
+
+    // An HTTP/2 or HTTP/3 request: neither Content-Length nor Transfer-Encoding.
+    private static DefaultHttpContext NoFramingRequest(string protocol, Stream body, bool? canHaveBody, IHttpMaxRequestBodySizeFeature? limit)
+    {
+        var http = new DefaultHttpContext();
+        http.Request.Protocol = protocol;
+        http.Request.Method = "POST";
+        http.Request.Body = body;
+        if (canHaveBody is { } can) http.Features.Set<IHttpRequestBodyDetectionFeature>(new BodyDetection(can));
+        http.Features.Set(limit);
+        Assert.Null(http.Request.ContentLength);
+        Assert.Equal(0, http.Request.Headers.TransferEncoding.Count);
+        return http;
+    }
+
+    public static TheoryData<string, bool?, string> UnframedOversize => new()
+    {
+        // protocol, CanHaveBody (null = feature absent), server limit feature
+        { "HTTP/2", true, "absent" },
+        { "HTTP/2", true, "read-only" },
+        { "HTTP/2", true, "writable" },
+        { "HTTP/3", true, "absent" },
+        { "HTTP/3", true, "read-only" },
+        { "HTTP/2", null, "absent" },   // no detection feature at all: read anyway (fail closed)
+    };
+
+    [Theory]
+    [MemberData(nameof(UnframedOversize))]
+    public async Task An_unframed_oversize_body_is_413_and_the_action_never_runs(string protocol, bool? canHaveBody, string limitFeature)
+    {
+        IHttpMaxRequestBodySizeFeature? limit = limitFeature switch
+        {
+            "read-only" => new BodyLimit(isReadOnly: true),
+            "writable" => new BodyLimit(isReadOnly: false),
+            _ => null,
+        };
+        var http = NoFramingRequest(protocol, new CountingStream(Encoding.UTF8.GetBytes(Json(5000))), canHaveBody, limit);
+
+        var run = await RunFilters(http, new BoundedRequestBodyAttribute(1024));
+
+        Assert.False(run.NextRan);
+        var result = Assert.IsType<ObjectResult>(run.Result);
+        Assert.Equal(StatusCodes.Status413PayloadTooLarge, result.StatusCode);
+        Assert.Contains("application/problem+json", result.ContentTypes);
+        Assert.Contains(BoundedRequestBodyAttribute.Code, JsonSerializer.Serialize(result.Value));
+        if (limit is BodyLimit { IsReadOnly: false } writable) Assert.Equal(1024, writable.MaxRequestBodySize);
+        if (limit is BodyLimit { IsReadOnly: true } readOnly) Assert.Equal(30_000_000, readOnly.MaxRequestBodySize);
+    }
+
+    [Theory]
+    [InlineData("HTTP/2")]
+    [InlineData("HTTP/3")]
+    public async Task An_unframed_body_within_the_limit_reaches_the_action_intact(string protocol)
+    {
+        var json = Json(100);
+        var http = NoFramingRequest(protocol, new CountingStream(Encoding.UTF8.GetBytes(json)), canHaveBody: true, limit: null);
+
+        var run = await RunFilters(http, new BoundedRequestBodyAttribute(1024));
+
+        Assert.True(run.NextRan);
+        Assert.Null(run.Result);
+        Assert.Equal(json, run.BodySeenByNext);
+    }
+
+    [Fact]
+    public async Task A_request_the_server_says_has_no_body_is_left_to_the_action()
+    {
+        var body = new CountingStream(Encoding.UTF8.GetBytes(Json(5000)));
+        var http = NoFramingRequest("HTTP/2", body, canHaveBody: false, limit: null);
+
+        var run = await RunFilters(http, new BoundedRequestBodyAttribute(1024));
+
+        Assert.True(run.NextRan);
+        Assert.Null(run.Result);
+        // The filter read nothing; whatever was read, the action read it from the original stream.
+        Assert.Same(body, http.Request.Body);
+    }
+
+    // The read never asks for more than limit + 1 bytes in total, even from an endless body.
+    [Theory]
+    [InlineData(1L)]
+    [InlineData(1024L)]
+    [InlineData(16 * 1024L)]      // exactly one chunk
+    [InlineData(16 * 1024L + 7)]  // a chunk and a bit
+    public async Task The_read_stops_at_one_byte_past_the_limit(long limit)
+    {
+        var endless = new EndlessStream();
+        var http = new DefaultHttpContext();
+        http.Request.Method = "POST";
+        http.Request.Body = endless;
+
+        var run = await RunFilters(http, new BoundedRequestBodyAttribute(limit));
+
+        Assert.False(run.NextRan);
+        Assert.Equal(StatusCodes.Status413PayloadTooLarge, Assert.IsType<ObjectResult>(run.Result).StatusCode);
+        Assert.Equal(limit + 1, endless.BytesRequested);
+    }
+
+    // Stacked in one pipeline: only the most specific (last) instance reads, and it reads once.
+    [Fact]
+    public async Task Stacked_filters_read_once_and_the_most_specific_limit_applies()
+    {
+        var bytes = Encoding.UTF8.GetBytes(Json(500));
+        var counting = new CountingStream(bytes);
+        var http = new DefaultHttpContext();
+        http.Request.Method = "POST";
+        http.Request.Body = counting;
+
+        var run = await RunFilters(http, new BoundedRequestBodyAttribute(64), new BoundedRequestBodyAttribute(1024));
+
+        Assert.True(run.NextRan);
+        Assert.Null(run.Result);
+        Assert.Equal(bytes.Length, counting.BytesRead); // the original stream was read exactly once
+        Assert.NotSame(counting, http.Request.Body);    // by the filter, into its copy
+        Assert.Equal(Encoding.UTF8.GetString(bytes), run.BodySeenByNext);
+
+        var tooLarge = new DefaultHttpContext();
+        tooLarge.Request.Method = "POST";
+        tooLarge.Request.Body = new CountingStream(Encoding.UTF8.GetBytes(Json(2000)));
+        var refused = await RunFilters(tooLarge, new BoundedRequestBodyAttribute(64), new BoundedRequestBodyAttribute(1024));
+        Assert.False(refused.NextRan);
+        Assert.Equal(StatusCodes.Status413PayloadTooLarge, Assert.IsType<ObjectResult>(refused.Result).StatusCode);
+    }
+
+    // ── doubles ────────────────────────────────────────────────────────────
+
+    private sealed class BodyDetection(bool canHaveBody) : IHttpRequestBodyDetectionFeature
+    {
+        public bool CanHaveBody { get; } = canHaveBody;
+    }
+
+    private sealed class BodyLimit(bool isReadOnly) : IHttpMaxRequestBodySizeFeature
+    {
+        public bool IsReadOnly { get; } = isReadOnly;
+        public long? MaxRequestBodySize { get; set; } = 30_000_000;
+    }
+
+    // Wraps a private MemoryStream; every read path counts once.
+    private sealed class CountingStream(byte[] bytes) : Stream
+    {
+        private readonly MemoryStream _inner = new(bytes);
+        public long BytesRead { get; private set; }
+        public override bool CanRead => true;
+        public override bool CanSeek => false;
+        public override bool CanWrite => false;
+        public override long Length => throw new NotSupportedException();
+        public override long Position { get => throw new NotSupportedException(); set => throw new NotSupportedException(); }
+        public override void Flush() { }
+        public override int Read(byte[] buffer, int offset, int count) { var n = _inner.Read(buffer, offset, count); BytesRead += n; return n; }
+        public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken ct = default)
+        {
+            var n = _inner.Read(buffer.Span);
+            BytesRead += n;
+            return ValueTask.FromResult(n);
+        }
+        public override Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken ct) => Task.FromResult(Read(buffer, offset, count));
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+        public override void SetLength(long value) => throw new NotSupportedException();
+        public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+    }
+
+    // Returns as many bytes as asked for, forever, and records the total asked for.
+    private sealed class EndlessStream : Stream
+    {
+        public long BytesRequested { get; private set; }
+        public override bool CanRead => true;
+        public override bool CanSeek => false;
+        public override bool CanWrite => false;
+        public override long Length => throw new NotSupportedException();
+        public override long Position { get => throw new NotSupportedException(); set => throw new NotSupportedException(); }
+        public override void Flush() { }
+        public override int Read(byte[] buffer, int offset, int count) { BytesRequested += count; buffer.AsSpan(offset, count).Fill((byte)'a'); return count; }
+        public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken ct = default)
+        {
+            BytesRequested += buffer.Length;
+            buffer.Span.Fill((byte)'a');
+            return ValueTask.FromResult(buffer.Length);
+        }
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+        public override void SetLength(long value) => throw new NotSupportedException();
+        public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
     }
 
     // No length: forces Transfer-Encoding: chunked.
@@ -107,17 +389,24 @@ public class BoundedRequestBodyTests : IAsyncLifetime
     }
 }
 
+public abstract class ProbeControllerBase : ControllerBase
+{
+    public const string IdHeader = "X-Probe-Id";
+    private static readonly ConcurrentDictionary<string, bool> Hits = new();
+
+    public static bool Ran(string id) => Hits.ContainsKey(id);
+
+    protected OkObjectResult Record(JsonElement body)
+    {
+        if (Request.Headers.TryGetValue(IdHeader, out var id)) Hits[id.ToString()] = true;
+        return Ok(new { pad_length = body.GetProperty("pad").GetString()!.Length });
+    }
+}
+
 [ApiController]
 [Route("p0-probe")]
-public sealed class BoundedBodyProbeController : ControllerBase
+public sealed class BoundedBodyProbeController : ProbeControllerBase
 {
-    private static readonly List<int> Seen = [];
-
-    public static int Hits(int length)
-    {
-        lock (Seen) return Seen.Count(l => l == length);
-    }
-
     [HttpPost("bounded")]
     [BoundedRequestBody(1024)]
     public IActionResult Bounded([FromBody] JsonElement body) => Record(body);
@@ -125,10 +414,21 @@ public sealed class BoundedBodyProbeController : ControllerBase
     [HttpPost("unbounded")]
     public IActionResult Unbounded([FromBody] JsonElement body) => Record(body);
 
-    private OkObjectResult Record(JsonElement body)
-    {
-        var raw = body.GetRawText();
-        lock (Seen) Seen.Add(raw.Length);
-        return Ok(new { pad_length = body.GetProperty("pad").GetString()!.Length });
-    }
+    [HttpPost("module-off")]
+    [RequiresModule(ModuleId.Automation)]
+    [BoundedRequestBody(1024)]
+    public IActionResult ModuleOff([FromBody] JsonElement body) => Record(body);
+}
+
+[ApiController]
+[Route("p0-stacked")]
+[BoundedRequestBody(64)]
+public sealed class StackedBodyProbeController : ProbeControllerBase
+{
+    [HttpPost("larger")]
+    [BoundedRequestBody(1024)]
+    public IActionResult Larger([FromBody] JsonElement body) => Record(body);
+
+    [HttpPost("inherited")]
+    public IActionResult Inherited([FromBody] JsonElement body) => Record(body);
 }
