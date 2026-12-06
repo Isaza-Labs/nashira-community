@@ -10,6 +10,7 @@ using nashira_backend.Services.Audit;
 using nashira_backend.Services.Common;
 using nashira_backend.Services.Identity;
 using nashira_backend.Services.Mcp;
+using nashira_backend.Services.Net;
 using nashira_backend.Services.Security;
 using McpServerEntity = nashira_backend.Data.Models.McpServer;
 using Microsoft.AspNetCore.RateLimiting;
@@ -308,18 +309,50 @@ public class McpServerController : ControllerBase
 
     // Manual invocation, for verifying a server works before a workflow depends on
     // it. Operator: it executes against a live external system.
+    //
+    // CallAsync leaves transport failures and refusals to its callers (the AI and workflow
+    // callers classify them themselves), so this endpoint classifies them too. A refusal by
+    // the egress policy, a refused redirect and a failure whose exception graph could not be
+    // searched in full are final 400s with fixed text and their code; the transport exception
+    // around them names host:port, so neither it nor its message is logged or returned. Left
+    // unhandled they would reach the last-resort handler, which logs the whole exception.
     [HttpPost("{id:guid}/call")]
     [EnableRateLimiting(RateLimitingConfiguration.WriteNormal)]
     [Authorize(Policy = "Operator")]
     public async Task<ActionResult<McpCallResponse>> Call(
-        Guid id, [FromBody] McpCallRequest req, CancellationToken ct)
+        Guid id, [FromBody] McpCallRequest req,
+        [FromServices] ILogger<McpServerController> logger, CancellationToken ct)
     {
         if (string.IsNullOrWhiteSpace(req.Tool)) throw new ValidationException("tool is required");
         var args = req.Arguments ?? EmptyArgs;
         if (args.ValueKind != JsonValueKind.Object)
             throw new ValidationException("arguments must be a JSON object");
 
-        var result = await _service.CallAsync(id, req.Tool.Trim(), args, ct);
+        McpCallResult result;
+        try
+        {
+            result = await _service.CallAsync(id, req.Tool.Trim(), args, ct);
+        }
+        catch (Exception ex) when (CallerCancellation.Applies(ct))
+        {
+            // The caller stopped waiting: cancellation, not a refusal.
+            CallerCancellation.Throw(ex, ct);
+            throw;
+        }
+        catch (Exception ex) when (EgressRefusedException.FindIncludingRedirectSearch(ex) is { } refused)
+        {
+            // Includes a failure whose graph could not be searched in full (inspection_incomplete).
+            logger.LogWarning("mcp.call.egress_refused server={Server} reason={Reason}", id, refused.Reason);
+            throw new ValidationException(refused.PublicMessage, EgressRefusedException.Code);
+        }
+        catch (Exception ex) when (RedirectRefusedException.Search(ex).Refusal is { } redirect)
+        {
+            // Includes a redirect whose target check ran out of time (target_not_checked).
+            logger.LogWarning("mcp.call.redirect_refused server={Server} status={Status} reason={Reason}",
+                id, redirect.StatusCode, redirect.Reason);
+            throw new ValidationException(McpServerService.RedirectText(redirect), RedirectRefusedException.Code);
+        }
+
         return new McpCallResponse
         {
             Content = result.Content, Structured = result.Structured, IsError = result.IsError,

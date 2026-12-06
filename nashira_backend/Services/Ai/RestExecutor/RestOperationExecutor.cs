@@ -228,9 +228,16 @@ public sealed class RestOperationExecutor : IRestOperationExecutor
             {
                 await _integrationAuth.ApplyAsync(msg, integration, cts.Token);
             }
+            catch (Exception ex) when (CallerCancellation.Applies(ct))
+            {
+                // The caller stopped waiting: cancellation, not a refusal or a timeout result.
+                CallerCancellation.Throw(ex, ct);
+                throw;
+            }
             catch (Exception ex) when (EgressRefusedException.Find(ex) is { } authRefused)
             {
-                _logger.LogWarning("rest.executor.auth_egress_refused operation_id={OperationId}", operationId);
+                _logger.LogWarning("rest.executor.auth_egress_refused operation_id={OperationId} reason={Reason}",
+                    operationId, authRefused.Reason);
                 return Fail($"authentication did not complete: {authRefused.PublicMessage}", EgressRefusedException.Code);
             }
             catch (RedirectRefusedException ex)
@@ -314,8 +321,16 @@ public sealed class RestOperationExecutor : IRestOperationExecutor
                 Diagnosis = diagnosis,
             };
         }
-        catch (OperationCanceledException) when (cts.IsCancellationRequested && !ct.IsCancellationRequested)
+        catch (Exception ex) when (CallerCancellation.Applies(ct))
         {
+            // The caller stopped waiting: cancellation, not a refusal or a timeout result.
+            CallerCancellation.Throw(ex, ct);
+            throw;
+        }
+        catch (OperationCanceledException) when (cts.IsCancellationRequested && !CallerCancellation.Applies(ct))
+        {
+            // This request's budget ran out, whatever budget the caller's own token belongs to: a
+            // timeout, as when authentication runs out of time above.
             return Fail($"request timed out after {RequestTimeout.TotalSeconds:n0}s");
         }
         catch (RedirectRefusedException ex)

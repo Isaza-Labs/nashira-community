@@ -122,4 +122,19 @@ public class EmbeddedIPv4AndSpecialUseAddressTests
             Assert.NotNull(EgressAddressPolicy.DenyReason(IPAddress.Parse(form), true, out _));
         }
     }
+
+    // :: is refused as the unspecified address, by name, whatever allowPrivate says; the rest of
+    // ::/96 is refused as IPv4-compatible (and ::1 as loopback).
+    [Fact]
+    public void The_unspecified_address_is_refused_as_unspecified_and_the_rest_of_its_block_as_ipv4_compatible()
+    {
+        foreach (var allowPrivate in new[] { false, true })
+        {
+            Assert.Equal("IPv6 unspecified address", EgressAddressPolicy.DenyReason(IPAddress.IPv6Any, allowPrivate, out _));
+            Assert.Equal("IPv4-compatible IPv6 address", EgressAddressPolicy.DenyReason(IPAddress.Parse("::a00:1"), allowPrivate, out _));
+            Assert.Equal("loopback", EgressAddressPolicy.DenyReason(IPAddress.IPv6Loopback, allowPrivate, out _));
+            var error = Assert.Throws<InvalidOperationException>(() => Guard().EnsureSafe("http://[::]:8080/", allowPrivate));
+            Assert.StartsWith("Egress refused", error.Message);
+        }
+    }
 }

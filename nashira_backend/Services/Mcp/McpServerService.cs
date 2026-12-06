@@ -209,7 +209,7 @@ public sealed class McpServerService : IMcpServerService
         }
     }
 
-    private static string RedirectText(RedirectRefusedException redirect) =>
+    internal static string RedirectText(RedirectRefusedException redirect) =>
         $"{redirect.Message} (the server answered HTTP {redirect.StatusCode})";
 
     public async Task<McpCallResult> CallAsync(

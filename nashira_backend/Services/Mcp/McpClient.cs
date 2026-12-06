@@ -46,8 +46,14 @@ public sealed class McpClient : IMcpClient
 
     private readonly IMcpConnectionFactory _factory;
     private readonly IHttpClientFactory _httpFactory;
-    private readonly ILoggerFactory _loggerFactory;
     private readonly TimeSpan _callDeadline;
+
+    // The SDK gets no logger. Its error lines carry the transport exception, whose text names the
+    // server's host:port (a destination the egress policy refused included), which would put it in
+    // the logs whatever the caller does with the failure. Each caller logs the failure itself, by
+    // server id and reason category. The constructors still take a logger factory so that DI and the
+    // existing call sites are unchanged; it is not handed to the SDK.
+    private static readonly ILoggerFactory SdkLogging = Microsoft.Extensions.Logging.Abstractions.NullLoggerFactory.Instance;
 
     public McpClient(
         IMcpConnectionFactory factory, IHttpClientFactory httpFactory, ILoggerFactory loggerFactory)
@@ -61,7 +67,6 @@ public sealed class McpClient : IMcpClient
     {
         _factory = factory;
         _httpFactory = httpFactory;
-        _loggerFactory = loggerFactory;
         _callDeadline = callDeadline;
     }
 
@@ -117,12 +122,12 @@ public sealed class McpClient : IMcpClient
         };
         if (conn.Headers.Count > 0) transportOptions.AdditionalHeaders = conn.Headers;
 
-        var transport = new HttpClientTransport(transportOptions, httpClient, _loggerFactory, ownsHttpClient: false);
+        var transport = new HttpClientTransport(transportOptions, httpClient, SdkLogging, ownsHttpClient: false);
 
         SdkClient client;
         try
         {
-            client = await SdkClient.CreateAsync(transport, ClientOptions, _loggerFactory, cts.Token);
+            client = await SdkClient.CreateAsync(transport, ClientOptions, SdkLogging, cts.Token);
         }
         catch
         {

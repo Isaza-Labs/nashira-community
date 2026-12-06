@@ -91,7 +91,7 @@ public sealed class McpOAuthFlowService : IMcpOAuthFlowService
             catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
             catch (Exception ex) when (EgressRefusedException.Find(ex) is { } refused) { return Refused(server, refused, "registration"); }
             catch (Exception ex) when (RedirectRefusedException.Search(ex).Refusal is { } redirect) { return Redirected(server, redirect, "registration"); }
-            catch (McpOAuthFailedException ex) { return new McpOAuthStartResult(null, $"dynamic client registration failed: {ex.Message}"); }
+            catch (McpOAuthFailedException ex) { return new McpOAuthStartResult(null, RegistrationFailure(ex.Message)); }
             catch (Exception ex) { return Unexpected(server, ex, "registration"); }
         }
 
@@ -222,6 +222,14 @@ public sealed class McpOAuthFlowService : IMcpOAuthFlowService
             server.McpServerId, stage, redirect.StatusCode, redirect.Reason);
         return new McpOAuthStartResult(null,
             $"OAuth {stage}: {redirect.Message} (the server answered HTTP {redirect.StatusCode})", RedirectRefusedException.Code);
+    }
+
+    // A registration failure the OAuth service reported. Its text already starts with the stage when
+    // it built the message itself, so the prefix is added only when it is missing.
+    internal static string RegistrationFailure(string message)
+    {
+        const string Prefix = "dynamic client registration failed";
+        return message.StartsWith(Prefix, StringComparison.Ordinal) ? message : $"{Prefix}: {message}";
     }
 
     // Any other failure: its text can carry a URL or remote content, so the admin gets fixed text and

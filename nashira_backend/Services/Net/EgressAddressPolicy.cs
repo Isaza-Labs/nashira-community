@@ -113,10 +113,10 @@ public static class EgressAddressPolicy
             if (ip.IsIPv6SiteLocal) return "IPv6 site-local address";
             // ff00::/8.
             if (bytes[0] == 0xff) return "IPv6 multicast address";
-            // IPv4-compatible (::a.b.c.d, the whole ::/96 block) is deprecated and reserved; it can spell any
-            // IPv4 target, so it is refused rather than mapped. Covers :: and ::1 as well.
-            if (bytes.AsSpan(0, 12).IndexOfAnyExcept((byte)0) < 0) return "IPv4-compatible IPv6 address";
             if (ip.Equals(IPAddress.IPv6Any)) return "IPv6 unspecified address";
+            // IPv4-compatible (::a.b.c.d, the rest of the ::/96 block) is deprecated and reserved; it can spell
+            // any IPv4 target, so it is refused rather than mapped. (::1 is refused above, as loopback.)
+            if (bytes.AsSpan(0, 12).IndexOfAnyExcept((byte)0) < 0) return "IPv4-compatible IPv6 address";
             // 6to4 (2002::/16) and Teredo (2001::/32) are deprecated tunnelling forms; both carry an
             // IPv4 address that a relay connects to, so they can spell any IPv4 target.
             if (bytes[0] == 0x20 && bytes[1] == 0x02) return "6to4 IPv6 address";

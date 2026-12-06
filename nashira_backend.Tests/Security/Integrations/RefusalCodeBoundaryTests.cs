@@ -299,7 +299,21 @@ public class RefusalCodeBoundaryTests
 
         var result = await Flow(db, oauth).StartAsync(server.McpServerId, "https://app.example.test/callback", default);
 
-        Assert.Equal("dynamic client registration failed: dynamic client registration failed (HTTP 400, error=invalid_client_metadata)", result.Error);
+        Assert.Equal("dynamic client registration failed (HTTP 400, error=invalid_client_metadata)", result.Error);
+    }
+
+    [Fact]
+    public async Task Authorize_start_names_the_registration_stage_once_when_the_oauth_service_text_does_not()
+    {
+        await using var db = NewDb();
+        var server = OAuthServer(new McpAuthConfig());
+        db.McpServers.Add(server);
+        await db.SaveChangesAsync();
+        var oauth = new FailingOAuth(registration: new McpOAuthFailedException("registration response had no client_id."));
+
+        var result = await Flow(db, oauth).StartAsync(server.McpServerId, "https://app.example.test/callback", default);
+
+        Assert.Equal("dynamic client registration failed: registration response had no client_id.", result.Error);
     }
 
     [Fact]
