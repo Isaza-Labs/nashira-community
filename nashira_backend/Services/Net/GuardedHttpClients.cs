@@ -67,7 +67,11 @@ public static class GuardedHttpClients
         IServiceCollection services, string name, Func<IServiceProvider, EgressPolicy> policy,
         bool insecure = false, TimeSpan? timeout = null)
     {
+        // No framework request logging: it writes the request URI when a request starts and the
+        // transport exception (whose text names host:port) when one fails, which would put a refused
+        // destination in the logs. Refusals are logged by the pinned connector, by reason category.
         var builder = services.AddHttpClient(name)
+            .RemoveAllLoggers()
             .ConfigurePrimaryHttpMessageHandler(sp => CreatePinnedHandler(sp, policy(sp), insecure))
             .AddHttpMessageHandler(sp => new RejectRedirectHandler(sp.GetRequiredService<IUrlGuard>()));
         if (timeout is { } t) builder.ConfigureHttpClient(c => c.Timeout = t);
