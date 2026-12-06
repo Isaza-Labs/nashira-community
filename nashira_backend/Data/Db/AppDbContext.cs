@@ -64,6 +64,11 @@ public class AppDbContext : DbContext
     public DbSet<IntegrationAction> IntegrationActions => Set<IntegrationAction>();
     public DbSet<McpServer> McpServers => Set<McpServer>();
     public DbSet<McpTool> McpTools => Set<McpTool>();
+    public DbSet<ToolManifest> ToolManifests => Set<ToolManifest>();
+    public DbSet<ToolManifestEntry> ToolManifestEntries => Set<ToolManifestEntry>();
+    public DbSet<ToolPolicy> ToolPolicies => Set<ToolPolicy>();
+    public DbSet<ToolGrant> ToolGrants => Set<ToolGrant>();
+    public DbSet<CallApproval> CallApprovals => Set<CallApproval>();
     public DbSet<Workflow> Workflows => Set<Workflow>();
     public DbSet<SimulationResult> SimulationResults => Set<SimulationResult>();
     public DbSet<WorkflowRun> WorkflowRuns => Set<WorkflowRun>();
@@ -593,6 +598,8 @@ public class AppDbContext : DbContext
             // HashVersion note on audit_events): otherwise the next `migrations add` would drop them.
             e.Property(x => x.Visibility).HasDefaultValue(ConnectionVisibility.Shared);
             e.Property(x => x.TrustState).HasDefaultValue(ConnectionTrustState.Custom);
+            // Hybrid P1: every existing row is legacy.
+            e.Property(x => x.Origin).HasDefaultValue(ConnectionOrigin.Legacy);
             // Unique among LIVE integrations only. A plain unique index disagreed with
             // the application's own check, which has always scoped uniqueness to
             // `IsActive`: deleting an integration and creating another by the same name
@@ -628,6 +635,8 @@ public class AppDbContext : DbContext
             // HashVersion note on audit_events): otherwise the next `migrations add` would drop them.
             e.Property(x => x.Visibility).HasDefaultValue(ConnectionVisibility.Shared);
             e.Property(x => x.TrustState).HasDefaultValue(ConnectionTrustState.Custom);
+            // Hybrid P1: every existing row is legacy.
+            e.Property(x => x.Origin).HasDefaultValue(ConnectionOrigin.Legacy);
             e.HasIndex(x => x.Name).IsUnique().HasFilter("\"IsActive\"");
         });
 
@@ -638,6 +647,66 @@ public class AppDbContext : DbContext
             e.HasIndex(x => x.McpServerId);
             e.HasIndex(x => new { x.McpServerId, x.Name }).IsUnique();
             e.Property(x => x.InputSchemaJson).HasColumnType("text");
+        });
+
+        // Hybrid P1 enforcement (ToolEnforcement.cs).
+        modelBuilder.Entity<ToolManifest>(e =>
+        {
+            e.ToTable("tool_manifests");
+            e.HasKey(x => x.ToolManifestId);
+            e.Property(x => x.ManifestSha256).HasMaxLength(64);
+            e.HasIndex(x => new { x.ConnectionKind, x.ConnectionId, x.VersionSeq }).IsUnique();
+            // At most one active manifest per connection.
+            e.HasIndex(x => new { x.ConnectionKind, x.ConnectionId })
+                .IsUnique()
+                .HasFilter("\"Status\" = 'active'")
+                .HasDatabaseName("IX_tool_manifests_one_active");
+            e.HasMany(x => x.Entries).WithOne().HasForeignKey(x => x.ToolManifestId).OnDelete(DeleteBehavior.Cascade);
+        });
+
+        modelBuilder.Entity<ToolManifestEntry>(e =>
+        {
+            e.ToTable("tool_manifest_entries");
+            e.HasKey(x => new { x.ToolManifestId, x.ToolName });
+            e.Property(x => x.InputSchemaJson).HasColumnType("text");
+            e.Property(x => x.HintsJson).HasColumnType("text");
+            e.Property(x => x.ToolSha256).HasMaxLength(64);
+        });
+
+        modelBuilder.Entity<ToolPolicy>(e =>
+        {
+            e.ToTable("tool_policies");
+            e.HasKey(x => new { x.ConnectionKind, x.ConnectionId, x.ToolName });
+            e.Property(x => x.ReviewedManifestSha256).HasMaxLength(64);
+        });
+
+        modelBuilder.Entity<ToolGrant>(e =>
+        {
+            e.ToTable("tool_grants");
+            e.HasKey(x => x.ToolGrantId);
+            e.Property(x => x.GrantedToolSha256).HasMaxLength(64);
+            // One live grant per (connection, tool, principal). The principal is nullable ("everyone the
+            // connection is shared with"), and NULLs are distinct in a plain unique index, so the shared
+            // grant gets its own index.
+            e.HasIndex(x => new { x.ConnectionKind, x.ConnectionId, x.ToolName, x.PrincipalUserId })
+                .IsUnique()
+                .HasFilter("\"RevokedAt\" IS NULL AND \"PrincipalUserId\" IS NOT NULL")
+                .HasDatabaseName("IX_tool_grants_one_live_per_user");
+            e.HasIndex(x => new { x.ConnectionKind, x.ConnectionId, x.ToolName })
+                .IsUnique()
+                .HasFilter("\"RevokedAt\" IS NULL AND \"PrincipalUserId\" IS NULL")
+                .HasDatabaseName("IX_tool_grants_one_live_shared");
+        });
+
+        modelBuilder.Entity<CallApproval>(e =>
+        {
+            e.ToTable("call_approvals");
+            e.HasKey(x => x.ApprovalId);
+            e.Property(x => x.ToolSha256).HasMaxLength(64);
+            e.Property(x => x.ArgsSha256).HasMaxLength(64);
+            e.Property(x => x.ConfirmTextSha256).HasMaxLength(64);
+            e.Property(x => x.RedactedArgsPreview).HasColumnType("text");
+            e.HasIndex(x => new { x.RequesterUserId, x.Status });
         });
 
         modelBuilder.Entity<Workflow>(e =>

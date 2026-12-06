@@ -116,4 +116,7 @@ public class McpServer : BaseModel, IOwnedConnection
     public bool VisibilityIsExplicit { get; private set; }
     // ConnectionTrustState.*.
     public string TrustState { get; set; } = ConnectionTrustState.Custom;
+    // ConnectionOrigin.*: "hub" rows get per-tool grants, tiers and exact-call approvals (P1);
+    // "legacy" (the default and every existing row) keeps today's behaviour.
+    public string Origin { get; set; } = ConnectionOrigin.Legacy;
 }

@@ -568,6 +568,86 @@ namespace nashira_backend.Data.Db.Migrations
                     b.ToTable("auth_events", (string)null);
                 });
 
+            modelBuilder.Entity("nashira_backend.Data.Models.CallApproval", b =>
+                {
+                    b.Property<Guid>("ApprovalId")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("uuid");
+
+                    b.Property<Guid?>("ApproverUserId")
+                        .HasColumnType("uuid");
+
+                    b.Property<string>("ArgsSha256")
+                        .IsRequired()
+                        .HasMaxLength(64)
+                        .HasColumnType("character varying(64)");
+
+                    b.Property<string>("ConfirmTextSha256")
+                        .HasMaxLength(64)
+                        .HasColumnType("character varying(64)");
+
+                    b.Property<Guid>("ConnectionId")
+                        .HasColumnType("uuid");
+
+                    b.Property<string>("ConnectionKind")
+                        .IsRequired()
+                        .HasColumnType("text");
+
+                    b.Property<DateTime?>("ConsumedAt")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<Guid?>("ConversationId")
+                        .HasColumnType("uuid");
+
+                    b.Property<DateTime>("CreatedAt")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<string>("CredentialBindingId")
+                        .HasColumnType("text");
+
+                    b.Property<DateTime?>("DecidedAt")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<DateTime>("ExpiresAt")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<string>("RedactedArgsPreview")
+                        .IsRequired()
+                        .HasColumnType("text");
+
+                    b.Property<Guid>("RequesterUserId")
+                        .HasColumnType("uuid");
+
+                    b.Property<Guid?>("RunId")
+                        .HasColumnType("uuid");
+
+                    b.Property<string>("Status")
+                        .IsRequired()
+                        .HasColumnType("text");
+
+                    b.Property<int?>("StepSeq")
+                        .HasColumnType("integer");
+
+                    b.Property<string>("Tier")
+                        .IsRequired()
+                        .HasColumnType("text");
+
+                    b.Property<string>("ToolName")
+                        .IsRequired()
+                        .HasColumnType("text");
+
+                    b.Property<string>("ToolSha256")
+                        .IsRequired()
+                        .HasMaxLength(64)
+                        .HasColumnType("character varying(64)");
+
+                    b.HasKey("ApprovalId");
+
+                    b.HasIndex("RequesterUserId", "Status");
+
+                    b.ToTable("call_approvals", (string)null);
+                });
+
             modelBuilder.Entity("nashira_backend.Data.Models.ConversationAttachment", b =>
                 {
                     b.Property<Guid>("ConversationAttachmentId")
@@ -1174,6 +1254,12 @@ namespace nashira_backend.Data.Db.Migrations
                         .IsRequired()
                         .HasColumnType("text");
 
+                    b.Property<string>("Origin")
+                        .IsRequired()
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("text")
+                        .HasDefaultValue("legacy");
+
                     b.Property<Guid?>("OwnerUserId")
                         .HasColumnType("uuid");
 
@@ -1486,6 +1572,12 @@ namespace nashira_backend.Data.Db.Migrations
                     b.Property<string>("Name")
                         .IsRequired()
                         .HasColumnType("text");
+
+                    b.Property<string>("Origin")
+                        .IsRequired()
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("text")
+                        .HasDefaultValue("legacy");
 
                     b.Property<Guid?>("OwnerUserId")
                         .HasColumnType("uuid");
@@ -2661,6 +2753,165 @@ namespace nashira_backend.Data.Db.Migrations
                     b.ToTable("themes", (string)null);
                 });
 
+            modelBuilder.Entity("nashira_backend.Data.Models.ToolGrant", b =>
+                {
+                    b.Property<Guid>("ToolGrantId")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("uuid");
+
+                    b.Property<Guid>("ConnectionId")
+                        .HasColumnType("uuid");
+
+                    b.Property<string>("ConnectionKind")
+                        .IsRequired()
+                        .HasColumnType("text");
+
+                    b.Property<DateTime>("CreatedAt")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<Guid>("GrantedBy")
+                        .HasColumnType("uuid");
+
+                    b.Property<string>("GrantedToolSha256")
+                        .IsRequired()
+                        .HasMaxLength(64)
+                        .HasColumnType("character varying(64)");
+
+                    b.Property<Guid?>("PrincipalUserId")
+                        .HasColumnType("uuid");
+
+                    b.Property<DateTime?>("RevokedAt")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<string>("ToolName")
+                        .IsRequired()
+                        .HasColumnType("text");
+
+                    b.HasKey("ToolGrantId");
+
+                    b.HasIndex("ConnectionKind", "ConnectionId", "ToolName")
+                        .IsUnique()
+                        .HasDatabaseName("IX_tool_grants_one_live_shared")
+                        .HasFilter("\"RevokedAt\" IS NULL AND \"PrincipalUserId\" IS NULL");
+
+                    b.HasIndex("ConnectionKind", "ConnectionId", "ToolName", "PrincipalUserId")
+                        .IsUnique()
+                        .HasDatabaseName("IX_tool_grants_one_live_per_user")
+                        .HasFilter("\"RevokedAt\" IS NULL AND \"PrincipalUserId\" IS NOT NULL");
+
+                    b.ToTable("tool_grants", (string)null);
+                });
+
+            modelBuilder.Entity("nashira_backend.Data.Models.ToolManifest", b =>
+                {
+                    b.Property<Guid>("ToolManifestId")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("uuid");
+
+                    b.Property<Guid>("ConnectionId")
+                        .HasColumnType("uuid");
+
+                    b.Property<string>("ConnectionKind")
+                        .IsRequired()
+                        .HasColumnType("text");
+
+                    b.Property<DateTime>("CreatedAt")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<string>("ManifestSha256")
+                        .IsRequired()
+                        .HasMaxLength(64)
+                        .HasColumnType("character varying(64)");
+
+                    b.Property<string>("Status")
+                        .IsRequired()
+                        .HasColumnType("text");
+
+                    b.Property<int>("VersionSeq")
+                        .HasColumnType("integer");
+
+                    b.HasKey("ToolManifestId");
+
+                    b.HasIndex("ConnectionKind", "ConnectionId")
+                        .IsUnique()
+                        .HasDatabaseName("IX_tool_manifests_one_active")
+                        .HasFilter("\"Status\" = 'active'");
+
+                    b.HasIndex("ConnectionKind", "ConnectionId", "VersionSeq")
+                        .IsUnique();
+
+                    b.ToTable("tool_manifests", (string)null);
+                });
+
+            modelBuilder.Entity("nashira_backend.Data.Models.ToolManifestEntry", b =>
+                {
+                    b.Property<Guid>("ToolManifestId")
+                        .HasColumnType("uuid");
+
+                    b.Property<string>("ToolName")
+                        .HasColumnType("text");
+
+                    b.Property<string>("Description")
+                        .HasColumnType("text");
+
+                    b.Property<string>("HintsJson")
+                        .HasColumnType("text");
+
+                    b.Property<string>("InputSchemaJson")
+                        .IsRequired()
+                        .HasColumnType("text");
+
+                    b.Property<string>("ToolSha256")
+                        .IsRequired()
+                        .HasMaxLength(64)
+                        .HasColumnType("character varying(64)");
+
+                    b.HasKey("ToolManifestId", "ToolName");
+
+                    b.ToTable("tool_manifest_entries", (string)null);
+                });
+
+            modelBuilder.Entity("nashira_backend.Data.Models.ToolPolicy", b =>
+                {
+                    b.Property<string>("ConnectionKind")
+                        .HasColumnType("text");
+
+                    b.Property<Guid>("ConnectionId")
+                        .HasColumnType("uuid");
+
+                    b.Property<string>("ToolName")
+                        .HasColumnType("text");
+
+                    b.Property<string>("HeuristicTier")
+                        .IsRequired()
+                        .HasColumnType("text");
+
+                    b.Property<bool>("Quarantined")
+                        .HasColumnType("boolean");
+
+                    b.Property<Guid?>("ReviewedBy")
+                        .HasColumnType("uuid");
+
+                    b.Property<string>("ReviewedManifestSha256")
+                        .HasMaxLength(64)
+                        .HasColumnType("character varying(64)");
+
+                    b.Property<string>("RiskTier")
+                        .IsRequired()
+                        .HasColumnType("text");
+
+                    b.Property<string>("TierSource")
+                        .IsRequired()
+                        .HasColumnType("text");
+
+                    b.Property<DateTime>("UpdatedAt")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.HasKey("ConnectionKind", "ConnectionId", "ToolName");
+
+                    b.ToTable("tool_policies", (string)null);
+                });
+
             modelBuilder.Entity("nashira_backend.Data.Models.TraceEvent", b =>
                 {
                     b.Property<Guid>("TraceEventId")
@@ -3290,6 +3541,20 @@ namespace nashira_backend.Data.Db.Migrations
                         .IsUnique();
 
                     b.ToTable("workflow_versions", (string)null);
+                });
+
+            modelBuilder.Entity("nashira_backend.Data.Models.ToolManifestEntry", b =>
+                {
+                    b.HasOne("nashira_backend.Data.Models.ToolManifest", null)
+                        .WithMany("Entries")
+                        .HasForeignKey("ToolManifestId")
+                        .OnDelete(DeleteBehavior.Cascade)
+                        .IsRequired();
+                });
+
+            modelBuilder.Entity("nashira_backend.Data.Models.ToolManifest", b =>
+                {
+                    b.Navigation("Entries");
                 });
 #pragma warning restore 612, 618
         }
