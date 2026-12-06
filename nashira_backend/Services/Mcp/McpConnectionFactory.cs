@@ -106,7 +106,7 @@ public sealed class McpConnectionFactory : IMcpConnectionFactory
                 break;
         }
 
-        return new McpConnection(endpoint, headers, server.TlsSkipVerify);
+        return new McpConnection(endpoint, headers, server.TlsSkipVerify, server.AllowPrivateNetwork);
     }
 
     private static void ApplyStaticHeaders(Dictionary<string, string> headers, string? json)

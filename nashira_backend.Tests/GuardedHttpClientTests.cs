@@ -87,6 +87,11 @@ public class GuardedHttpClientTests
     // Exercise the real named-client registration and transport, not just the
     // delegating handler: automatic redirects underneath it would hide the 302.
     // This listener is created by the test on an ephemeral loopback port only.
+    //
+    // Hybrid P0: the transports are pinned and refuse loopback at connect, so the test
+    // names a public documentation address (TEST-NET-3) for its host and a test socket
+    // connector carries that one address to the loopback listener. The redirect behaviour
+    // under test is unchanged; the "+private" variants are covered as well.
     [Theory]
     [InlineData("rest_call")]
     [InlineData("rest_call_insecure")]
@@ -95,11 +100,17 @@ public class GuardedHttpClientTests
     [InlineData(McpHttpClients.Secure)]
     [InlineData(McpHttpClients.Insecure)]
     [InlineData(NotificationHttpClients.Name)]
+    [InlineData("rest_call" + EgressClients.PrivateSuffix)]
+    [InlineData(McpHttpClients.Secure + EgressClients.PrivateSuffix)]
+    [InlineData(IntegrationHttpClients.Secure + EgressClients.PrivateSuffix)]
+    [InlineData(NotificationHttpClients.Name + EgressClients.PrivateSuffix)]
     public async Task Named_clients_never_follow_a_redirect_in_the_transport(string name)
     {
         var services = new ServiceCollection();
         var guard = new RecordingGuard();
         services.AddSingleton<IUrlGuard>(guard);
+        services.AddSingleton<IEgressResolver>(new FixedResolver(IPAddress.Parse("203.0.113.7")));
+        services.AddSingleton<IEgressSocketConnector>(new LoopbackForwardingConnector(IPAddress.Parse("203.0.113.7")));
         services.AddGuardedHttpClients();
         using var provider = services.BuildServiceProvider();
         using var client = provider.GetRequiredService<IHttpClientFactory>().CreateClient(name);
@@ -113,7 +124,7 @@ public class GuardedHttpClientTests
         {
             var port = ((IPEndPoint)listener.LocalEndpoint).Port;
             var error = await Assert.ThrowsAsync<RedirectRefusedException>(
-                () => client.GetAsync($"http://127.0.0.1:{port}/start", stop.Token));
+                () => client.GetAsync($"http://redirect.test:{port}/start", stop.Token));
             Assert.Contains("redirects are disabled", error.Message);
             Assert.Equal(302, error.StatusCode);
             Assert.Equal(1, Volatile.Read(ref count));
@@ -151,6 +162,27 @@ public class GuardedHttpClientTests
     }
 
     private static UrlGuard Guard() => new(new ConfigurationBuilder().Build(), NullLogger<UrlGuard>.Instance);
+
+    internal sealed class FixedResolver(params IPAddress[] answers) : IEgressResolver
+    {
+        public Task<IPAddress[]> ResolveAsync(string host, CancellationToken ct) => Task.FromResult(answers);
+    }
+
+    // Connects to the loopback listener when, and only when, asked for the one public test address.
+    internal sealed class LoopbackForwardingConnector(IPAddress publicAddress) : IEgressSocketConnector
+    {
+        public List<IPEndPoint> Requested { get; } = [];
+
+        public async ValueTask<Stream> ConnectAsync(IPEndPoint endpoint, CancellationToken ct)
+        {
+            lock (Requested) Requested.Add(endpoint);
+            if (!endpoint.Address.Equals(publicAddress))
+                throw new SocketException((int)SocketError.ConnectionRefused);
+            var socket = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);
+            await socket.ConnectAsync(new IPEndPoint(IPAddress.Loopback, endpoint.Port), ct);
+            return new NetworkStream(socket, ownsSocket: true);
+        }
+    }
 
     private sealed class RecordingGuard : IUrlGuard
     {

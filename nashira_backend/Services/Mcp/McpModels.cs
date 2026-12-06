@@ -17,7 +17,10 @@ public sealed record McpCallResult(string Content, JsonElement? Structured, bool
 
 // Everything needed to open a session to one server. Built by IMcpConnectionFactory,
 // which decrypts the auth material and applies the SSRF guard.
-public sealed record McpConnection(Uri Endpoint, Dictionary<string, string> Headers, bool TlsSkipVerify);
+// AllowPrivateNetwork travels with the connection so the transport is taken from the pinned client
+// for the same network policy UrlGuard checked the endpoint under.
+public sealed record McpConnection(
+    Uri Endpoint, Dictionary<string, string> Headers, bool TlsSkipVerify, bool AllowPrivateNetwork = false);
 
 // Named clients for MCP traffic. The insecure variant accepts any TLS certificate
 // (TlsSkipVerify) and mirrors the integration pair.
@@ -25,4 +28,8 @@ public static class McpHttpClients
 {
     public const string Secure = "mcp";
     public const string Insecure = "mcp-insecure";
+
+    /// <summary>The pinned client for this TLS and network policy (see EgressClients).</summary>
+    public static string For(bool tlsSkipVerify, bool allowPrivateNetwork) =>
+        Net.EgressClients.Name(tlsSkipVerify ? Insecure : Secure, allowPrivateNetwork);
 }

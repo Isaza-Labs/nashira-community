@@ -51,7 +51,7 @@ public sealed class NetBoxSyncService : INetBoxSyncService
         if (!string.IsNullOrWhiteSpace(source.SiteFilter))
             url += $"&site={Uri.EscapeDataString(source.SiteFilter!)}";
 
-        var client = _httpFactory.CreateClient("rest_call");
+        var client = _httpFactory.CreateClient(EgressClients.Name("rest_call", source.AllowPrivateNetwork));
 
         // Two lookups, in priority order. `byExternal` holds the rows this source
         // already created, keyed by NetBox's own id — matching on it means a device

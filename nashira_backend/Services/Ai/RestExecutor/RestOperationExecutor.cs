@@ -244,7 +244,11 @@ public sealed class RestOperationExecutor : IRestOperationExecutor
                 op.Api, spec.AuthType);
         }
 
-        var client = _httpFactory.CreateClient(verifySsl ? "rest_call" : "rest_call_insecure");
+        // Self-calls use the trusted self-call transport, which may reach loopback but only the
+        // Ai:SelfBaseUrl endpoint; everything else uses the pinned client for the spec's policy.
+        var client = _httpFactory.CreateClient(isSelfCall
+            ? (verifySsl ? EgressClients.RestSelf : EgressClients.RestSelfInsecure)
+            : EgressClients.Name(verifySsl ? "rest_call" : "rest_call_insecure", allowPrivate));
 
         var host = string.Empty;
         try { host = new Uri(fullUrl).Host; } catch { /* best effort */ }

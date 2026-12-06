@@ -470,7 +470,9 @@ public sealed class RestCallSnippetHandler : ISnippetHandler
         using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
         cts.CancelAfter(TimeSpan.FromSeconds(Math.Clamp(request.TimeoutSeconds, 1, (int)MaxTimeout.TotalSeconds)));
 
-        var client = _httpFactory.CreateClient(Bool(request.Input, "verify_ssl", true) ? "rest_call" : "rest_call_insecure");
+        var client = _httpFactory.CreateClient(EgressClients.Name(
+            Bool(request.Input, "verify_ssl", true) ? "rest_call" : "rest_call_insecure",
+            Bool(request.Input, "allow_private_network", false)));
 
         try
         {

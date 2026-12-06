@@ -1,38 +1,118 @@
 using nashira_backend.Services.Integration;
 using nashira_backend.Services.Mcp;
+using System.Net.Security;
+using Microsoft.Extensions.DependencyInjection.Extensions;
 using nashira_backend.Services.Notifications;
 
 namespace nashira_backend.Services.Net;
 
 // Clients whose destinations are checked by UrlGuard must not let the transport
 // silently follow a redirect past that check. Keep TLS policy and timeouts intact.
+//
+// Every guarded client is pinned (PinnedEgress.cs): its transport connects only to an
+// address the pinned connector judged at socket time, so DNS rebinding between the
+// UrlGuard check and the connection is refused. Each base name is registered twice, once
+// per network policy (EgressClients.Name), so each policy has its own handler and its own
+// connection pool. A caller picks the client that matches the allowPrivate it passed to
+// UrlGuard; picking the public client for a private target fails closed at connect.
 public static class GuardedHttpClients
 {
+    // An overall ceiling for MCP requests. The MCP client runs every operation under its own
+    // shorter deadline (McpClient.CallDeadline); this only replaces the infinite HttpClient
+    // timeout so that nothing on these clients can wait forever if a caller forgets one.
+    internal static readonly TimeSpan McpHttpTimeout = TimeSpan.FromMinutes(3);
+
+    // How long a pooled connection may live. A pinned connection stays on the address it was
+    // judged for; bounding its life makes a policy or DNS change take effect within this window.
+    internal static readonly TimeSpan PooledConnectionLifetime = TimeSpan.FromMinutes(5);
+
     public static IServiceCollection AddGuardedHttpClients(this IServiceCollection services)
     {
-        Add(services, "rest_call");
-        Add(services, "rest_call_insecure", insecure: true);
-        Add(services, IntegrationHttpClients.Secure);
-        Add(services, IntegrationHttpClients.Insecure, insecure: true);
-        Add(services, McpHttpClients.Secure)
-            .ConfigureHttpClient(c => c.Timeout = Timeout.InfiniteTimeSpan);
-        Add(services, McpHttpClients.Insecure, insecure: true)
-            .ConfigureHttpClient(c => c.Timeout = Timeout.InfiniteTimeSpan);
-        Add(services, NotificationHttpClients.Name)
-            .ConfigureHttpClient(c => c.Timeout = TimeSpan.FromSeconds(20));
+        services.TryAddSingleton<IEgressResolver, DnsEgressResolver>();
+        services.TryAddSingleton<IEgressSocketConnector, TcpEgressSocketConnector>();
+
+        AddBoth(services, "rest_call");
+        AddBoth(services, "rest_call_insecure", insecure: true);
+        AddBoth(services, IntegrationHttpClients.Secure);
+        AddBoth(services, IntegrationHttpClients.Insecure, insecure: true);
+        AddBoth(services, McpHttpClients.Secure, timeout: McpHttpTimeout);
+        AddBoth(services, McpHttpClients.Insecure, insecure: true, timeout: McpHttpTimeout);
+        AddBoth(services, NotificationHttpClients.Name, timeout: TimeSpan.FromSeconds(20));
+
+        // The trusted self-call transport (RestOperationExecutor's isSelfCall path): it may reach
+        // loopback, but only the one endpoint named by Ai:SelfBaseUrl. Any other host or port is
+        // refused at connect, so selecting this client cannot be used to reach anything else.
+        Add(services, EgressClients.RestSelf, sp => SelfPolicy(sp));
+        Add(services, EgressClients.RestSelfInsecure, sp => SelfPolicy(sp), insecure: true);
         return services;
     }
 
-    private static IHttpClientBuilder Add(IServiceCollection services, string name, bool insecure = false)
-        => services.AddHttpClient(name)
-            .ConfigurePrimaryHttpMessageHandler(() => new HttpClientHandler
-            {
-                AllowAutoRedirect = false,
-                ServerCertificateCustomValidationCallback = insecure
-                    ? HttpClientHandler.DangerousAcceptAnyServerCertificateValidator
-                    : null,
-            })
+    private static void AddBoth(IServiceCollection services, string name, bool insecure = false, TimeSpan? timeout = null)
+    {
+        Add(services, EgressClients.Name(name, allowPrivate: false), _ => EgressPolicy.Public, insecure, timeout);
+        Add(services, EgressClients.Name(name, allowPrivate: true), _ => EgressPolicy.Private, insecure, timeout);
+    }
+
+    private static EgressPolicy SelfPolicy(IServiceProvider sp)
+    {
+        var config = sp.GetService<IConfiguration>() ?? new ConfigurationBuilder().Build();
+        var self = new Uri(Ai.RestExecutor.RestOperationExecutor.ResolveSelfBaseUrl(config));
+        return EgressPolicy.Self(self.IdnHost, self.Port);
+    }
+
+    private static IHttpClientBuilder Add(
+        IServiceCollection services, string name, Func<IServiceProvider, EgressPolicy> policy,
+        bool insecure = false, TimeSpan? timeout = null)
+    {
+        var builder = services.AddHttpClient(name)
+            .ConfigurePrimaryHttpMessageHandler(sp => CreatePinnedHandler(sp, policy(sp), insecure))
             .AddHttpMessageHandler(sp => new RejectRedirectHandler(sp.GetRequiredService<IUrlGuard>()));
+        if (timeout is { } t) builder.ConfigureHttpClient(c => c.Timeout = t);
+        return builder;
+    }
+
+    internal static SocketsHttpHandler CreatePinnedHandler(IServiceProvider sp, EgressPolicy policy, bool insecure)
+    {
+        var config = sp.GetService<IConfiguration>();
+        var connector = new PinnedConnector(
+            policy,
+            sp.GetRequiredService<IEgressResolver>(),
+            sp.GetRequiredService<IEgressSocketConnector>(),
+            allowInternal: config?.GetValue<bool>(EgressStartupCheck.AllowInternalUrlsKey) ?? false,
+            logger: sp.GetService<ILoggerFactory>()?.CreateLogger("nashira_backend.Services.Net.PinnedConnector"));
+
+        var handler = new SocketsHttpHandler
+        {
+            AllowAutoRedirect = false,
+            // A proxy would make the connection go to the proxy, and the destination's address would
+            // be resolved where neither check can see it. Guarded clients connect directly.
+            UseProxy = false,
+            ConnectCallback = connector.ConnectAsync,
+            PooledConnectionLifetime = PooledConnectionLifetime,
+        };
+        if (insecure)
+        {
+            handler.SslOptions = new SslClientAuthenticationOptions
+            {
+                RemoteCertificateValidationCallback = static (_, _, _, _) => true,
+            };
+        }
+        return handler;
+    }
+}
+
+/// <summary>Names of the guarded clients, one per network policy.</summary>
+public static class EgressClients
+{
+    /// <summary>Appended to a base client name for the variant that may reach RFC-1918 / CGNAT addresses.</summary>
+    public const string PrivateSuffix = "+private";
+
+    /// <summary>The trusted self-call transport: only the Ai:SelfBaseUrl endpoint.</summary>
+    public const string RestSelf = "rest_call_self";
+    public const string RestSelfInsecure = "rest_call_self_insecure";
+
+    /// <summary>The client for <paramref name="baseName"/> under the policy the caller passed to UrlGuard.</summary>
+    public static string Name(string baseName, bool allowPrivate) => allowPrivate ? baseName + PrivateSuffix : baseName;
 }
 
 // Why a guarded client refused a redirect. A bounded classification, deliberately without

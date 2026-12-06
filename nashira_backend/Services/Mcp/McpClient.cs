@@ -77,8 +77,7 @@ public sealed class McpClient : IMcpClient
         using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
         cts.CancelAfter(OperationTimeout);
 
-        var httpClient = _httpFactory.CreateClient(
-            conn.TlsSkipVerify ? McpHttpClients.Insecure : McpHttpClients.Secure);
+        var httpClient = _httpFactory.CreateClient(McpHttpClients.For(conn.TlsSkipVerify, conn.AllowPrivateNetwork));
 
         var transportOptions = new HttpClientTransportOptions
         {

@@ -1,0 +1,187 @@
+using System.Net;
+using System.Net.Sockets;
+
+namespace nashira_backend.Services.Net;
+
+// DNS-rebinding fix for the guarded HTTP clients.
+//
+// UrlGuard checks a URL before the request is built, but the transport used to resolve the
+// host again on its own when it opened the socket. A name that answered with a public address
+// for the check and with an internal one a moment later (rebinding) got the internal one.
+// The pinned connector closes that gap: it is the transport's ConnectCallback, so it runs at
+// the moment a socket is opened, resolves the host once, judges EVERY answer with
+// EgressAddressPolicy, and connects only to an address it judged. TLS is untouched: the
+// handler still negotiates with the request's host name (SNI and certificate validation),
+// only the TCP endpoint is fixed.
+//
+// Fail closed: a lookup error, an empty answer, or any refused address among several answers
+// refuses the connection. The policy (allowPrivate, self-call) is fixed per handler, and every
+// policy has its own named client and so its own connection pool (EgressClients): a socket
+// opened under a permissive policy can never be reused by a request made under a strict one.
+
+/// <summary>The address policy one pinned handler enforces.</summary>
+public sealed record EgressPolicy
+{
+    /// <summary>RFC-1918 and carrier-grade NAT destinations are allowed.</summary>
+    public bool AllowPrivate { get; private init; }
+
+    /// <summary>
+    /// The only endpoint this policy may connect to (the trusted self-call transport). When set,
+    /// loopback and private addresses are allowed for that endpoint and every other endpoint is refused.
+    /// </summary>
+    public (string Host, int Port)? SelfEndpoint { get; private init; }
+
+    public static EgressPolicy Public { get; } = new();
+    public static EgressPolicy Private { get; } = new() { AllowPrivate = true };
+
+    public static EgressPolicy Self(string host, int port) =>
+        new() { AllowPrivate = true, SelfEndpoint = (NormalizeHost(host), port) };
+
+    internal static string NormalizeHost(string host) => host.Trim().TrimStart('[').TrimEnd(']');
+
+    public override string ToString() =>
+        SelfEndpoint is not null ? "self" : AllowPrivate ? "private" : "public";
+}
+
+/// <summary>Resolves a host name for the pinned connector. Replaceable in tests (a rebinding resolver).</summary>
+public interface IEgressResolver
+{
+    Task<IPAddress[]> ResolveAsync(string host, CancellationToken ct);
+}
+
+/// <summary>Opens the TCP connection to an already-judged address. Replaceable in tests.</summary>
+public interface IEgressSocketConnector
+{
+    ValueTask<Stream> ConnectAsync(IPEndPoint endpoint, CancellationToken ct);
+}
+
+internal sealed class DnsEgressResolver : IEgressResolver
+{
+    public Task<IPAddress[]> ResolveAsync(string host, CancellationToken ct) => Dns.GetHostAddressesAsync(host, ct);
+}
+
+internal sealed class TcpEgressSocketConnector : IEgressSocketConnector
+{
+    public async ValueTask<Stream> ConnectAsync(IPEndPoint endpoint, CancellationToken ct)
+    {
+        var socket = new Socket(endpoint.AddressFamily, SocketType.Stream, ProtocolType.Tcp) { NoDelay = true };
+        try
+        {
+            await socket.ConnectAsync(endpoint, ct);
+            return new NetworkStream(socket, ownsSocket: true);
+        }
+        catch
+        {
+            socket.Dispose();
+            throw;
+        }
+    }
+}
+
+/// <summary>
+/// The pinned connector refused to open a connection. The message is fixed text plus a bounded reason
+/// code; it never carries the resolved address or anything a remote party chose.
+/// </summary>
+public sealed class EgressRefusedException(string reason)
+    : IOException($"Egress refused: the destination is not allowed ({reason})")
+{
+    public const string Code = "egress_refused";
+
+    /// <summary>A bounded reason: an EgressAddressPolicy phrase, or dns_resolution_failed / dns_no_answer / not_self_endpoint.</summary>
+    public string Reason { get; } = reason;
+}
+
+public sealed class PinnedConnector
+{
+    private readonly EgressPolicy _policy;
+    private readonly IEgressResolver _resolver;
+    private readonly IEgressSocketConnector _sockets;
+    private readonly bool _allowInternal;
+    private readonly ILogger? _logger;
+
+    public PinnedConnector(
+        EgressPolicy policy, IEgressResolver resolver, IEgressSocketConnector sockets,
+        bool allowInternal = false, ILogger? logger = null)
+    {
+        _policy = policy;
+        _resolver = resolver;
+        _sockets = sockets;
+        _allowInternal = allowInternal;
+        _logger = logger;
+    }
+
+    public EgressPolicy Policy => _policy;
+
+    /// <summary>The SocketsHttpHandler.ConnectCallback.</summary>
+    public ValueTask<Stream> ConnectAsync(SocketsHttpConnectionContext context, CancellationToken ct)
+        => ConnectAsync(context.DnsEndPoint.Host, context.DnsEndPoint.Port, ct);
+
+    public async ValueTask<Stream> ConnectAsync(string host, int port, CancellationToken ct)
+    {
+        var name = EgressPolicy.NormalizeHost(host);
+
+        if (_policy.SelfEndpoint is { } self
+            && !(string.Equals(name, self.Host, StringComparison.OrdinalIgnoreCase) && port == self.Port))
+            throw Refuse("not_self_endpoint", name);
+
+        IPAddress[] answers;
+        if (IPAddress.TryParse(name, out var literal))
+        {
+            answers = [literal];
+        }
+        else
+        {
+            try
+            {
+                answers = await _resolver.ResolveAsync(name, ct);
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch (Exception)
+            {
+                throw Refuse("dns_resolution_failed", name);
+            }
+        }
+
+        if (answers is null || answers.Length == 0) throw Refuse("dns_no_answer", name);
+
+        // Judge every answer before connecting to any: one refused answer refuses the whole set,
+        // the same rule UrlGuard applies, so the two checks cannot disagree about a mixed answer.
+        if (!_allowInternal)
+        {
+            foreach (var address in answers)
+            {
+                var reason = EgressAddressPolicy.DenyReason(
+                    address, _policy.AllowPrivate, out _, allowLoopback: _policy.SelfEndpoint is not null);
+                if (reason is not null) throw Refuse(reason, name);
+            }
+        }
+
+        // Connect only to judged addresses, in answer order.
+        Exception? last = null;
+        foreach (var address in answers)
+        {
+            try
+            {
+                return await _sockets.ConnectAsync(new IPEndPoint(address, port), ct);
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch (Exception ex) when (ex is SocketException or IOException)
+            {
+                last = ex;
+            }
+        }
+        throw last ?? new IOException("connection failed");
+    }
+
+    private EgressRefusedException Refuse(string reason, string host)
+    {
+        _logger?.LogWarning("net.egress.refused host={Host} policy={Policy} reason={Reason}", host, _policy, reason);
+        return new EgressRefusedException(reason);
+    }
+}

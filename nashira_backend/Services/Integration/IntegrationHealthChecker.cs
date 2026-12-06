@@ -99,8 +99,9 @@ public sealed class IntegrationHealthChecker : IIntegrationHealthChecker
             using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
             cts.CancelAfter(Timeout);
 
-            var client = _httpFactory.CreateClient(
-                integration.VerifySsl ? IntegrationHttpClients.Secure : IntegrationHttpClients.Insecure);
+            var client = _httpFactory.CreateClient(EgressClients.Name(
+                integration.VerifySsl ? IntegrationHttpClients.Secure : IntegrationHttpClients.Insecure,
+                integration.AllowPrivateNetwork));
 
             using var response = await client.SendAsync(
                 request, HttpCompletionOption.ResponseHeadersRead, cts.Token);

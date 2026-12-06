@@ -220,7 +220,7 @@ public sealed class McpOAuthService : IMcpOAuthService
     // ── helpers ───────────────────────────────────────────────────────────
 
     private HttpClient ClientFor(McpServer server)
-        => _httpFactory.CreateClient(server.TlsSkipVerify ? McpHttpClients.Insecure : McpHttpClients.Secure);
+        => _httpFactory.CreateClient(McpHttpClients.For(server.TlsSkipVerify, server.AllowPrivateNetwork));
 
     private static CancellationTokenSource Budget(CancellationToken ct)
     {

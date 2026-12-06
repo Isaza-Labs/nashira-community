@@ -147,8 +147,9 @@ public sealed class IntegrationActionSnippetHandler : ISnippetHandler
         using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
         cts.CancelAfter(TimeSpan.FromSeconds(Math.Clamp(request.TimeoutSeconds, 1, (int)MaxTimeout.TotalSeconds)));
 
-        var client = _httpFactory.CreateClient(
-            integration.VerifySsl ? IntegrationHttpClients.Secure : IntegrationHttpClients.Insecure);
+        var client = _httpFactory.CreateClient(EgressClients.Name(
+            integration.VerifySsl ? IntegrationHttpClients.Secure : IntegrationHttpClients.Insecure,
+            integration.AllowPrivateNetwork));
 
         try
         {

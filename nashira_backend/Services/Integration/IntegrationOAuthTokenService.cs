@@ -230,8 +230,9 @@ public sealed class IntegrationOAuthTokenService : IIntegrationOAuthTokenService
         // an SSRF target as the API itself.
         _urlGuard.EnsureSafe(tokenUrl, allowPrivate: integration.AllowPrivateNetwork);
 
-        var client = _httpFactory.CreateClient(
-            integration.VerifySsl ? IntegrationHttpClients.Secure : IntegrationHttpClients.Insecure);
+        var client = _httpFactory.CreateClient(EgressClients.Name(
+            integration.VerifySsl ? IntegrationHttpClients.Secure : IntegrationHttpClients.Insecure,
+            integration.AllowPrivateNetwork));
 
         // client_secret_basic first: it keeps the secret out of the body, and every
         // compliant provider must support it. Some providers (e.g. Action1) reject

@@ -138,7 +138,8 @@ public sealed class NotificationDispatcher : INotificationDispatcher
 
             try
             {
-                var client = _httpFactory.CreateClient(NotificationHttpClients.Name);
+                var client = _httpFactory.CreateClient(
+                    EgressClients.Name(NotificationHttpClients.Name, channel.AllowPrivateNetwork));
                 using var response = await client.SendAsync(request, cts.Token);
                 var code = (int)response.StatusCode;
 

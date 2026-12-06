@@ -209,8 +209,7 @@ public sealed class McpTokenService : IMcpTokenService
         using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
         cts.CancelAfter(RequestTimeout);
 
-        var client = _httpFactory.CreateClient(
-            server.TlsSkipVerify ? McpHttpClients.Insecure : McpHttpClients.Secure);
+        var client = _httpFactory.CreateClient(McpHttpClients.For(server.TlsSkipVerify, server.AllowPrivateNetwork));
 
         using var response = await client.SendAsync(request, cts.Token);
         var body = await response.Content.ReadAsStringAsync(cts.Token);
