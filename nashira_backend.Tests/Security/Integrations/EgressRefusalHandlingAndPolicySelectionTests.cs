@@ -320,14 +320,78 @@ public class EgressRefusalHandlingAndPolicySelectionTests
     }
 
     [Fact]
-    public void The_finder_is_bounded_and_looks_through_aggregates()
+    public void The_finder_looks_through_aggregates_and_says_absent_only_when_it_searched_everything()
     {
         var refusal = new EgressRefusedException("loopback");
         Assert.Same(refusal, EgressRefusedException.Find(new AggregateException(new IOException("x"), new HttpRequestException("y", refusal))));
         Assert.Null(EgressRefusedException.Find(new HttpRequestException("plain")));
-        Exception deep = refusal;
+        Assert.Null(EgressRefusedException.Find(new AggregateException(Enumerable.Range(0, 10).Select(i => new IOException($"e{i}")))));
+
+        Exception within = new IOException("leaf");
+        for (var i = 0; i < EgressRefusedException.MaxSearchDepth - 1; i++) within = new InvalidOperationException("wrap", within);
+        Assert.Null(EgressRefusedException.Find(within));      // fully searched within the depth bound: absent
+    }
+
+    // Fix round 2 (Codex #3): every limit, when it stops the search, fails closed: the answer is a
+    // refusal with the incomplete reason, never "absent".
+    [Fact]
+    public void A_search_stopped_by_depth_fails_closed()
+    {
+        Exception deep = new IOException("leaf, no refusal");
         for (var i = 0; i < 20; i++) deep = new InvalidOperationException("wrap", deep);
-        Assert.Null(EgressRefusedException.Find(deep)); // deeper than the bound: not found, not a hang
+        Assert.Equal(EgressRefusedException.IncompleteReason, EgressRefusedException.Find(deep)?.Reason);
+    }
+
+    [Fact]
+    public void A_very_wide_aggregate_is_bounded_by_the_link_budget_and_fails_closed()
+    {
+        var wide = new AggregateException(Enumerable.Range(0, 100_000).Select(i => new IOException($"e{i}")));
+        var clock = System.Diagnostics.Stopwatch.StartNew();
+        var result = EgressRefusedException.Find(wide);
+        Assert.Equal(EgressRefusedException.IncompleteReason, result?.Reason);
+        Assert.True(clock.Elapsed < TimeSpan.FromSeconds(1), $"took {clock.Elapsed}");
+    }
+
+    [Fact]
+    public void Repeated_references_to_one_exception_are_bounded_by_links_not_by_distinct_nodes()
+    {
+        var same = new IOException("repeated");
+        var repeated = new AggregateException(Enumerable.Repeat<Exception>(same, 10_000));
+        Assert.Equal(EgressRefusedException.IncompleteReason, EgressRefusedException.Find(repeated)?.Reason);
+
+        // A few repeats stay well inside the budget: fully searched, absent.
+        Assert.Null(EgressRefusedException.Find(new AggregateException(Enumerable.Repeat<Exception>(same, 10))));
+    }
+
+    [Fact]
+    public void A_search_stopped_by_the_node_budget_fails_closed()
+    {
+        // 80 distinct exceptions, each with one child, two levels: within the link budget, over the node budget.
+        var many = new AggregateException(Enumerable.Range(0, 80).Select(i => new InvalidOperationException($"w{i}", new IOException($"e{i}"))));
+        Assert.Equal(EgressRefusedException.IncompleteReason, EgressRefusedException.Find(many)?.Reason);
+    }
+
+    // A caller sees an incomplete search as a final refusal: one attempt, egress_refused, not retryable.
+    [Fact]
+    public async Task A_caller_treats_an_incomplete_search_as_final()
+    {
+        var handler = new RestCallSnippetHandler(new Mapping.UnusedExecutor(), new Mapping.AllowAllGuard(), new Mapping.PassthroughSecrets(),
+            new ThrowingClients(() => new HttpRequestException("send failed",
+                new AggregateException(Enumerable.Range(0, 1000).Select(i => new IOException($"e{i}"))))));
+
+        var result = await handler.ExecuteAsync(
+            Mapping.Request(Snippet.TypeRestCall, new { url = "https://api.example.test/status", method = "GET" }), default);
+
+        AssertFinal(result);
+    }
+
+    private sealed class ThrowingClients(Func<Exception> error) : IHttpClientFactory
+    {
+        public HttpClient CreateClient(string name) => new(new Throwing(error));
+        private sealed class Throwing(Func<Exception> error) : HttpMessageHandler
+        {
+            protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct) => throw error();
+        }
     }
 
     // ── item 10: each caller selects the client its policy flag says ──────

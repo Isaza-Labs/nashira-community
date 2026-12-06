@@ -103,32 +103,55 @@ public sealed class EgressRefusedException(string reason)
     /// <summary>The message callers report: fixed text, no host and no address.</summary>
     public const string FinalMessage = "the destination is not allowed by the egress policy; the request was not sent";
 
+    /// <summary>Reason of the refusal <see cref="Find"/> returns when a search limit stopped it.</summary>
+    public const string IncompleteReason = "inspection_incomplete";
+
+    internal const int MaxSearchDepth = 8;
+    internal const int MaxSearchNodes = 64;
+    internal const int MaxSearchLinks = 256;
+
     /// <summary>
-    /// The refusal behind a failure, or null. The transport wraps what the ConnectCallback threw in an
-    /// HttpRequestException, and a client library (the MCP SDK) may wrap that again, so inner exceptions
-    /// and every child of an AggregateException are searched, breadth-first, at most 8 levels deep and 64
-    /// exceptions in all. A refusal is final: the same request would be refused again, so callers must
-    /// not retry it.
+    /// The refusal behind a failure, or null when the whole exception graph was searched and holds none.
+    /// The transport wraps what the ConnectCallback threw in an HttpRequestException, and a client library
+    /// (the MCP SDK) may wrap that again, so inner exceptions and every child of an AggregateException are
+    /// searched, breadth-first. The work is bounded three ways (fix round 2): at most 8 levels deep, 64
+    /// distinct exceptions examined, and 256 child links followed (so a very wide aggregate, or one that
+    /// repeats the same exception many times, costs no more than that). When a limit stops the search
+    /// before it can say, the answer is NOT "absent": it fails closed and returns a refusal with reason
+    /// <see cref="IncompleteReason"/>, which callers treat as final (no retry) like any other refusal.
     /// </summary>
     public static EgressRefusedException? Find(Exception? error)
     {
         if (error is null) return null;
         var queue = new Queue<(Exception Node, int Depth)>();
         var seen = new HashSet<Exception>(ReferenceEqualityComparer.Instance);
+        var links = 0;
         queue.Enqueue((error, 0));
-        while (queue.Count > 0 && seen.Count < 64)
+        while (queue.Count > 0)
         {
             var (node, depth) = queue.Dequeue();
             if (!seen.Add(node)) continue;
+            if (seen.Count > MaxSearchNodes) return Incomplete();
             if (node is EgressRefusedException refused) return refused;
-            if (depth >= 8) continue;
-            if (node is AggregateException aggregate)
-                foreach (var child in aggregate.InnerExceptions) queue.Enqueue((child, depth + 1));
-            else if (node.InnerException is { } inner)
-                queue.Enqueue((inner, depth + 1));
+
+            IReadOnlyList<Exception> children = node switch
+            {
+                AggregateException aggregate => aggregate.InnerExceptions,
+                { InnerException: { } inner } => [inner],
+                _ => [],
+            };
+            if (children.Count == 0) continue;
+            if (depth + 1 > MaxSearchDepth) return Incomplete();
+            foreach (var child in children)
+            {
+                if (++links > MaxSearchLinks) return Incomplete();
+                queue.Enqueue((child, depth + 1));
+            }
         }
         return null;
     }
+
+    private static EgressRefusedException Incomplete() => new(IncompleteReason);
 }
 
 public sealed class PinnedConnector
