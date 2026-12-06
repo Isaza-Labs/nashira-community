@@ -274,9 +274,14 @@ internal sealed class StubMcpOAuthService : IMcpOAuthService
         Data.Models.McpServer server, McpAuthConfig auth, CancellationToken ct = default)
         => Task.FromResult(Metadata);
 
+    public int RegisterCalls;
+
     public Task<(string clientId, string? clientSecret)> RegisterClientAsync(
         Data.Models.McpServer server, string registrationEndpoint, string redirectUri, CancellationToken ct = default)
-        => Task.FromResult<(string, string?)>(("dcr-client", null));
+    {
+        RegisterCalls++;
+        return Task.FromResult<(string, string?)>(("dcr-client", null));
+    }
 
     public Task<McpOAuthTokens> ClientCredentialsAsync(
         Data.Models.McpServer server, McpOAuthMetadata meta, McpAuthConfig auth, CancellationToken ct = default)

@@ -54,11 +54,18 @@ public class AuthorizationEndpointTests
         "java\tscript:alert(1)//",
         "java\nscript:alert(1)//",
         "\u0001javascript:alert(1)//",
-        " https://evil.example/authorize",
+        "\u00a0https://evil.example/authorize",
         "https://evil.example/authorize\u0000",
         "https://evil.example/authorize\u0085",
         "https://evil.example/auth orize",
         "https:\\\\evil.example\\authorize",
+        "https://evil.example\\authorize",
+        "https://good.example\\@evil.example/authorize",
+        "https://evil.example/authorize\\x",
+        "https://evil.example/authorize?alert=a\\b",
+        "https://@evil.example/authorize",
+        "https://evil.example/authorize\u007f",
+        "https://evil.example/authorize\u0080",
         "https:evil.example/authorize",
         "https:/evil.example/authorize",
         "https:///evil.example/authorize",
@@ -171,6 +178,7 @@ public class AuthorizationEndpointTests
         var result = await flow.StartAsync(id, "https://backend.example/cb");
 
         await AssertRefusedAsync(result, db, log.Text, auth);
+        Assert.Equal(0, oauth.RegisterCalls);
         Assert.Null(McpAuthConfigCodec.Decrypt((await db.McpServers.AsNoTracking().SingleAsync()).AuthConfigEncrypted, Crypto).ClientId);
     }
 

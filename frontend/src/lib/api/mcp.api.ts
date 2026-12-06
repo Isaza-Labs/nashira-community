@@ -6,7 +6,12 @@
 // the API never returns them, so the form has nothing to resubmit; `clear_auth_config`
 // is the explicit way to remove them.
 
-import { api, type ListResponse } from '$lib/api/client';
+import { api, ApiError, type ListResponse } from '$lib/api/client';
+import {
+	AUTHORIZATION_ENDPOINT_REFUSED_CODE,
+	AUTHORIZATION_ENDPOINT_REFUSED_MESSAGE,
+	checkedAuthorizationUrl
+} from '$lib/api/oauth-authorization-url';
 import { toMcpAuthConfig, type AuthDraft } from '$lib/auth/draft';
 
 // `needs_authorization` is specific to oauth_authorization_code servers: the
@@ -250,23 +255,25 @@ export async function deleteMcpServer(id: string): Promise<void> {
 // Begin the OAuth authorization-code flow. The returned URL is where the
 // browser must go to consent; the backend's callback completes the exchange and
 // bounces back to /admin/mcp with ?mcp_authorized= or ?mcp_error=.
-// The caller assigns the result to window.location.href, so only an absolute
-// https URL without user information is returned; anything else is refused here
-// as well as by the backend.
+// The caller assigns the result to window.location.href, so the URL goes through
+// the same rule as on the backend (checkedAuthorizationUrl) and only the checked
+// URL is returned. A refusal is an ApiError with the backend's code and fixed text;
+// the URL is not repeated.
 export async function oauthStartMcpServer(id: string): Promise<string> {
 	const r = await api<{ authorization_url: string }>(`/mcp/servers/${id}/oauth/start`, {
 		method: 'POST'
 	});
-	let url: URL;
-	try {
-		url = new URL(r.authorization_url);
-	} catch {
-		throw new Error('The authorization URL is not a valid https URL.');
+	const checked = checkedAuthorizationUrl(r?.authorization_url);
+	if (checked === null) {
+		throw new ApiError({
+			kind: 'validation',
+			status: 0,
+			message: AUTHORIZATION_ENDPOINT_REFUSED_MESSAGE,
+			userMessage: AUTHORIZATION_ENDPOINT_REFUSED_MESSAGE,
+			body: { code: AUTHORIZATION_ENDPOINT_REFUSED_CODE, error: AUTHORIZATION_ENDPOINT_REFUSED_MESSAGE }
+		});
 	}
-	if (url.protocol !== 'https:' || url.username !== '' || url.password !== '') {
-		throw new Error('The authorization URL is not a valid https URL.');
-	}
-	return url.href;
+	return checked;
 }
 
 export async function syncMcpTools(id: string): Promise<McpSync> {
