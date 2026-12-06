@@ -154,6 +154,11 @@ public sealed class GitHubService : IGitHubService
                 $"GitHub API answered with a redirect (HTTP {ex.StatusCode}); set the final API base URL",
                 RedirectRefusedException.Code);
         }
+        catch (HttpRequestException ex) when (EgressRefusedException.Find(ex) is not null)
+        {
+            // Fix round 2: final, and without the transport exception (its message names the host).
+            throw new ValidationException($"GitHub API: {EgressRefusedException.FinalMessage}", EgressRefusedException.Code);
+        }
         using var responseLease = response;
         var payload = await response.Content.ReadAsStringAsync(ct);
 

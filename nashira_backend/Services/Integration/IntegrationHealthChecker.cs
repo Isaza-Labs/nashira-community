@@ -151,6 +151,16 @@ public sealed class IntegrationHealthChecker : IIntegrationHealthChecker
             // it into "unreachable" would persist a false status; let it surface as a 403.
             throw;
         }
+        catch (Exception ex) when (EgressRefusedException.Find(ex) is { } refused)
+        {
+            // The egress policy refused the address (fix round 2). Unreachable from here, said with
+            // fixed text: the transport exception around the refusal names the host.
+            sw.Stop();
+            _logger.LogWarning(
+                "integration.health.egress_refused integration={Integration} reason={Reason}", integration.Name, refused.Reason);
+            return new IntegrationHealth(
+                IntegrationEntity.StatusUnreachable, null, (int)sw.ElapsedMilliseconds, EgressRefusedException.FinalMessage);
+        }
         catch (Exception ex)
         {
             sw.Stop();
