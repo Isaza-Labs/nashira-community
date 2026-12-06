@@ -82,7 +82,7 @@ public class McpCallEndpointRefusalTests
     {
         try
         {
-            var response = await rig.Controller.Call(rig.Id, Request, rig.Factory.CreateLogger<McpServerController>(), ct).WaitAsync(Watchdog);
+            var response = await rig.Controller.Call(rig.Id, Request, rig.Factory.CreateLogger<McpServerController>(), LegacyOnlyGate(rig), ct).WaitAsync(Watchdog);
             return new Answer(200, JsonSerializer.Serialize(response.Value));
         }
         catch (Exception ex) when (ex is not OperationCanceledException and not TimeoutException)
@@ -102,6 +102,11 @@ public class McpCallEndpointRefusalTests
             return new Answer(context.Response.StatusCode, Encoding.UTF8.GetString(((MemoryStream)context.Response.Body).ToArray()));
         }
     }
+
+    // These servers are legacy: the gate only has to say so, which needs nothing but the server row.
+    private static nashira_backend.Services.Ai.Enforcement.IToolCallGate LegacyOnlyGate(Rig rig) =>
+        new nashira_backend.Services.Ai.Enforcement.ToolCallGate(rig.Db, new HardeningTestUser(), null!, null!, null!, null!,
+            rig.Factory.CreateLogger<nashira_backend.Services.Ai.Enforcement.ToolCallGate>());
 
     private static void AssertNoMarkers(string text)
     {

@@ -12,6 +12,7 @@ using nashira_backend.Services.Engine;
 using nashira_backend.Services.Mcp;
 using nashira_backend.Services.Net;
 using nashira_backend.Services.Workflow;
+using nashira_backend.Services.Ai.Enforcement;
 
 namespace nashira_backend.Services.Worker.Handlers;
 
@@ -577,11 +578,16 @@ public sealed class McpCallSnippetHandler : ISnippetHandler
     private readonly AppDbContext _db;
     private readonly IMcpServerService _mcp;
 
-    public McpCallSnippetHandler(AppDbContext db, IMcpServerService mcp)
+    public McpCallSnippetHandler(AppDbContext db, IMcpServerService mcp, IToolCallGate? gate = null)
     {
         _db = db;
         _mcp = mcp;
+        _gate = gate;
     }
+
+    // Hub servers: grants, tiers and approvals (P1). A write step on a hub server is refused until
+    // workflow-held approvals exist (P6). Null only where no hub connection can exist (tests).
+    private readonly IToolCallGate? _gate;
 
     public string Type => Data.Models.Snippet.TypeMcpCall;
     public IdempotencyKind DefaultIdempotency => IdempotencyKind.RequiresCompensation;
@@ -604,6 +610,12 @@ public sealed class McpCallSnippetHandler : ISnippetHandler
 
         var arguments = request.Input.TryGetProperty("arguments", out var a) && a.ValueKind == JsonValueKind.Object
             ? a : EmptyArgs;
+
+        if (_gate is not null && await _gate.ResolveMcpAsync(server, toolName!.Trim(), arguments, ct) is { } hubCall)
+        {
+            var gate = await _gate.EvaluateAsync(hubCall, ToolCallSurface.Workflow, ct);
+            if (!gate.Allowed) return SnippetResult.Fail(gate.Message, gate.RefusalCode, retryable: false);
+        }
 
         try
         {

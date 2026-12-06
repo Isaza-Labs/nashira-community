@@ -7,6 +7,7 @@ using nashira_backend.Services.Ai.Secrets;
 using nashira_backend.Services.Integration;
 using nashira_backend.Services.Net;
 using nashira_backend.Services.Workflow;
+using nashira_backend.Services.Ai.Enforcement;
 
 namespace nashira_backend.Services.Worker.Handlers;
 
@@ -32,11 +33,14 @@ public sealed class IntegrationActionSnippetHandler : ISnippetHandler
     private readonly IUrlGuard _urlGuard;
     private readonly IHttpClientFactory _httpFactory;
     private readonly ILogger<IntegrationActionSnippetHandler> _logger;
+    // Hub integrations: grants, tiers and approvals (P1). Null only where no hub connection can exist (tests).
+    private readonly IToolCallGate? _gate;
 
     public IntegrationActionSnippetHandler(
         AppDbContext db, IIntegrationAuthApplier auth, ISecretResolver secrets, IUrlGuard urlGuard,
-        IHttpClientFactory httpFactory, ILogger<IntegrationActionSnippetHandler> logger)
+        IHttpClientFactory httpFactory, ILogger<IntegrationActionSnippetHandler> logger, IToolCallGate? gate = null)
     {
+        _gate = gate;
         _db = db;
         _auth = auth;
         _secrets = secrets;
@@ -77,6 +81,13 @@ public sealed class IntegrationActionSnippetHandler : ISnippetHandler
                 $"'{integration.Name}' has no active action '{actionRef}' — sync its catalog first", "not_found");
         if (!action.Enabled)
             return SnippetResult.Fail($"action '{action.Name}' is disabled on '{integration.Name}'", "disabled");
+
+        // Hub integrations: grants, tiers and approvals (P1), before any secret is resolved.
+        if (_gate is not null && await _gate.ResolveActionAsync(integration, action, ActionArgs(request.Input), ct) is { } hubCall)
+        {
+            var gate = await _gate.EvaluateAsync(hubCall, ToolCallSurface.Workflow, ct);
+            if (!gate.Allowed) return SnippetResult.Fail(gate.Message, gate.RefusalCode, retryable: false);
+        }
 
         // Build the URL from the catalogued path.
         var baseUrl = (await _secrets.SubstituteAsync(integration.BaseUrl ?? string.Empty, ct)).TrimEnd('/');
@@ -305,6 +316,19 @@ public sealed class IntegrationActionSnippetHandler : ISnippetHandler
     private static string? Str(JsonElement e, string k) =>
         e.ValueKind == JsonValueKind.Object && e.TryGetProperty(k, out var v) && v.ValueKind == JsonValueKind.String
             ? v.GetString() : null;
+
+    // The step's own arguments as the gate hashes them: the canonical keys, whichever spelling the
+    // step used (the same precedence as the request below).
+    private static JsonElement ActionArgs(JsonElement input)
+    {
+        var parts = new Dictionary<string, JsonElement>(StringComparer.Ordinal);
+        var pathParams = Obj(input, "params") is { ValueKind: JsonValueKind.Object } p ? p : Obj(input, "path_params");
+        var queryParams = Obj(input, "query") is { ValueKind: JsonValueKind.Object } q ? q : Obj(input, "query_params");
+        if (pathParams.ValueKind == JsonValueKind.Object) parts["path_params"] = pathParams;
+        if (queryParams.ValueKind == JsonValueKind.Object) parts["query_params"] = queryParams;
+        if (input.ValueKind == JsonValueKind.Object && input.TryGetProperty("body", out var body)) parts["body"] = body;
+        return JsonSerializer.SerializeToElement(parts);
+    }
 
     private static JsonElement Obj(JsonElement e, string k) =>
         e.ValueKind == JsonValueKind.Object && e.TryGetProperty(k, out var v) && v.ValueKind == JsonValueKind.Object

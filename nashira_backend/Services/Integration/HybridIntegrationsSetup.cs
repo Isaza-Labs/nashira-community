@@ -20,6 +20,9 @@ public static class HybridIntegrationsSetup
         services.AddSingleton(options);
         services.AddSingleton<ConnectionOwnershipInterceptor>();
         services.AddScoped<IPrivateNetworkMigrationReport, PrivateNetworkMigrationReport>();
+        // The policy enforcement point for calls on hub connections (P1). Registered here, with the
+        // rest of the hub wiring, so the tests that call this method see exactly what production runs.
+        services.AddScoped<nashira_backend.Services.Ai.Enforcement.IToolCallGate, nashira_backend.Services.Ai.Enforcement.ToolCallGate>();
         return options;
     }
 

@@ -9,6 +9,7 @@ using nashira_backend.Services.Ai.SelfCorrection;
 using nashira_backend.Services.Audit;
 using nashira_backend.Services.Identity;
 using nashira_backend.Services.Trace;
+using nashira_backend.Services.Ai.Enforcement;
 
 namespace nashira_backend.Services.Ai.Tools;
 
@@ -37,14 +38,18 @@ public sealed class ToolDispatcher
     private readonly ITraceLogger _trace;
     private int _mutationsUsed;
     private HashSet<string> _approved = new(StringComparer.OrdinalIgnoreCase);
+    // Calls on hub connections go through the gate (per-tool grants, tiers, exact-call approvals);
+    // name approvals do not apply to them. Null only where no hub connection can exist (tests).
+    private readonly IToolCallGate? _gate;
 
     public ToolDispatcher(
         ToolRegistry registry, IServiceProvider sp, ICurrentUser user,
         PermissionClassifier permissions, IToolResourceGuard resources,
         IToolAutonomyResolver autonomy, IAuditLogger audit,
         SelfCorrectionEngine selfCorrection, ILogger<ToolDispatcher> logger,
-        ITraceLogger trace)
+        ITraceLogger trace, IToolCallGate? gate = null)
     {
+        _gate = gate;
         _trace = trace;
         _registry = registry;
         _sp = sp;
@@ -73,6 +78,9 @@ public sealed class ToolDispatcher
     public async Task<string?> RequiresConfirmationAsync(
         string toolName, JsonElement args, CancellationToken ct)
     {
+        // A hub call is approved per exact call by the gate, never by name.
+        if (_gate is not null && await _gate.ResolveChatCallAsync(toolName, args, ct) is not null) return null;
+
         var tier = _permissions.GetPermission(toolName).Tier;
         var needs = string.Equals(tier, PermissionClassifier.TierSingleConfirm, StringComparison.OrdinalIgnoreCase)
                  || string.Equals(tier, PermissionClassifier.TierElevatedConfirm, StringComparison.OrdinalIgnoreCase);
@@ -136,6 +144,17 @@ public sealed class ToolDispatcher
                 error: "the turn's mutation budget is spent");
             return ToolCallOutput.Error(
                 $"mutation budget exceeded ({_mutationsUsed}/{MutationBudget}). Summarize what changed and ask the user to re-authorize before more mutations this turn.");
+        }
+
+        if (_gate is not null && await _gate.ResolveChatCallAsync(toolName, args, ct) is { } hubCall)
+        {
+            var gate = await _gate.EvaluateAsync(hubCall, ToolCallSurface.Chat, ct);
+            if (!gate.Allowed)
+            {
+                _trace.Event(TraceEvent.CategoryTool, $"tool.{toolName}",
+                    new { tool = toolName, gate = "hub", code = gate.RefusalCode }, error: gate.RefusalCode);
+                return ToolCallOutput.Refused(gate.RefusalCode!, gate.Message);
+            }
         }
 
         var handler = (IToolHandler)_sp.GetRequiredService(entry.HandlerType);
@@ -289,6 +308,14 @@ public sealed class ToolCallOutput
 
     // Serialize the error via the serializer so quotes/backslashes in the
     // message can't break downstream JSON parsing.
+    // A refusal by the per-tool enforcement: fixed text and a code the model and the client can read.
+    public static ToolCallOutput Refused(string code, string message) => new()
+    {
+        Success = false,
+        ErrorMessage = message,
+        Result = JsonSerializer.SerializeToElement(new { error = message, error_code = code }),
+    };
+
     public static ToolCallOutput Error(string message) => new()
     {
         Success = false,

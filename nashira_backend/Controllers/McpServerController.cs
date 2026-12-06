@@ -10,6 +10,7 @@ using nashira_backend.Services.Audit;
 using nashira_backend.Services.Common;
 using nashira_backend.Services.Identity;
 using nashira_backend.Services.Mcp;
+using nashira_backend.Services.Ai.Enforcement;
 using nashira_backend.Services.Net;
 using nashira_backend.Services.Security;
 using McpServerEntity = nashira_backend.Data.Models.McpServer;
@@ -321,12 +322,29 @@ public class McpServerController : ControllerBase
     [Authorize(Policy = "Operator")]
     public async Task<ActionResult<McpCallResponse>> Call(
         Guid id, [FromBody] McpCallRequest req,
-        [FromServices] ILogger<McpServerController> logger, CancellationToken ct)
+        [FromServices] ILogger<McpServerController> logger, [FromServices] IToolCallGate gate, CancellationToken ct)
     {
         if (string.IsNullOrWhiteSpace(req.Tool)) throw new ValidationException("tool is required");
         var args = req.Arguments ?? EmptyArgs;
         if (args.ValueKind != JsonValueKind.Object)
             throw new ValidationException("arguments must be a JSON object");
+
+        // A hub server's tools go through the gate first, before anything reads a secret. Only read
+        // tools can be called here: this endpoint has no exact-call approval, so a write or
+        // destructive tool of a hub server is refused (until the hub's own try-a-tool exists).
+        var server = await _db.McpServers.AsNoTracking().FirstOrDefaultAsync(s => s.McpServerId == id && s.IsActive, ct);
+        if (server is not null && await gate.ResolveMcpAsync(server, req.Tool.Trim(), args, ct) is { } hubCall)
+        {
+            var decision = await gate.EvaluateAsync(hubCall, ToolCallSurface.Manual, ct);
+            if (!decision.Allowed)
+                throw decision.RefusalCode switch
+                {
+                    ToolCallRefusal.NotFound => new NotFoundException(decision.Message, decision.RefusalCode),
+                    ToolCallRefusal.RoleDenied or ToolCallRefusal.ResourceDenied or ToolCallRefusal.NotGranted
+                        or ToolCallRefusal.ManualWriteRefused => new ForbiddenException(decision.Message, decision.RefusalCode!),
+                    _ => new ValidationException(decision.Message, decision.RefusalCode!),
+                };
+        }
 
         McpCallResult result;
         try
