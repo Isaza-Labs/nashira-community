@@ -363,6 +363,7 @@ try
     builder.Services.AddScoped<IMcpConnectionFactory, McpConnectionFactory>();
     builder.Services.AddScoped<IMcpClient, McpClient>();
     builder.Services.AddScoped<IMcpServerService, McpServerService>();
+    builder.Services.AddScoped<nashira_backend.Services.Ai.Enforcement.ToolGrantService>();
     // The OAuth authorization-code flow, ported from FlowWeaver: the stateless
     // 2.1 client mechanics (singleton) and the redirect flow that persists the
     // PKCE verifier and tokens (scoped — it writes McpServer rows).

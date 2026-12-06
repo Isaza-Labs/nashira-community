@@ -52,6 +52,8 @@ public static class ToolTierSource
 {
     public const string Heuristic = "heuristic";
     public const string Admin = "admin";
+    // Raised by the connection owner (an owner may raise a tier, never lower one).
+    public const string Owner = "owner";
 }
 
 /// <summary>Values of <c>ToolManifest.Status</c>.</summary>

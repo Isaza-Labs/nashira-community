@@ -72,6 +72,7 @@ public static class EndpointModuleCatalog
             [typeof(IntegrationActionController)] = [ModuleId.Integrations],
             [typeof(McpServerController)] = [ModuleId.Integrations],
             [typeof(McpOAuthCallbackController)] = [ModuleId.Integrations],
+            [typeof(IntegrationEnforcementController)] = [ModuleId.Integrations],
 
             // ── communications ────────────────────────────────────────────────
             [typeof(EmailChannelController)] = [ModuleId.Communications],
