@@ -159,7 +159,7 @@ public sealed class IntegrationHealthChecker : IIntegrationHealthChecker
             _logger.LogWarning(
                 "integration.health.egress_refused integration={Integration} reason={Reason}", integration.Name, refused.Reason);
             return new IntegrationHealth(
-                IntegrationEntity.StatusUnreachable, null, (int)sw.ElapsedMilliseconds, EgressRefusedException.FinalMessage);
+                IntegrationEntity.StatusUnreachable, null, (int)sw.ElapsedMilliseconds, refused.PublicMessage);
         }
         catch (Exception ex)
         {

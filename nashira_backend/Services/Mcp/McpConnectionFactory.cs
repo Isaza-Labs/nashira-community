@@ -45,7 +45,7 @@ public sealed class McpConnectionFactory : IMcpConnectionFactory
         // Throws on a blocked target. Runs on every connection, not just on save:
         // a hostname that resolved publicly at configuration time can be re-pointed
         // at an internal address afterwards.
-        await _urlGuard.EnsureSafeAsync(server.Url, server.AllowPrivateNetwork, ct);
+        await _urlGuard.EnsureAllowedAsync(server.Url, server.AllowPrivateNetwork, ct);
 
         var headers = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         ApplyStaticHeaders(headers, server.HeadersJson);

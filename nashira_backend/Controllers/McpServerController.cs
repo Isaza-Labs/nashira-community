@@ -236,7 +236,7 @@ public class McpServerController : ControllerBase
         var redirectUri = McpOAuthRedirect.CallbackUri(Request, id);
         var result = await oauth.StartAsync(id, redirectUri, ct);
         if (result.Error is not null)
-            throw new ValidationException(result.Error);
+            throw new ValidationException(result.Error, result.ErrorCode ?? "validation_error");
         return new McpOAuthStartResponse { AuthorizationUrl = result.AuthorizationUrl! };
     }
 

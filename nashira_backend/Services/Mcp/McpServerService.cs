@@ -4,6 +4,7 @@ using nashira_backend.Data.Db;
 using nashira_backend.Data.Models;
 using nashira_backend.Exceptions;
 using IntegrationEntity = nashira_backend.Data.Models.Integration;
+using nashira_backend.Services.Net;
 
 namespace nashira_backend.Services.Mcp;
 
@@ -46,6 +47,15 @@ public sealed class McpServerService : IMcpServerService
         try
         {
             discovered = await _client.ListToolsAsync(server, ct);
+        }
+        catch (Exception ex) when (EgressRefusedException.Find(ex) is { } refused)
+        {
+            // The egress policy refused the server's (or its token endpoint's) address: final, stored
+            // and returned as fixed text with the egress code. The transport exception around the
+            // refusal names host:port, so its message is not kept.
+            _logger.LogWarning("mcp.sync.egress_refused server={Server} reason={Reason}", server.McpServerId, refused.Reason);
+            await MarkAsync(server, IntegrationEntity.StatusUnreachable, refused.PublicMessage, ct);
+            throw new ValidationException($"could not list tools on '{server.Name}': {refused.PublicMessage}", EgressRefusedException.Code);
         }
         catch (Exception ex)
         {
@@ -144,6 +154,15 @@ public sealed class McpServerService : IMcpServerService
             await MarkAsync(server, IntegrationEntity.StatusHealthy, null, ct);
             return new IntegrationHealthLike(
                 IntegrationEntity.StatusHealthy, (int)sw.ElapsedMilliseconds, null, tools.Count);
+        }
+        catch (Exception ex) when (EgressRefusedException.Find(ex) is { } refused)
+        {
+            // As in SyncToolsAsync: fixed text, never the wrapper's host:port.
+            sw.Stop();
+            _logger.LogWarning("mcp.check.egress_refused server={Server} reason={Reason}", server.McpServerId, refused.Reason);
+            await MarkAsync(server, IntegrationEntity.StatusUnreachable, refused.PublicMessage, ct);
+            return new IntegrationHealthLike(
+                IntegrationEntity.StatusUnreachable, (int)sw.ElapsedMilliseconds, refused.PublicMessage, 0);
         }
         catch (Exception ex)
         {

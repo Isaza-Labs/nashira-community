@@ -130,7 +130,17 @@ public sealed class GitHubService : IGitHubService
     {
         var token = await ResolveTokenAsync(credentialId, ct);
         var url = _apiBase + path;
-        _urlGuard.EnsureSafe(url);
+        try
+        {
+            _urlGuard.EnsureSafe(url);
+        }
+        catch (InvalidOperationException ex)
+        {
+            // Final, fixed text and the reason category only: no host or address.
+            var refused = EgressRefusedException.FromGuardDenial(ex);
+            _logger.LogWarning("github.url_refused reason={Reason}", refused.Reason);
+            throw new ValidationException($"GitHub API: {refused.PublicMessage}", EgressRefusedException.Code);
+        }
 
         var client = _httpFactory.CreateClient("rest_call");
         using var request = new HttpRequestMessage(method, url)
@@ -154,10 +164,10 @@ public sealed class GitHubService : IGitHubService
                 $"GitHub API answered with a redirect (HTTP {ex.StatusCode}); set the final API base URL",
                 RedirectRefusedException.Code);
         }
-        catch (HttpRequestException ex) when (EgressRefusedException.Find(ex) is not null)
+        catch (HttpRequestException ex) when (EgressRefusedException.Find(ex) is { } refused)
         {
             // Fix round 2: final, and without the transport exception (its message names the host).
-            throw new ValidationException($"GitHub API: {EgressRefusedException.FinalMessage}", EgressRefusedException.Code);
+            throw new ValidationException($"GitHub API: {refused.PublicMessage}", EgressRefusedException.Code);
         }
         using var responseLease = response;
         var payload = await response.Content.ReadAsStringAsync(ct);

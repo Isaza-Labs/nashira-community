@@ -5,6 +5,7 @@ using nashira_backend.Data.Db;
 using nashira_backend.Data.Models;
 using nashira_backend.Services.Security;
 using IntegrationEntity = nashira_backend.Data.Models.Integration;
+using nashira_backend.Services.Net;
 
 namespace nashira_backend.Services.Mcp;
 
@@ -13,7 +14,7 @@ namespace nashira_backend.Services.Mcp;
 // becomes ISecretProtector, statuses map onto Nashira's vocabulary ("ok" →
 // healthy) and the frontend redirect lands on /admin/mcp.
 
-public sealed record McpOAuthStartResult(string? AuthorizationUrl, string? Error);
+public sealed record McpOAuthStartResult(string? AuthorizationUrl, string? Error, string? ErrorCode = null);
 
 // The authorization-code + PKCE redirect flow for MCP servers. `StartAsync`
 // (admin) resolves metadata / DCR, mints PKCE + a signed state, persists the
@@ -67,6 +68,7 @@ public sealed class McpOAuthFlowService : IMcpOAuthFlowService
 
         McpOAuthMetadata meta;
         try { meta = await _oauth.ResolveMetadataAsync(server, auth, ct); }
+        catch (Exception ex) when (EgressRefusedException.Find(ex) is { } refused) { return Refused(server, refused, "discovery"); }
         catch (Exception ex) { return new McpOAuthStartResult(null, ex.Message); }
 
         if (string.IsNullOrEmpty(meta.AuthorizationEndpoint))
@@ -83,6 +85,7 @@ public sealed class McpOAuthFlowService : IMcpOAuthFlowService
                 auth.ClientId = cid;
                 if (!string.IsNullOrEmpty(csec)) auth.ClientSecret = csec;
             }
+            catch (Exception ex) when (EgressRefusedException.Find(ex) is { } refused) { return Refused(server, refused, "registration"); }
             catch (Exception ex) { return new McpOAuthStartResult(null, $"dynamic client registration failed: {ex.Message}"); }
         }
 
@@ -167,12 +170,26 @@ public sealed class McpOAuthFlowService : IMcpOAuthFlowService
 
             return FrontendUrl("authorized", server.McpServerId.ToString());
         }
+        catch (Exception ex) when (EgressRefusedException.Find(ex) is { } refused)
+        {
+            // The egress policy refused the metadata or token endpoint. Re-authorizing cannot fix
+            // that, so the server is not marked needs_authorization; the outcome is its own code.
+            _logger.LogWarning("mcp.oauth.callback_egress_refused server={Server} reason={Reason}", server.McpServerId, refused.Reason);
+            return FrontendUrl("error", EgressRefusedException.Code);
+        }
         catch (Exception ex)
         {
             _logger.LogWarning(ex, "mcp.oauth.callback_exchange_failed server={Server}", server.McpServerId);
             await MarkNeedsAuthAsync(server, ct);
             return FrontendUrl("error", "exchange_failed");
         }
+    }
+
+    // A refusal by the egress policy during the authorize start: final, fixed text, the egress code.
+    private McpOAuthStartResult Refused(McpServer server, EgressRefusedException refused, string stage)
+    {
+        _logger.LogWarning("mcp.oauth.start_egress_refused server={Server} stage={Stage} reason={Reason}", server.McpServerId, stage, refused.Reason);
+        return new McpOAuthStartResult(null, refused.PublicMessage, EgressRefusedException.Code);
     }
 
     private Task<McpServer?> FindAsync(Guid id, CancellationToken ct) =>

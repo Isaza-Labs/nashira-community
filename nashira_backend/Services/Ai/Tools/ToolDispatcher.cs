@@ -209,8 +209,8 @@ public sealed class ToolDispatcher
         {
             // An egress refusal a handler let escape: final, like a refused redirect.
             _logger.LogWarning("ai.tool.execute.egress_refused tool={Tool} reason={Reason}", handler.Name, refused.Reason);
-            return (JsonSerializer.SerializeToElement(new { error = EgressRefusedException.FinalMessage, error_code = EgressRefusedException.Code }),
-                EgressRefusedException.FinalMessage, true);
+            return (JsonSerializer.SerializeToElement(new { error = refused.PublicMessage, error_code = EgressRefusedException.Code }),
+                refused.PublicMessage, true);
         }
         catch (Exception ex)
         {

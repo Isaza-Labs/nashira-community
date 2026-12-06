@@ -80,8 +80,11 @@ public sealed class NetBoxSyncService : INetBoxSyncService
             catch (InvalidOperationException ex)
             {
                 // A bad/unsafe source URL is a configuration problem, not a server
-                // fault — surface it as a 400 instead of letting it bubble to a 500.
-                throw new ValidationException($"inventory source URL rejected: {ex.Message}");
+                // fault — surface it as a 400 instead of letting it bubble to a 500. Fixed text
+                // with the egress code; the reason category is logged with the source id.
+                var refused = EgressRefusedException.FromGuardDenial(ex);
+                _logger.LogWarning("netbox.sync.url_refused source={Source} reason={Reason}", source.InventorySourceId, refused.Reason);
+                throw new ValidationException($"inventory source URL rejected: {refused.PublicMessage}", EgressRefusedException.Code);
             }
 
             using var req = new HttpRequestMessage(HttpMethod.Get, url);
@@ -100,10 +103,10 @@ public sealed class NetBoxSyncService : INetBoxSyncService
                     $"NetBox answered with a redirect (HTTP {ex.StatusCode}); set the source's final base URL",
                     RedirectRefusedException.Code);
             }
-            catch (HttpRequestException ex) when (EgressRefusedException.Find(ex) is not null)
+            catch (HttpRequestException ex) when (EgressRefusedException.Find(ex) is { } refused)
             {
                 throw new ValidationException(
-                    $"NetBox sync: {EgressRefusedException.FinalMessage}", EgressRefusedException.Code);
+                    $"NetBox sync: {refused.PublicMessage}", EgressRefusedException.Code);
             }
             using var respLease = resp;
             if (!resp.IsSuccessStatusCode)

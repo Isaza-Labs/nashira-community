@@ -192,7 +192,13 @@ public sealed class RestOperationExecutor : IRestOperationExecutor
         if (!isSelfCall)
         {
             try { _urlGuard.EnsureSafe(fullUrl, allowPrivate); }
-            catch (InvalidOperationException ex) { return Fail(ex.Message); }
+            catch (InvalidOperationException ex)
+            {
+                // Final and coded (no self-correction or retry), fixed text without host or address.
+                var refused = EgressRefusedException.FromGuardDenial(ex);
+                _logger.LogWarning("rest.executor.url_refused operation_id={OperationId} reason={Reason}", operationId, refused.Reason);
+                return Fail(refused.PublicMessage, EgressRefusedException.Code);
+            }
         }
 
         using var msg = new HttpRequestMessage(new HttpMethod(op.Method), fullUrl);
@@ -222,10 +228,10 @@ public sealed class RestOperationExecutor : IRestOperationExecutor
             {
                 await _integrationAuth.ApplyAsync(msg, integration, cts.Token);
             }
-            catch (Exception ex) when (EgressRefusedException.Find(ex) is not null)
+            catch (Exception ex) when (EgressRefusedException.Find(ex) is { } authRefused)
             {
                 _logger.LogWarning("rest.executor.auth_egress_refused operation_id={OperationId}", operationId);
-                return Fail($"authentication did not complete: {EgressRefusedException.FinalMessage}", EgressRefusedException.Code);
+                return Fail($"authentication did not complete: {authRefused.PublicMessage}", EgressRefusedException.Code);
             }
             catch (RedirectRefusedException ex)
             {
@@ -316,9 +322,9 @@ public sealed class RestOperationExecutor : IRestOperationExecutor
         catch (HttpRequestException ex) when (EgressRefusedException.Find(ex) is { } refused)
         {
             _logger.LogWarning(
-                "rest.executor.egress_refused operation_id={OperationId} host={Host} reason={Reason}",
-                operationId, host, refused.Reason);
-            return Fail(EgressRefusedException.FinalMessage, EgressRefusedException.Code);
+                "rest.executor.egress_refused operation_id={OperationId} reason={Reason}",
+                operationId, refused.Reason);
+            return Fail(refused.PublicMessage, EgressRefusedException.Code);
         }
         catch (HttpRequestException ex)
         {

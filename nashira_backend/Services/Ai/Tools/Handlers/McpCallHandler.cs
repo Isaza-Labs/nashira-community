@@ -91,7 +91,7 @@ public sealed class McpCallHandler : IToolHandler
                 "mcp.call.egress_refused server={Server} tool={Tool} reason={Reason}", serverName, toolName, egress.Reason);
             return JsonSerializer.SerializeToElement(new
             {
-                error = $"MCP call failed: {EgressRefusedException.FinalMessage}",
+                error = $"MCP call failed: {egress.PublicMessage}",
                 error_code = EgressRefusedException.Code,
             });
         }

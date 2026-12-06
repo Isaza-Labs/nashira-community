@@ -435,7 +435,8 @@ public sealed class RestCallSnippetHandler : ISnippetHandler
         }
         catch (InvalidOperationException ex)
         {
-            return SnippetResult.Fail(ex.Message, "blocked");
+            // Final (not retryable), fixed text without host or address.
+            return SnippetResult.Fail(EgressRefusedException.FromGuardDenial(ex).PublicMessage, EgressRefusedException.Code);
         }
 
         using var message = new HttpRequestMessage(new HttpMethod(method), uri);
@@ -511,10 +512,10 @@ public sealed class RestCallSnippetHandler : ISnippetHandler
             return SnippetResult.Fail(
                 $"{ex.Message} (the server answered HTTP {ex.StatusCode})", RedirectRefusedException.Code);
         }
-        catch (HttpRequestException ex) when (EgressRefusedException.Find(ex) is not null)
+        catch (HttpRequestException ex) when (EgressRefusedException.Find(ex) is { } refused)
         {
             // The pinned transport refused the destination. The same request would be refused again: final.
-            return SnippetResult.Fail(EgressRefusedException.FinalMessage, EgressRefusedException.Code);
+            return SnippetResult.Fail(refused.PublicMessage, EgressRefusedException.Code);
         }
         catch (HttpRequestException ex)
         {
@@ -637,11 +638,11 @@ public sealed class McpCallSnippetHandler : ISnippetHandler
         {
             return SnippetResult.Fail(ex.Message, "catalog_error");
         }
-        catch (Exception ex) when (EgressRefusedException.FindConclusive(ex) is not null)
+        catch (Exception ex) when (EgressRefusedException.FindConclusive(ex) is { } mcpRefused)
         {
             // The pinned transport refused the MCP server's address: final, like a refused redirect.
             // (A graph too large to inspect goes to the failure_unclassified branch below, also final.)
-            return SnippetResult.Fail($"MCP call failed: {EgressRefusedException.FinalMessage}", EgressRefusedException.Code);
+            return SnippetResult.Fail($"MCP call failed: {mcpRefused.PublicMessage}", EgressRefusedException.Code);
         }
         catch (Exception ex)
         {

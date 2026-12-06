@@ -104,7 +104,10 @@ public sealed class IntegrationActionSnippetHandler : ISnippetHandler
         }
         catch (InvalidOperationException ex)
         {
-            return SnippetResult.Fail(ex.Message, "blocked");
+            // Final (not retryable), fixed text; the reason category is logged with the integration id.
+            var refused = EgressRefusedException.FromGuardDenial(ex);
+            _logger.LogWarning("integration.action.url_refused integration={Integration} reason={Reason}", integration.IntegrationId, refused.Reason);
+            return SnippetResult.Fail(refused.PublicMessage, EgressRefusedException.Code);
         }
 
         using var message = new HttpRequestMessage(new HttpMethod(action.Method), url);
@@ -137,11 +140,11 @@ public sealed class IntegrationActionSnippetHandler : ISnippetHandler
                 $"authentication did not complete: the OAuth token endpoint answered HTTP {ex.StatusCode} " +
                 "with a redirect; configure the final token URL", RedirectRefusedException.Code);
         }
-        catch (Exception ex) when (EgressRefusedException.Find(ex) is not null)
+        catch (Exception ex) when (EgressRefusedException.Find(ex) is { } authRefused)
         {
             // The token endpoint's address was refused by the egress policy: final, the API was not called.
             return SnippetResult.Fail(
-                $"authentication did not complete: {EgressRefusedException.FinalMessage}", EgressRefusedException.Code);
+                $"authentication did not complete: {authRefused.PublicMessage}", EgressRefusedException.Code);
         }
         catch (Exception ex)
         {
@@ -203,10 +206,10 @@ public sealed class IntegrationActionSnippetHandler : ISnippetHandler
             return SnippetResult.Fail(
                 $"{ex.Message} (the server answered HTTP {ex.StatusCode})", RedirectRefusedException.Code);
         }
-        catch (HttpRequestException ex) when (EgressRefusedException.Find(ex) is not null)
+        catch (HttpRequestException ex) when (EgressRefusedException.Find(ex) is { } refused)
         {
             // The pinned transport refused the destination. The same request would be refused again: final.
-            return SnippetResult.Fail(EgressRefusedException.FinalMessage, EgressRefusedException.Code);
+            return SnippetResult.Fail(refused.PublicMessage, EgressRefusedException.Code);
         }
         catch (HttpRequestException ex)
         {
