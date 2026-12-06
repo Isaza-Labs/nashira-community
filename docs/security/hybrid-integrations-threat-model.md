@@ -61,7 +61,7 @@ A URL, base URL, token endpoint or redirect makes the backend connect to loopbac
 - *(P0)* A refusal is reported with fixed text and the `egress_refused` code, as a final failure that is not retried. It never carries the host, the resolved address or the URL; logs carry a reason category and an id.
 - *(P0)* Each network policy (public, private, self-call) has its own client and connection pool. A connection opened under a permissive policy is never reused under a strict one.
 - *(P0)* MCP OAuth discovery, client registration, token and refresh requests go through the same pinned clients, under the server's own policy.
-- *(P0)* Redirects are not followed by guarded clients.
+- *(P0)* Redirects are not followed by guarded clients. A redirect is refused as final whatever its target, also when the check of its target is cut off by a sender's own time budget while the caller is still waiting; that is reported as a refused redirect, never as a timeout to retry. Only the caller's own cancellation stays cancellation.
 - *(P0)* Guarded clients do not use an HTTP proxy, which would move the destination lookup out of reach of both checks.
 - *(P0)* The development switch that disables these checks is refused at boot in Production.
 - *(P0)* The backend's trusted calls to its own API use a separate transport that may reach loopback, but only at the one configured self endpoint.
