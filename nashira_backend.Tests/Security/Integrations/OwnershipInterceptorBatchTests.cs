@@ -6,9 +6,9 @@ using nashira_backend.Services.Integration;
 
 namespace nashira_backend.Tests.Security.Integrations;
 
-// Round 2: the ownership interceptor on batches, on rows that already exist, and on an owner
+// The ownership interceptor on batches, on rows that already exist, and on an owner
 // that was set to someone other than CreatedBy. Hub on and hub off.
-public class GrokP0r2OwnershipTests
+public class OwnershipInterceptorBatchTests
 {
     private static readonly Guid Creator = Guid.NewGuid();
     private static readonly Guid Other = Guid.NewGuid();
@@ -16,7 +16,7 @@ public class GrokP0r2OwnershipTests
     private static AppDbContext NewDb(bool hub, string? name = null)
     {
         var options = new DbContextOptionsBuilder<AppDbContext>()
-            .UseInMemoryDatabase(name ?? $"grok-r2-own-{Guid.NewGuid()}")
+            .UseInMemoryDatabase(name ?? $"ownership-batch-{Guid.NewGuid()}")
             .AddInterceptors(new ConnectionOwnershipInterceptor(new IntegrationsOptions { Hub = hub }));
         return new AppDbContext(options.Options);
     }
@@ -42,9 +42,9 @@ public class GrokP0r2OwnershipTests
     [Theory]
     [InlineData(true)]
     [InlineData(false)]
-    public async Task GrokP0r2_one_ownerless_owner_only_row_refuses_the_whole_batch(bool badFirst)
+    public async Task one_ownerless_owner_only_row_refuses_the_whole_batch(bool badFirst)
     {
-        var name = $"grok-r2-own-{Guid.NewGuid()}";
+        var name = $"ownership-batch-{Guid.NewGuid()}";
         var good = Server(Creator);
         var bad = Spec(createdBy: null);
         bad.Visibility = ConnectionVisibility.OwnerOnly;
@@ -61,9 +61,9 @@ public class GrokP0r2OwnershipTests
     }
 
     [Fact]
-    public async Task GrokP0r2_an_unknown_visibility_in_a_batch_writes_nothing()
+    public async Task an_unknown_visibility_in_a_batch_writes_nothing()
     {
-        var name = $"grok-r2-own-{Guid.NewGuid()}";
+        var name = $"ownership-batch-{Guid.NewGuid()}";
         var good = Integ(Creator);
         var bad = Server(Creator);
         bad.Visibility = " owner_only ";
@@ -80,9 +80,9 @@ public class GrokP0r2OwnershipTests
     }
 
     [Fact]
-    public async Task GrokP0r2_a_mixed_good_batch_keeps_each_rows_own_rule()
+    public async Task a_mixed_good_batch_keeps_each_rows_own_rule()
     {
-        var name = $"grok-r2-own-{Guid.NewGuid()}";
+        var name = $"ownership-batch-{Guid.NewGuid()}";
         var mcp = Server(Creator);
         var integration = Integ(Creator);
         integration.Visibility = ConnectionVisibility.Shared;
@@ -104,9 +104,9 @@ public class GrokP0r2OwnershipTests
     }
 
     [Fact]
-    public async Task GrokP0r2_modified_and_deleted_rows_in_the_same_save_are_not_rewritten()
+    public async Task modified_and_deleted_rows_in_the_same_save_are_not_rewritten()
     {
-        var name = $"grok-r2-own-{Guid.NewGuid()}";
+        var name = $"ownership-batch-{Guid.NewGuid()}";
         var keepId = Guid.NewGuid();
         var dropId = Guid.NewGuid();
         await using (var plain = Plain(name))
@@ -151,9 +151,9 @@ public class GrokP0r2OwnershipTests
     [Theory]
     [InlineData(true)]
     [InlineData(false)]
-    public async Task GrokP0r2_an_explicit_owner_is_not_replaced_by_created_by(bool hub)
+    public async Task an_explicit_owner_is_not_replaced_by_created_by(bool hub)
     {
-        var name = $"grok-r2-own-{Guid.NewGuid()}";
+        var name = $"ownership-batch-{Guid.NewGuid()}";
         var row = Server(Creator);
         row.OwnerUserId = Other;
         await using (var db = NewDb(hub, name))
@@ -170,9 +170,9 @@ public class GrokP0r2OwnershipTests
     [Theory]
     [InlineData(true, ConnectionVisibility.OwnerOnly)]
     [InlineData(false, ConnectionVisibility.Shared)]
-    public async Task GrokP0r2_an_explicit_owner_with_no_creator_is_kept(bool hub, string visibility)
+    public async Task an_explicit_owner_with_no_creator_is_kept(bool hub, string visibility)
     {
-        var name = $"grok-r2-own-{Guid.NewGuid()}";
+        var name = $"ownership-batch-{Guid.NewGuid()}";
         var row = Integ(createdBy: null);
         row.OwnerUserId = Other;
         await using (var db = NewDb(hub, name))
@@ -188,9 +188,9 @@ public class GrokP0r2OwnershipTests
     [Theory]
     [InlineData(true)]
     [InlineData(false)]
-    public async Task GrokP0r2_explicit_owner_only_on_an_integration_and_a_spec_is_kept(bool hub)
+    public async Task explicit_owner_only_on_an_integration_and_a_spec_is_kept(bool hub)
     {
-        var name = $"grok-r2-own-{Guid.NewGuid()}";
+        var name = $"ownership-batch-{Guid.NewGuid()}";
         var integration = Integ(Creator);
         integration.Visibility = ConnectionVisibility.OwnerOnly;
         var spec = Spec(Creator);
@@ -211,9 +211,9 @@ public class GrokP0r2OwnershipTests
     [InlineData("owner_only ")]
     [InlineData(" owner_only")]
     [InlineData("shared\n")]
-    public async Task GrokP0r2_whitespace_and_mixed_case_visibility_is_refused_and_not_written(string visibility)
+    public async Task whitespace_and_mixed_case_visibility_is_refused_and_not_written(string visibility)
     {
-        var name = $"grok-r2-own-{Guid.NewGuid()}";
+        var name = $"ownership-batch-{Guid.NewGuid()}";
         await using (var db = NewDb(hub: true, name))
         {
             var row = Server(Creator);
@@ -226,9 +226,9 @@ public class GrokP0r2OwnershipTests
     }
 
     [Fact]
-    public async Task GrokP0r2_deleting_a_pre_existing_row_does_not_fill_in_an_owner()
+    public async Task deleting_a_pre_existing_row_does_not_fill_in_an_owner()
     {
-        var name = $"grok-r2-own-{Guid.NewGuid()}";
+        var name = $"ownership-batch-{Guid.NewGuid()}";
         await using (var plain = Plain(name))
         {
             plain.McpServers.Add(new McpServer

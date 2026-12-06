@@ -20,11 +20,11 @@ using nashira_backend.Services.Modules;
 
 namespace nashira_backend.Tests.Security.Integrations;
 
-// Round 2: try to break the fixed [BoundedRequestBody]. Exact sizes, a Content-Length that
+// Edge cases for [BoundedRequestBody]. Exact sizes, a Content-Length that
 // disagrees with the bytes on the stream, a stack whose last limit is the small one, and the
 // module gate ordered ahead of the body filter. No live socket is given a short body under a
 // longer declared length; Kestrel waits for those bytes.
-public class GrokP0r2BodyLimitTests : IAsyncLifetime
+public class BoundedBodyFramingTests : IAsyncLifetime
 {
     private WebApplication? _app;
     private HttpClient? _http;
@@ -35,7 +35,7 @@ public class GrokP0r2BodyLimitTests : IAsyncLifetime
         builder.WebHost.UseUrls("http://127.0.0.1:0");
         builder.Logging.ClearProviders();
         builder.Services.AddControllers()
-            .AddApplicationPart(typeof(GrokP0r2CapController).Assembly);
+            .AddApplicationPart(typeof(FramingCapController).Assembly);
         _app = builder.Build();
         _app.MapControllers();
         await _app.StartAsync();
@@ -69,32 +69,32 @@ public class GrokP0r2BodyLimitTests : IAsyncLifetime
     }
 
     [Fact]
-    public async Task GrokP0r2_a_body_of_exactly_the_limit_reaches_the_action()
+    public async Task a_body_of_exactly_the_limit_reaches_the_action()
     {
-        var response = await PostAsync("/p0-grok-r2/cap64", Raw(64));
+        var response = await PostAsync("/body-framing/cap64", Raw(64));
         Assert.Equal(HttpStatusCode.OK, response.StatusCode);
         Assert.Contains("\"n\":64", await response.Content.ReadAsStringAsync());
     }
 
     [Fact]
-    public async Task GrokP0r2_one_byte_over_the_limit_is_413()
+    public async Task one_byte_over_the_limit_is_413()
     {
-        var response = await PostAsync("/p0-grok-r2/cap64", Raw(65));
+        var response = await PostAsync("/body-framing/cap64", Raw(65));
         await AssertTooLarge(response);
     }
 
     [Fact]
-    public async Task GrokP0r2_a_chunked_body_of_exactly_the_limit_reaches_the_action()
+    public async Task a_chunked_body_of_exactly_the_limit_reaches_the_action()
     {
-        var response = await PostAsync("/p0-grok-r2/cap64", new ChunkedContent(new byte[64]));
+        var response = await PostAsync("/body-framing/cap64", new ChunkedContent(new byte[64]));
         Assert.Equal(HttpStatusCode.OK, response.StatusCode);
         Assert.Contains("\"n\":64", await response.Content.ReadAsStringAsync());
     }
 
     [Fact]
-    public async Task GrokP0r2_a_chunked_body_one_byte_over_the_limit_is_413()
+    public async Task a_chunked_body_one_byte_over_the_limit_is_413()
     {
-        var response = await PostAsync("/p0-grok-r2/cap64", new ChunkedContent(new byte[65]));
+        var response = await PostAsync("/body-framing/cap64", new ChunkedContent(new byte[65]));
         await AssertTooLarge(response);
     }
 
@@ -103,9 +103,9 @@ public class GrokP0r2BodyLimitTests : IAsyncLifetime
     [InlineData(64, 200)]
     [InlineData(65, 413)]
     [InlineData(100, 413)]
-    public async Task GrokP0r2_a_tighter_action_limit_wins_over_a_wider_controller_limit(int bytes, int status)
+    public async Task a_tighter_action_limit_wins_over_a_wider_controller_limit(int bytes, int status)
     {
-        var response = await PostAsync("/p0-grok-r2/wide/tight", Raw(bytes));
+        var response = await PostAsync("/body-framing/wide/tight", Raw(bytes));
         Assert.Equal(status, (int)response.StatusCode);
     }
 
@@ -113,26 +113,26 @@ public class GrokP0r2BodyLimitTests : IAsyncLifetime
     [InlineData(100, 200)]
     [InlineData(1024, 200)]
     [InlineData(1025, 413)]
-    public async Task GrokP0r2_an_action_without_its_own_limit_keeps_the_controller_limit(int bytes, int status)
+    public async Task an_action_without_its_own_limit_keeps_the_controller_limit(int bytes, int status)
     {
-        var response = await PostAsync("/p0-grok-r2/wide/inherited", Raw(bytes));
+        var response = await PostAsync("/body-framing/wide/inherited", Raw(bytes));
         Assert.Equal(status, (int)response.StatusCode);
     }
 
     [Fact]
-    public async Task GrokP0r2_the_413_problem_does_not_echo_the_payload()
+    public async Task the_413_problem_does_not_echo_the_payload()
     {
         var marker = Encoding.UTF8.GetBytes("SUPERSECRETMARKER");
         var data = new byte[200];
         marker.CopyTo(data, 0);
         var content = new ByteArrayContent(data);
         content.Headers.ContentType = new MediaTypeHeaderValue("application/octet-stream");
-        var response = await PostAsync("/p0-grok-r2/cap64", content);
+        var response = await PostAsync("/body-framing/cap64", content);
         await AssertTooLarge(response);
     }
 
     [Fact]
-    public async Task GrokP0r2_an_unframed_body_of_exactly_the_limit_is_kept_and_one_more_byte_is_413()
+    public async Task an_unframed_body_of_exactly_the_limit_is_kept_and_one_more_byte_is_413()
     {
         var exact = await RunFilters(Unframed(Repeat(32)), new BoundedRequestBodyAttribute(32));
         Assert.True(exact.NextRan);
@@ -145,7 +145,7 @@ public class GrokP0r2BodyLimitTests : IAsyncLifetime
     }
 
     [Fact]
-    public async Task GrokP0r2_a_content_length_below_the_real_size_does_not_authorize_the_rest()
+    public async Task a_content_length_below_the_real_size_does_not_authorize_the_rest()
     {
         var stream = new CountingStream(Repeat(5000));
         var http = new DefaultHttpContext();
@@ -162,7 +162,7 @@ public class GrokP0r2BodyLimitTests : IAsyncLifetime
     }
 
     [Fact]
-    public async Task GrokP0r2_a_content_length_over_the_limit_is_refused_before_any_read()
+    public async Task a_content_length_over_the_limit_is_refused_before_any_read()
     {
         var stream = new CountingStream(Encoding.UTF8.GetBytes("SUPERSECRETMARKER"));
         var http = new DefaultHttpContext();
@@ -180,7 +180,7 @@ public class GrokP0r2BodyLimitTests : IAsyncLifetime
     }
 
     [Fact]
-    public async Task GrokP0r2_a_content_length_equal_to_the_limit_still_rejects_a_longer_stream()
+    public async Task a_content_length_equal_to_the_limit_still_rejects_a_longer_stream()
     {
         var stream = new CountingStream(Repeat(40));
         var http = new DefaultHttpContext();
@@ -196,7 +196,7 @@ public class GrokP0r2BodyLimitTests : IAsyncLifetime
     }
 
     [Fact]
-    public async Task GrokP0r2_a_declared_zero_length_is_the_only_framing_that_skips_the_read()
+    public async Task a_declared_zero_length_is_the_only_framing_that_skips_the_read()
     {
         var stream = new CountingStream(Repeat(50));
         var http = new DefaultHttpContext();
@@ -212,7 +212,7 @@ public class GrokP0r2BodyLimitTests : IAsyncLifetime
     }
 
     [Fact]
-    public async Task GrokP0r2_three_stacked_limits_use_the_last_one_even_when_the_middle_is_huge()
+    public async Task three_stacked_limits_use_the_last_one_even_when_the_middle_is_huge()
     {
         var pass = await RunFilters(Plain(Repeat(40)),
             new BoundedRequestBodyAttribute(10),
@@ -230,7 +230,7 @@ public class GrokP0r2BodyLimitTests : IAsyncLifetime
     }
 
     [Fact]
-    public async Task GrokP0r2_the_last_stacked_limit_applies_when_it_is_the_smaller_one()
+    public async Task the_last_stacked_limit_applies_when_it_is_the_smaller_one()
     {
         var pass = await RunFilters(Plain(Repeat(20)),
             new BoundedRequestBodyAttribute(1024), new BoundedRequestBodyAttribute(64));
@@ -243,7 +243,7 @@ public class GrokP0r2BodyLimitTests : IAsyncLifetime
     }
 
     [Fact]
-    public async Task GrokP0r2_a_stricter_writable_server_limit_is_left_in_place()
+    public async Task a_stricter_writable_server_limit_is_left_in_place()
     {
         var feature = new BodyLimit(isReadOnly: false) { MaxRequestBodySize = 8 };
         var http = Plain(Repeat(4));
@@ -256,7 +256,7 @@ public class GrokP0r2BodyLimitTests : IAsyncLifetime
     }
 
     [Fact]
-    public async Task GrokP0r2_the_module_gate_runs_before_the_body_filter_and_reads_nothing()
+    public async Task the_module_gate_runs_before_the_body_filter_and_reads_nothing()
     {
         var off = new CountingStream(Repeat(5000));
         var disabled = await RunOrdered(
@@ -277,7 +277,7 @@ public class GrokP0r2BodyLimitTests : IAsyncLifetime
     }
 
     [Fact]
-    public async Task GrokP0r2_a_server_413_after_the_read_becomes_the_same_problem_and_a_400_does_not()
+    public async Task a_server_413_after_the_read_becomes_the_same_problem_and_a_400_does_not()
     {
         var tooLarge = await FinishWith(new BadHttpRequestException("no", StatusCodes.Status413PayloadTooLarge));
         var problem = Assert.IsType<ObjectResult>(tooLarge.Result);
@@ -454,8 +454,8 @@ public class GrokP0r2BodyLimitTests : IAsyncLifetime
 }
 
 [ApiController]
-[Route("p0-grok-r2")]
-public sealed class GrokP0r2CapController : ControllerBase
+[Route("body-framing")]
+public sealed class FramingCapController : ControllerBase
 {
     [HttpPost("cap64")]
     [BoundedRequestBody(64)]
@@ -468,9 +468,9 @@ public sealed class GrokP0r2CapController : ControllerBase
 }
 
 [ApiController]
-[Route("p0-grok-r2/wide")]
+[Route("body-framing/wide")]
 [BoundedRequestBody(1024)]
-public sealed class GrokP0r2WideController : ControllerBase
+public sealed class FramingWideController : ControllerBase
 {
     [HttpPost("tight")]
     [BoundedRequestBody(64)]

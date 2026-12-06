@@ -6,7 +6,7 @@ namespace nashira_backend.Tests.Security.Integrations;
 
 // Extra Hybrid P0 regressions for the pinned connector: a mixed DNS answer, a lookup that
 // fails or returns nothing, and a connect that may use only an address the policy allowed.
-public class GrokP0MixedAnswerTests
+public class MixedDnsAnswerTests
 {
     private static readonly IPAddress Public = IPAddress.Parse("203.0.113.10");
     private static readonly IPAddress PublicNext = IPAddress.Parse("203.0.113.11");
@@ -38,7 +38,7 @@ public class GrokP0MixedAnswerTests
 
     [Theory]
     [MemberData(nameof(MixedRefusals))]
-    public async Task GrokP0_a_mixed_answer_refuses_before_any_dial(bool allowPrivate, string badLiteral, string position)
+    public async Task a_mixed_answer_refuses_before_any_dial(bool allowPrivate, string badLiteral, string position)
     {
         var bad = IPAddress.Parse(badLiteral);
         IPAddress[] answers = position switch
@@ -48,7 +48,7 @@ public class GrokP0MixedAnswerTests
             "last" => [Public, PublicNext, bad],
             _ => throw new ArgumentOutOfRangeException(nameof(position)),
         };
-        var sockets = new GrokP0RecordingConnector();
+        var sockets = new RecordingSocketConnector();
         var connector = new PinnedConnector(Policy(allowPrivate), new ScriptedResolver(answers), sockets);
         const string host = "mixed.example";
 
@@ -70,10 +70,10 @@ public class GrokP0MixedAnswerTests
     [InlineData("10.0.0.5")]
     [InlineData("::ffff:10.0.0.5")]
     [InlineData("64:ff9b::a00:1")]
-    public async Task GrokP0_public_policy_refuses_a_private_form_mixed_with_a_public_address(string badLiteral)
+    public async Task public_policy_refuses_a_private_form_mixed_with_a_public_address(string badLiteral)
     {
         var bad = IPAddress.Parse(badLiteral);
-        var sockets = new GrokP0RecordingConnector();
+        var sockets = new RecordingSocketConnector();
         var connector = new PinnedConnector(
             EgressPolicy.Public, new ScriptedResolver([Public, bad]), sockets);
 
@@ -96,10 +96,10 @@ public class GrokP0MixedAnswerTests
     [InlineData(true, "203.0.113.10")]
     [InlineData(true, "::ffff:203.0.113.10")]
     [InlineData(true, "64:ff9b::cb00:710a")]
-    public async Task GrokP0_an_allowed_answer_is_dialed_as_that_address(bool allowPrivate, string literal)
+    public async Task an_allowed_answer_is_dialed_as_that_address(bool allowPrivate, string literal)
     {
         var address = IPAddress.Parse(literal);
-        var sockets = new GrokP0RecordingConnector();
+        var sockets = new RecordingSocketConnector();
         var connector = new PinnedConnector(Policy(allowPrivate), new ScriptedResolver([address]), sockets);
 
         await connector.ConnectAsync("allowed.example", 8443, default);
@@ -110,9 +110,9 @@ public class GrokP0MixedAnswerTests
     }
 
     [Fact]
-    public async Task GrokP0_a_public_set_dials_the_first_address_only()
+    public async Task a_public_set_dials_the_first_address_only()
     {
-        var sockets = new GrokP0RecordingConnector();
+        var sockets = new RecordingSocketConnector();
         var connector = new PinnedConnector(EgressPolicy.Public, new ScriptedResolver([Public, PublicNext]), sockets);
 
         await connector.ConnectAsync("two-public.example", 80, default);
@@ -123,9 +123,9 @@ public class GrokP0MixedAnswerTests
     }
 
     [Fact]
-    public async Task GrokP0_a_failed_dial_falls_through_to_the_next_judged_address()
+    public async Task a_failed_dial_falls_through_to_the_next_judged_address()
     {
-        var sockets = new GrokP0FailFirstConnector();
+        var sockets = new FailFirstSocketConnector();
         var connector = new PinnedConnector(EgressPolicy.Public, new ScriptedResolver([Public, PublicNext]), sockets);
 
         await connector.ConnectAsync("failover.example", 80, default);
@@ -136,12 +136,12 @@ public class GrokP0MixedAnswerTests
     }
 
     [Fact]
-    public async Task GrokP0_a_null_or_empty_lookup_refuses_with_no_dial()
+    public async Task a_null_or_empty_lookup_refuses_with_no_dial()
     {
-        var sockets = new GrokP0RecordingConnector();
+        var sockets = new RecordingSocketConnector();
 
         var missing = await Assert.ThrowsAsync<EgressRefusedException>(async () =>
-            await new PinnedConnector(EgressPolicy.Public, new GrokP0NullResolver(), sockets)
+            await new PinnedConnector(EgressPolicy.Public, new NullAnswerResolver(), sockets)
                 .ConnectAsync("null.example", 80, default));
         var empty = await Assert.ThrowsAsync<EgressRefusedException>(async () =>
             await new PinnedConnector(EgressPolicy.Private, new ScriptedResolver(Array.Empty<IPAddress>()), sockets)
@@ -157,12 +157,12 @@ public class GrokP0MixedAnswerTests
     [Theory]
     [InlineData(typeof(InvalidOperationException))]
     [InlineData(typeof(IOException))]
-    public async Task GrokP0_a_lookup_that_throws_refuses_the_connection(Type kind)
+    public async Task a_lookup_that_throws_refuses_the_connection(Type kind)
     {
-        var sockets = new GrokP0RecordingConnector();
+        var sockets = new RecordingSocketConnector();
         var connector = new PinnedConnector(
             EgressPolicy.Public,
-            new GrokP0ThrowingResolver(() => (Exception)Activator.CreateInstance(kind, "lookup failed")!),
+            new FactoryThrowingResolver(() => (Exception)Activator.CreateInstance(kind, "lookup failed")!),
             sockets);
 
         var error = await Assert.ThrowsAsync<EgressRefusedException>(
@@ -175,13 +175,13 @@ public class GrokP0MixedAnswerTests
     }
 
     [Fact]
-    public async Task GrokP0_cancellation_is_not_rewritten_as_a_refusal()
+    public async Task cancellation_is_not_rewritten_as_a_refusal()
     {
         using var cts = new CancellationTokenSource();
         cts.Cancel();
-        var sockets = new GrokP0RecordingConnector();
+        var sockets = new RecordingSocketConnector();
         var connector = new PinnedConnector(
-            EgressPolicy.Public, new GrokP0ThrowingResolver(() => new OperationCanceledException()), sockets);
+            EgressPolicy.Public, new FactoryThrowingResolver(() => new OperationCanceledException()), sockets);
 
         var cancelled = await Assert.ThrowsAsync<OperationCanceledException>(
             async () => await connector.ConnectAsync("cancel.example", 80, cts.Token));
@@ -196,7 +196,7 @@ public class GrokP0MixedAnswerTests
     private static EgressPolicy Policy(bool allowPrivate) => allowPrivate ? EgressPolicy.Private : EgressPolicy.Public;
 }
 
-internal sealed class GrokP0RecordingConnector : IEgressSocketConnector
+internal sealed class RecordingSocketConnector : IEgressSocketConnector
 {
     public List<IPEndPoint> Requested { get; } = [];
 
@@ -207,7 +207,7 @@ internal sealed class GrokP0RecordingConnector : IEgressSocketConnector
     }
 }
 
-internal sealed class GrokP0FailFirstConnector : IEgressSocketConnector
+internal sealed class FailFirstSocketConnector : IEgressSocketConnector
 {
     public List<IPEndPoint> Requested { get; } = [];
 
@@ -220,13 +220,13 @@ internal sealed class GrokP0FailFirstConnector : IEgressSocketConnector
     }
 }
 
-internal sealed class GrokP0NullResolver : IEgressResolver
+internal sealed class NullAnswerResolver : IEgressResolver
 {
     public Task<IPAddress[]> ResolveAsync(string host, CancellationToken ct) =>
         Task.FromResult<IPAddress[]>(null!);
 }
 
-internal sealed class GrokP0ThrowingResolver(Func<Exception> error) : IEgressResolver
+internal sealed class FactoryThrowingResolver(Func<Exception> error) : IEgressResolver
 {
     public Task<IPAddress[]> ResolveAsync(string host, CancellationToken ct) =>
         Task.FromException<IPAddress[]>(error());

@@ -16,16 +16,16 @@ using Mapping = nashira_backend.Tests.RedirectRefusalMappingTests;
 
 namespace nashira_backend.Tests.Security.Integrations;
 
-// Round 2: a refused dial is one lookup at the health checker and at GitHub, and the text of
+// A refused dial is one lookup at the health checker and at GitHub, and the text of
 // that failure does not carry the host. Ai:SelfBaseUrl is checked for the shapes the boot
 // check claims to reject, plus an IDN host and a trailing dot.
-public class GrokP0r2EgressAndSelfUrlTests
+public class RefusedDialAndSelfUrlTests
 {
     private const string HealthHost = "health-secret-host.example.test";
     private const string GitHubHost = "github-secret-host.example.test";
 
     [Fact]
-    public async Task GrokP0r2_the_health_checker_tries_a_refused_address_once_and_hides_the_host()
+    public async Task the_health_checker_tries_a_refused_address_once_and_hides_the_host()
     {
         using var clients = new RefusingClients();
         var checker = new IntegrationHealthChecker(
@@ -51,10 +51,10 @@ public class GrokP0r2EgressAndSelfUrlTests
     }
 
     [Fact]
-    public async Task GrokP0r2_github_tries_a_refused_address_once_and_hides_the_host()
+    public async Task github_tries_a_refused_address_once_and_hides_the_host()
     {
         await using var db = new AppDbContext(
-            new DbContextOptionsBuilder<AppDbContext>().UseInMemoryDatabase($"grok-r2-gh-{Guid.NewGuid()}").Options);
+            new DbContextOptionsBuilder<AppDbContext>().UseInMemoryDatabase($"refused-dial-gh-{Guid.NewGuid()}").Options);
         var credentialId = Guid.NewGuid();
         db.Credentials.Add(new Credential
         {
@@ -93,7 +93,7 @@ public class GrokP0r2EgressAndSelfUrlTests
     [InlineData("http://fragment-host.example.test:8080/#frag-token", "frag-token")]
     [InlineData("http://", "http://")]
     [InlineData("not a url at all", "not a url")]
-    public void GrokP0r2_a_bad_self_base_url_refuses_to_boot_without_echoing_the_value(string value, string hidden)
+    public void a_bad_self_base_url_refuses_to_boot_without_echoing_the_value(string value, string hidden)
     {
         foreach (var environment in new[] { "Development", "Production" })
         {
@@ -110,7 +110,7 @@ public class GrokP0r2EgressAndSelfUrlTests
     [InlineData("")]
     [InlineData("   ")]
     [InlineData(null)]
-    public void GrokP0r2_an_empty_self_base_url_is_the_documented_default(string? value)
+    public void an_empty_self_base_url_is_the_documented_default(string? value)
     {
         var endpoint = EgressStartupCheck.SelfEndpoint(Config(("Ai:SelfBaseUrl", value)));
         Assert.Equal(("http", "localhost", 8080), endpoint);
@@ -125,12 +125,12 @@ public class GrokP0r2EgressAndSelfUrlTests
     [InlineData("http://backend.example.test:8443/api/", "http", "backend.example.test", 8443)]
     [InlineData("HTTP://Backend.Example.Test:8443/API", "http", "backend.example.test", 8443)]
     [InlineData("http://b\u00fccher.example:8443/api", "http", "xn--bcher-kva.example", 8443)]
-    public void GrokP0r2_a_valid_self_base_url_returns_scheme_idn_host_and_port(
+    public void a_valid_self_base_url_returns_scheme_idn_host_and_port(
         string value, string scheme, string host, int port)
         => Assert.Equal((scheme, host, port), EgressStartupCheck.SelfEndpoint(Config(("Ai:SelfBaseUrl", value))));
 
     [Fact]
-    public void GrokP0r2_a_trailing_dot_stays_on_the_host_uri_reports()
+    public void a_trailing_dot_stays_on_the_host_uri_reports()
     {
         const string raw = "http://trail-dot.example.test.:8443/api";
         var endpoint = EgressStartupCheck.SelfEndpoint(Config(("Ai:SelfBaseUrl", raw)));
@@ -140,7 +140,7 @@ public class GrokP0r2EgressAndSelfUrlTests
     }
 
     [Fact]
-    public void GrokP0r2_same_origin_treats_unicode_and_punycode_as_one_host_and_a_homoglyph_as_another()
+    public void same_origin_treats_unicode_and_punycode_as_one_host_and_a_homoglyph_as_another()
     {
         Assert.True(RestOperationExecutor.IsSameOrigin(
             "http://b\u00fccher.example/api/x", "http://xn--bcher-kva.example/other"));
@@ -155,7 +155,7 @@ public class GrokP0r2EgressAndSelfUrlTests
     }
 
     [Fact]
-    public async Task GrokP0r2_the_matching_self_scheme_dials_once_and_the_other_scheme_dials_nothing()
+    public async Task the_matching_self_scheme_dials_once_and_the_other_scheme_dials_nothing()
     {
         await using var server = new LoopbackHttpServer();
         var connector = new ForwardingConnector(server.Port, IPAddress.Loopback);
@@ -183,7 +183,7 @@ public class GrokP0r2EgressAndSelfUrlTests
     }
 
     [Fact]
-    public async Task GrokP0r2_a_trailing_dot_on_the_self_host_is_not_the_same_dial_as_the_bare_host()
+    public async Task a_trailing_dot_on_the_self_host_is_not_the_same_dial_as_the_bare_host()
     {
         await using var server = new LoopbackHttpServer();
         var connector = new ForwardingConnector(server.Port, IPAddress.Loopback);
@@ -209,7 +209,7 @@ public class GrokP0r2EgressAndSelfUrlTests
     }
 
     [Fact]
-    public async Task GrokP0r2_the_idn_self_url_is_dialled_under_its_punycode_host()
+    public async Task the_idn_self_url_is_dialled_under_its_punycode_host()
     {
         await using var server = new LoopbackHttpServer();
         var connector = new ForwardingConnector(server.Port, IPAddress.Loopback);

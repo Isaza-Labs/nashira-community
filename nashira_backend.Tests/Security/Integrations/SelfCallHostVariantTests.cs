@@ -8,13 +8,13 @@ namespace nashira_backend.Tests.Security.Integrations;
 
 // Extra Hybrid P0 regressions for the self-call transport: host spelling, userinfo, IDN,
 // and addresses that stay refused when the endpoint itself is the trusted one.
-public class GrokP0SelfCallVariantTests
+public class SelfCallHostVariantTests
 {
     [Fact]
-    public async Task GrokP0_a_case_variant_of_the_self_host_connects_to_loopback()
+    public async Task a_case_variant_of_the_self_host_connects_to_loopback()
     {
         await using var server = new LoopbackHttpServer();
-        var sockets = new GrokP0RecordingConnector();
+        var sockets = new RecordingSocketConnector();
         var direct = new PinnedConnector(
             EgressPolicy.Self("localhost", server.Port), new ScriptedResolver([IPAddress.Loopback]), sockets);
         await direct.ConnectAsync("LOCALHOST", server.Port, default);
@@ -36,9 +36,9 @@ public class GrokP0SelfCallVariantTests
     [InlineData("localhosT.evil.test")]
     [InlineData("[::1]")]
     [InlineData("0:0:0:0:0:0:0:1")]
-    public async Task GrokP0_a_different_spelling_of_the_self_endpoint_is_refused(string host)
+    public async Task a_different_spelling_of_the_self_endpoint_is_refused(string host)
     {
-        var sockets = new GrokP0RecordingConnector();
+        var sockets = new RecordingSocketConnector();
         var resolver = new ScriptedResolver([IPAddress.Loopback]);
         var connector = new PinnedConnector(EgressPolicy.Self("localhost", 8080), resolver, sockets);
 
@@ -52,7 +52,7 @@ public class GrokP0SelfCallVariantTests
     }
 
     [Fact]
-    public async Task GrokP0_userinfo_on_the_self_url_still_reaches_only_that_endpoint()
+    public async Task userinfo_on_the_self_url_still_reaches_only_that_endpoint()
     {
         await using var server = new LoopbackHttpServer();
         var connector = new ForwardingConnector(server.Port, IPAddress.Loopback);
@@ -67,7 +67,7 @@ public class GrokP0SelfCallVariantTests
     }
 
     [Fact]
-    public void GrokP0_same_origin_follows_scheme_host_and_port()
+    public void same_origin_follows_scheme_host_and_port()
     {
         Assert.True(RestOperationExecutor.IsSameOrigin("http://LOCALHOST:8080/a", "http://localhost:8080/b"));
         Assert.True(RestOperationExecutor.IsSameOrigin("http://user:secret@localhost:8080/a", "http://localhost:8080/b"));
@@ -78,11 +78,11 @@ public class GrokP0SelfCallVariantTests
     }
 
     [Fact]
-    public async Task GrokP0_punycode_and_unicode_of_a_self_host_fail_closed_at_the_connector()
+    public async Task punycode_and_unicode_of_a_self_host_fail_closed_at_the_connector()
     {
         const string unicode = "bücher.example";
         var puny = new IdnMapping().GetAscii(unicode);
-        var sockets = new GrokP0RecordingConnector();
+        var sockets = new RecordingSocketConnector();
         var connector = new PinnedConnector(
             EgressPolicy.Self(unicode, 443), new ScriptedResolver([IPAddress.Loopback]), sockets);
 
@@ -95,7 +95,7 @@ public class GrokP0SelfCallVariantTests
     }
 
     [Fact]
-    public async Task GrokP0_the_registered_self_client_connects_to_the_idn_host_it_stored()
+    public async Task the_registered_self_client_connects_to_the_idn_host_it_stored()
     {
         const string unicode = "bücher.example";
         var puny = new IdnMapping().GetAscii(unicode);
@@ -114,7 +114,7 @@ public class GrokP0SelfCallVariantTests
     }
 
     [Fact]
-    public async Task GrokP0_a_homoglyph_of_the_self_host_is_refused()
+    public async Task a_homoglyph_of_the_self_host_is_refused()
     {
         var host = "l\u03bccalhost";
         await using var server = new LoopbackHttpServer();
@@ -131,9 +131,9 @@ public class GrokP0SelfCallVariantTests
     }
 
     [Fact]
-    public async Task GrokP0_a_bracketed_loopback_matches_the_self_host_after_normalization()
+    public async Task a_bracketed_loopback_matches_the_self_host_after_normalization()
     {
-        var sockets = new GrokP0RecordingConnector();
+        var sockets = new RecordingSocketConnector();
         var connector = new PinnedConnector(
             EgressPolicy.Self("[::1]", 9), new ScriptedResolver([IPAddress.IPv6Loopback]), sockets);
 
@@ -144,10 +144,10 @@ public class GrokP0SelfCallVariantTests
     }
 
     [Fact]
-    public async Task GrokP0_allow_internal_does_not_widen_the_self_host()
+    public async Task allow_internal_does_not_widen_the_self_host()
     {
         var resolver = new ScriptedResolver([IPAddress.Parse("169.254.169.254")]);
-        var sockets = new GrokP0RecordingConnector();
+        var sockets = new RecordingSocketConnector();
         var connector = new PinnedConnector(
             EgressPolicy.Self("localhost", 8080), resolver, sockets, allowInternal: true);
 
@@ -160,10 +160,10 @@ public class GrokP0SelfCallVariantTests
     }
 
     [Fact]
-    public async Task GrokP0_allow_internal_skips_address_judging_for_the_self_host()
+    public async Task allow_internal_skips_address_judging_for_the_self_host()
     {
         var metadata = IPAddress.Parse("169.254.169.254");
-        var sockets = new GrokP0RecordingConnector();
+        var sockets = new RecordingSocketConnector();
         var connector = new PinnedConnector(
             EgressPolicy.Self("localhost", 8080), new ScriptedResolver([metadata]), sockets, allowInternal: true);
 
@@ -173,9 +173,9 @@ public class GrokP0SelfCallVariantTests
     }
 
     [Fact]
-    public async Task GrokP0_self_refuses_a_metadata_address_mixed_with_loopback()
+    public async Task self_refuses_a_metadata_address_mixed_with_loopback()
     {
-        var sockets = new GrokP0RecordingConnector();
+        var sockets = new RecordingSocketConnector();
         var answers = new[] { IPAddress.Loopback, IPAddress.Parse("169.254.169.254") };
         var connector = new PinnedConnector(EgressPolicy.Self("localhost", 8080), new ScriptedResolver(answers), sockets);
 
@@ -190,10 +190,10 @@ public class GrokP0SelfCallVariantTests
     [InlineData("::ffff:127.0.0.1")]
     [InlineData("64:ff9b::7f00:1")]
     [InlineData("64:ff9b::a00:1")]
-    public async Task GrokP0_self_dials_mapped_or_nat64_loopback_and_private_answers(string literal)
+    public async Task self_dials_mapped_or_nat64_loopback_and_private_answers(string literal)
     {
         var address = IPAddress.Parse(literal);
-        var sockets = new GrokP0RecordingConnector();
+        var sockets = new RecordingSocketConnector();
         var connector = new PinnedConnector(EgressPolicy.Self("localhost", 8080), new ScriptedResolver([address]), sockets);
 
         await connector.ConnectAsync("localhost", 8080, default);
@@ -205,9 +205,9 @@ public class GrokP0SelfCallVariantTests
     [InlineData("64:ff9b::a9fe:a9fe", "link-local address")]
     [InlineData("fe80::1", "IPv6 link-local address")]
     [InlineData("ff02::1", "IPv6 multicast address")]
-    public async Task GrokP0_self_still_refuses_metadata_link_local_and_multicast(string literal, string reason)
+    public async Task self_still_refuses_metadata_link_local_and_multicast(string literal, string reason)
     {
-        var sockets = new GrokP0RecordingConnector();
+        var sockets = new RecordingSocketConnector();
         var connector = new PinnedConnector(
             EgressPolicy.Self("localhost", 8080), new ScriptedResolver([IPAddress.Parse(literal)]), sockets);
 

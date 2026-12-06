@@ -9,10 +9,10 @@ namespace nashira_backend.Tests.Security.Integrations;
 
 // Extra Hybrid P0 regressions: connection pools stay split by policy, and the OAuth
 // metadata, token, and refresh calls use that pinned path.
-public class GrokP0PoolAndOauthTests
+public class PolicyPoolSeparationAndOAuthDialTests
 {
     [Fact]
-    public async Task GrokP0_a_public_connection_is_not_reused_by_the_private_policy()
+    public async Task a_public_connection_is_not_reused_by_the_private_policy()
     {
         await using var server = new LoopbackHttpServer();
         var publicAddress = EgressTestKit.PublicTestAddress;
@@ -37,7 +37,7 @@ public class GrokP0PoolAndOauthTests
     }
 
     [Fact]
-    public async Task GrokP0_mcp_public_and_private_clients_do_not_share_a_pool()
+    public async Task mcp_public_and_private_clients_do_not_share_a_pool()
     {
         await using var server = new LoopbackHttpServer();
         var publicAddress = EgressTestKit.PublicTestAddress;
@@ -61,7 +61,7 @@ public class GrokP0PoolAndOauthTests
     }
 
     [Fact]
-    public async Task GrokP0_a_self_call_connection_is_not_reused_by_the_private_client()
+    public async Task a_self_call_connection_is_not_reused_by_the_private_client()
     {
         await using var server = new LoopbackHttpServer();
         var resolver = new ScriptedResolver([IPAddress.Loopback]);
@@ -84,7 +84,7 @@ public class GrokP0PoolAndOauthTests
     }
 
     [Fact]
-    public async Task GrokP0_two_public_base_names_resolve_on_their_own()
+    public async Task two_public_base_names_resolve_on_their_own()
     {
         await using var server = new LoopbackHttpServer();
         var address = EgressTestKit.PublicTestAddress;
@@ -112,7 +112,7 @@ public class GrokP0PoolAndOauthTests
     [InlineData(true, "64:ff9b::a9fe:a9fe")]
     [InlineData(false, "::ffff:169.254.169.254")]
     [InlineData(false, "64:ff9b::7f00:1")]
-    public async Task GrokP0_oauth_token_and_refresh_refuse_a_mixed_answer(bool allowPrivate, string badLiteral)
+    public async Task oauth_token_and_refresh_refuse_a_mixed_answer(bool allowPrivate, string badLiteral)
     {
         await using var listener = new LoopbackHttpServer();
         var bad = IPAddress.Parse(badLiteral);
@@ -134,7 +134,7 @@ public class GrokP0PoolAndOauthTests
     }
 
     [Fact]
-    public async Task GrokP0_oauth_discovery_through_the_pinned_client_dials_nothing_on_a_mixed_answer()
+    public async Task oauth_discovery_through_the_pinned_client_dials_nothing_on_a_mixed_answer()
     {
         await using var listener = new LoopbackHttpServer();
         var metadata = IPAddress.Parse("169.254.169.254");
@@ -144,7 +144,7 @@ public class GrokP0PoolAndOauthTests
         var oauth = OAuth(provider);
         var server = Server(listener.Port, allowPrivate: true);
 
-        // Fix round 2 (brief item 2): the refusal now propagates from the first probe instead of
+        // The refusal propagates from the first probe instead of
         // being turned into "could not discover" after three; it carries no host name.
         var error = await Record.ExceptionAsync(() => oauth.ResolveMetadataAsync(server, new McpAuthConfig()));
 
@@ -156,7 +156,7 @@ public class GrokP0PoolAndOauthTests
     }
 
     [Fact]
-    public async Task GrokP0_oauth_registration_through_the_pinned_client_refuses_a_mixed_answer()
+    public async Task oauth_registration_through_the_pinned_client_refuses_a_mixed_answer()
     {
         await using var listener = new LoopbackHttpServer();
         var mappedLoopback = IPAddress.Parse("::ffff:127.0.0.1");
@@ -175,7 +175,7 @@ public class GrokP0PoolAndOauthTests
     }
 
     [Fact]
-    public async Task GrokP0_oauth_refresh_dials_only_the_judged_address()
+    public async Task oauth_refresh_dials_only_the_judged_address()
     {
         await using var listener = new LoopbackHttpServer();
         var connector = new ForwardingConnector(listener.Port, EgressTestKit.PublicTestAddress);

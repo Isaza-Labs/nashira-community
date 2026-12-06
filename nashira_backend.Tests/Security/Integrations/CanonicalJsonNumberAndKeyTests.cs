@@ -5,9 +5,9 @@ using nashira_backend.Services.Security;
 
 namespace nashira_backend.Tests.Security.Integrations;
 
-// Round 2: the integer-literal fix, the 1 MiB string cap, and RFC 8785's UTF-16 key order.
+// The integer-literal rule, the 1 MiB string cap, and RFC 8785's UTF-16 key order.
 // Exponent forms are compared to FormatNumber. Their digit strings are not invented here.
-public class GrokP0r2CanonicalJsonTests
+public class CanonicalJsonNumberAndKeyTests
 {
     [Theory]
     [InlineData("9007199254740991")]
@@ -16,14 +16,14 @@ public class GrokP0r2CanonicalJsonTests
     [InlineData("-9007199254740994")]
     [InlineData("9007199254740992")]
     [InlineData("9007199254740996")]
-    public void GrokP0r2_exact_integers_around_2_to_the_53_round_trip(string literal)
+    public void exact_integers_around_2_to_the_53_round_trip(string literal)
         => Assert.Equal("[" + literal + "]", CanonicalJson.Canonicalize("[" + literal + "]"));
 
     [Theory]
     [InlineData("-9007199254740991.0", "-9007199254740991")]
     [InlineData("9007199254740996.0", "9007199254740996")]
     [InlineData("9007199254740996.000", "9007199254740996")]
-    public void GrokP0r2_a_zero_fraction_on_an_exact_integer_canonicalizes_to_that_integer(string literal, string integer)
+    public void a_zero_fraction_on_an_exact_integer_canonicalizes_to_that_integer(string literal, string integer)
         => Assert.Equal("[" + integer + "]", CanonicalJson.Canonicalize("[" + literal + "]"));
 
     [Theory]
@@ -33,7 +33,7 @@ public class GrokP0r2CanonicalJsonTests
     [InlineData("9007199254740995.0")]
     [InlineData("-9007199254740995.000")]
     [InlineData("9007199254740993")]
-    public void GrokP0r2_integers_around_2_to_the_53_that_are_not_exact_are_refused(string literal)
+    public void integers_around_2_to_the_53_that_are_not_exact_are_refused(string literal)
         => Assert.Throws<CanonicalJsonException>(() => CanonicalJson.Canonicalize("[" + literal + "]"));
 
     [Theory]
@@ -43,7 +43,7 @@ public class GrokP0r2CanonicalJsonTests
     [InlineData("1.7976931348623157e308", "1.7976931348623157E+308")]
     [InlineData("-0", "-0.0", "-0e0", "-0E+0")]
     [InlineData("0.1", "1e-1")]
-    public void GrokP0r2_exponent_spellings_of_one_double_canonicalize_the_same(params string[] literals)
+    public void exponent_spellings_of_one_double_canonicalize_the_same(params string[] literals)
     {
         var forms = literals.Select(literal => CanonicalJson.Canonicalize("[" + literal + "]")).ToArray();
         Assert.All(forms, form => Assert.Equal(forms[0], form));
@@ -55,11 +55,11 @@ public class GrokP0r2CanonicalJsonTests
     [InlineData("1e309")]
     [InlineData("-1e309")]
     [InlineData("1E+400")]
-    public void GrokP0r2_an_exponent_that_overflows_binary64_is_refused(string literal)
+    public void an_exponent_that_overflows_binary64_is_refused(string literal)
         => Assert.Throws<CanonicalJsonException>(() => CanonicalJson.Canonicalize("[" + literal + "]"));
 
     [Fact]
-    public void GrokP0r2_an_exponent_on_a_non_representable_integer_keeps_double_semantics()
+    public void an_exponent_on_a_non_representable_integer_keeps_double_semantics()
     {
         var canonical = CanonicalJson.Canonicalize("[9007199254740993e0]");
         var parsed = double.Parse("9007199254740993e0", CultureInfo.InvariantCulture);
@@ -68,7 +68,7 @@ public class GrokP0r2CanonicalJsonTests
     }
 
     [Fact]
-    public void GrokP0r2_the_json_element_and_hash_overloads_refuse_the_raw_non_representable_literal()
+    public void the_json_element_and_hash_overloads_refuse_the_raw_non_representable_literal()
     {
         using var doc = JsonDocument.Parse("[9007199254740993]");
         Assert.Equal("9007199254740993", doc.RootElement[0].GetRawText());
@@ -83,14 +83,14 @@ public class GrokP0r2CanonicalJsonTests
     [Theory]
     [InlineData("{\"a\":1,\"\\u0061\":2}")]
     [InlineData("{\"\\uD800\\uDC00\":1,\"\\uD800\\uDC00\":2}")]
-    public void GrokP0r2_duplicate_keys_that_differ_only_by_escaping_are_refused(string input)
+    public void duplicate_keys_that_differ_only_by_escaping_are_refused(string input)
     {
         Assert.Throws<CanonicalJsonException>(() => CanonicalJson.Canonicalize(input));
         Assert.Throws<CanonicalJsonException>(() => CanonicalJson.Sha256Hex(input));
     }
 
     [Fact]
-    public void GrokP0r2_the_hash_overload_refuses_a_raw_unpaired_surrogate()
+    public void the_hash_overload_refuses_a_raw_unpaired_surrogate()
     {
         var lone = "[\"" + (char)0xD800 + "\"]";
         Assert.Throws<CanonicalJsonException>(() => CanonicalJson.Sha256Hex(lone));
@@ -98,7 +98,7 @@ public class GrokP0r2CanonicalJsonTests
     }
 
     [Fact]
-    public void GrokP0r2_object_nesting_of_64_is_accepted_and_65_is_refused()
+    public void object_nesting_of_64_is_accepted_and_65_is_refused()
     {
         static string Nested(int depth)
         {
@@ -115,7 +115,7 @@ public class GrokP0r2CanonicalJsonTests
     }
 
     [Fact]
-    public void GrokP0r2_the_string_overload_accepts_exactly_one_mebibyte_and_refuses_one_more_byte()
+    public void the_string_overload_accepts_exactly_one_mebibyte_and_refuses_one_more_byte()
     {
         var payload = new string('a', CanonicalJson.DefaultMaxBytes - 2);
         var exact = "\"" + payload + "\"";
@@ -132,7 +132,7 @@ public class GrokP0r2CanonicalJsonTests
     }
 
     [Fact]
-    public void GrokP0r2_object_keys_sort_by_utf16_code_units()
+    public void object_keys_sort_by_utf16_code_units()
     {
         var canon = CanonicalJson.Canonicalize("{\"\\uFFFF\":1,\"\\uD800\\uDC00\":2,\"a\":3,\"A\":4}");
         var supplementary = char.ConvertFromUtf32(0x10000);
@@ -147,6 +147,6 @@ public class GrokP0r2CanonicalJsonTests
     [InlineData("[+1]")]
     [InlineData("[01]")]
     [InlineData("[-]")]
-    public void GrokP0r2_a_number_outside_the_json_grammar_is_refused(string input)
+    public void a_number_outside_the_json_grammar_is_refused(string input)
         => Assert.Throws<CanonicalJsonException>(() => CanonicalJson.Canonicalize(input));
 }
