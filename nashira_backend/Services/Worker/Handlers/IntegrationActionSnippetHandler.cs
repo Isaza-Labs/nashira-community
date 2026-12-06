@@ -137,6 +137,12 @@ public sealed class IntegrationActionSnippetHandler : ISnippetHandler
                 $"authentication did not complete: the OAuth token endpoint answered HTTP {ex.StatusCode} " +
                 "with a redirect; configure the final token URL", RedirectRefusedException.Code);
         }
+        catch (Exception ex) when (EgressRefusedException.Find(ex) is not null)
+        {
+            // The token endpoint's address was refused by the egress policy: final, the API was not called.
+            return SnippetResult.Fail(
+                $"authentication did not complete: {EgressRefusedException.FinalMessage}", EgressRefusedException.Code);
+        }
         catch (Exception ex)
         {
             // A broken grant is a credentials problem, and saying so beats letting
@@ -196,6 +202,11 @@ public sealed class IntegrationActionSnippetHandler : ISnippetHandler
         {
             return SnippetResult.Fail(
                 $"{ex.Message} (the server answered HTTP {ex.StatusCode})", RedirectRefusedException.Code);
+        }
+        catch (HttpRequestException ex) when (EgressRefusedException.Find(ex) is not null)
+        {
+            // The pinned transport refused the destination. The same request would be refused again: final.
+            return SnippetResult.Fail(EgressRefusedException.FinalMessage, EgressRefusedException.Code);
         }
         catch (HttpRequestException ex)
         {

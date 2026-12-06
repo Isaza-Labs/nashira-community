@@ -100,6 +100,11 @@ public sealed class NetBoxSyncService : INetBoxSyncService
                     $"NetBox answered with a redirect (HTTP {ex.StatusCode}); set the source's final base URL",
                     RedirectRefusedException.Code);
             }
+            catch (HttpRequestException ex) when (EgressRefusedException.Find(ex) is not null)
+            {
+                throw new ValidationException(
+                    $"NetBox sync: {EgressRefusedException.FinalMessage}", EgressRefusedException.Code);
+            }
             using var respLease = resp;
             if (!resp.IsSuccessStatusCode)
             {

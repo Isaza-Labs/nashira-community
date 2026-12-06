@@ -205,6 +205,13 @@ public sealed class ToolDispatcher
             _logger.LogWarning("ai.tool.execute.redirect_refused tool={Tool} status={Status}", handler.Name, ex.StatusCode);
             return (JsonSerializer.SerializeToElement(new { error = ex.Message, error_code = RedirectRefusedException.Code }), ex.Message, true);
         }
+        catch (Exception ex) when (EgressRefusedException.Find(ex) is { } refused)
+        {
+            // An egress refusal a handler let escape: final, like a refused redirect.
+            _logger.LogWarning("ai.tool.execute.egress_refused tool={Tool} reason={Reason}", handler.Name, refused.Reason);
+            return (JsonSerializer.SerializeToElement(new { error = EgressRefusedException.FinalMessage, error_code = EgressRefusedException.Code }),
+                EgressRefusedException.FinalMessage, true);
+        }
         catch (Exception ex)
         {
             _logger.LogError(ex, "ai.tool.execute.error tool={Tool}", handler.Name);

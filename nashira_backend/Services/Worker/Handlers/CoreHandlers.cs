@@ -511,6 +511,11 @@ public sealed class RestCallSnippetHandler : ISnippetHandler
             return SnippetResult.Fail(
                 $"{ex.Message} (the server answered HTTP {ex.StatusCode})", RedirectRefusedException.Code);
         }
+        catch (HttpRequestException ex) when (EgressRefusedException.Find(ex) is not null)
+        {
+            // The pinned transport refused the destination. The same request would be refused again: final.
+            return SnippetResult.Fail(EgressRefusedException.FinalMessage, EgressRefusedException.Code);
+        }
         catch (HttpRequestException ex)
         {
             return SnippetResult.Fail($"http error: {ex.Message}", "http_error", retryable: true);
@@ -631,6 +636,11 @@ public sealed class McpCallSnippetHandler : ISnippetHandler
         catch (Exceptions.DomainException ex)
         {
             return SnippetResult.Fail(ex.Message, "catalog_error");
+        }
+        catch (Exception ex) when (EgressRefusedException.Find(ex) is not null)
+        {
+            // The pinned transport refused the MCP server's address: final, like a refused redirect.
+            return SnippetResult.Fail($"MCP call failed: {EgressRefusedException.FinalMessage}", EgressRefusedException.Code);
         }
         catch (Exception ex)
         {

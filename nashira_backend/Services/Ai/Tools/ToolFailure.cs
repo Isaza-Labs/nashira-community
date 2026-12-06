@@ -21,6 +21,7 @@ public static class ToolFailure
         SecretResolver.AccessDeniedCode,
         RedirectRefusedException.Code,
         RedirectSearch.IncompleteCode,
+        EgressRefusedException.Code,
     };
 
     public static bool IsFinalCode(string? code) => code is not null && FinalCodes.Contains(code);

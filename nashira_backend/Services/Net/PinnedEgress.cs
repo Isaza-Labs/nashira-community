@@ -99,6 +99,36 @@ public sealed class EgressRefusedException(string reason)
 
     /// <summary>A bounded reason: an EgressAddressPolicy phrase, or dns_resolution_failed / dns_no_answer / not_self_endpoint.</summary>
     public string Reason { get; } = reason;
+
+    /// <summary>The message callers report: fixed text, no host and no address.</summary>
+    public const string FinalMessage = "the destination is not allowed by the egress policy; the request was not sent";
+
+    /// <summary>
+    /// The refusal behind a failure, or null. The transport wraps what the ConnectCallback threw in an
+    /// HttpRequestException, and a client library (the MCP SDK) may wrap that again, so inner exceptions
+    /// and every child of an AggregateException are searched, breadth-first, at most 8 levels deep and 64
+    /// exceptions in all. A refusal is final: the same request would be refused again, so callers must
+    /// not retry it.
+    /// </summary>
+    public static EgressRefusedException? Find(Exception? error)
+    {
+        if (error is null) return null;
+        var queue = new Queue<(Exception Node, int Depth)>();
+        var seen = new HashSet<Exception>(ReferenceEqualityComparer.Instance);
+        queue.Enqueue((error, 0));
+        while (queue.Count > 0 && seen.Count < 64)
+        {
+            var (node, depth) = queue.Dequeue();
+            if (!seen.Add(node)) continue;
+            if (node is EgressRefusedException refused) return refused;
+            if (depth >= 8) continue;
+            if (node is AggregateException aggregate)
+                foreach (var child in aggregate.InnerExceptions) queue.Enqueue((child, depth + 1));
+            else if (node.InnerException is { } inner)
+                queue.Enqueue((inner, depth + 1));
+        }
+        return null;
+    }
 }
 
 public sealed class PinnedConnector

@@ -147,6 +147,15 @@ public sealed class McpTokenService : IMcpTokenService
                 server.McpServerId, ex.StatusCode, ex.Reason);
             throw;
         }
+        catch (Exception ex) when (EgressRefusedException.Find(ex) is { } refused)
+        {
+            // The token or metadata endpoint's address was refused by the egress policy. Like a refused
+            // redirect this is configuration, not an expired grant: the status is left alone, and the
+            // refusal goes to the caller (returning null would send the MCP request without a bearer).
+            _logger.LogWarning(
+                "mcp.oauth.token_egress_refused server={Server} reason={Reason}", server.McpServerId, refused.Reason);
+            throw;
+        }
         catch (Exception ex)
         {
             _logger.LogWarning(ex, "mcp.oauth.token_resolve_failed server={Server}", server.McpServerId);

@@ -165,6 +165,17 @@ public sealed class NotificationDispatcher : INotificationDispatcher
             {
                 lastError = $"timed out after {Timeout.TotalSeconds:0}s";
             }
+            catch (HttpRequestException ex) when (EgressRefusedException.Find(ex) is { } refused)
+            {
+                // The egress policy refused the webhook's address. A retry would be refused again, so it
+                // is recorded once as a failed delivery. Fixed text: the URL is the channel's secret.
+                _logger.LogWarning(
+                    "notifications.egress_refused channel={Channel} attempt={Attempt} reason={Reason}",
+                    channel.Name, attempt, refused.Reason);
+                sw.Stop();
+                return new NotificationResult(
+                    false, null, EgressRefusedException.FinalMessage, attempt, (int)sw.ElapsedMilliseconds);
+            }
             catch (HttpRequestException ex)
             {
                 lastError = ex.Message;

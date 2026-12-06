@@ -1,0 +1,421 @@
+using System.Net;
+using System.Text;
+using System.Text.Json;
+using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Configuration;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging.Abstractions;
+using nashira_backend.Data.Db;
+using nashira_backend.Data.Models;
+using nashira_backend.Exceptions;
+using nashira_backend.Services.Ai.RestExecutor;
+using nashira_backend.Services.Ai.Secrets;
+using nashira_backend.Services.Ai.Tools.Handlers;
+using nashira_backend.Services.Integration;
+using nashira_backend.Services.Inventory;
+using nashira_backend.Services.Mcp;
+using nashira_backend.Services.Net;
+using nashira_backend.Services.Notifications;
+using nashira_backend.Services.Security;
+using nashira_backend.Services.Worker;
+using nashira_backend.Services.Worker.Handlers;
+using IntegrationEntity = nashira_backend.Data.Models.Integration;
+using Mapping = nashira_backend.Tests.RedirectRefusalMappingTests;
+
+namespace nashira_backend.Tests.Security.Integrations;
+
+// Hybrid P0, fix round 1.
+//
+// Item 8 (Gemini SF-3): a refusal by the pinned transport is final. Every caller that used to treat
+// it as a transient transport error (and retry it) now reports egress_refused once, without retry,
+// with fixed text. The refusals here are real: the real pinned clients, a resolver that answers with
+// loopback, and the transport's own wrapping. Each attempt is one lookup, so the resolver's call
+// count is the number of attempts.
+//
+// Item 10 (Codex should-fix 2): each caller asks for the client that matches its own network policy
+// flag, "name" or "name+private", for both values of the flag. A recording factory sits in front of
+// the real one.
+public class EgressRefusalHandlingAndPolicySelectionTests
+{
+    // ── doubles ────────────────────────────────────────────────────────────
+
+    // The real guarded clients, every lookup answered with loopback (always refused), names recorded.
+    private sealed class RefusingClients : IHttpClientFactory, IDisposable
+    {
+        private readonly ServiceProvider _provider;
+        private readonly IHttpClientFactory _inner;
+        public ScriptedResolver Resolver { get; } = new([IPAddress.Loopback]);
+        public List<string> Names { get; } = [];
+        public int Attempts => Resolver.Calls;
+
+        public RefusingClients()
+        {
+            _provider = EgressTestKit.Provider(Resolver, new ForwardingConnector(1));
+            _inner = _provider.GetRequiredService<IHttpClientFactory>();
+        }
+
+        public HttpClient CreateClient(string name)
+        {
+            lock (Names) Names.Add(name);
+            return _inner.CreateClient(name);
+        }
+
+        public void Dispose() => _provider.Dispose();
+    }
+
+    // Records names and answers 200 with a small JSON body (a token response where one is expected).
+    private sealed class RecordingClients : IHttpClientFactory
+    {
+        public List<string> Names { get; } = [];
+        public HttpClient CreateClient(string name)
+        {
+            lock (Names) Names.Add(name);
+            return new HttpClient(new Ok());
+        }
+
+        private sealed class Ok : HttpMessageHandler
+        {
+            protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct) =>
+                Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent("""{"access_token":"at","token_type":"Bearer","expires_in":3600,"results":[],"next":null}""",
+                        Encoding.UTF8, "application/json"),
+                });
+        }
+    }
+
+    private static AppDbContext NewDb() =>
+        new(new DbContextOptionsBuilder<AppDbContext>().UseInMemoryDatabase($"egress-final-{Guid.NewGuid()}").Options);
+
+    private static void AssertFinal(SnippetResult result)
+    {
+        Assert.False(result.Success);
+        Assert.Equal(EgressRefusedException.Code, result.ErrorCode);
+        Assert.False(result.Retryable);
+        Assert.DoesNotContain("127.0.0.1", result.Error);
+    }
+
+    private static async Task<(AppDbContext Db, Guid IntegrationId)> IntegrationWithAction(bool allowPrivate, bool verifySsl = true)
+    {
+        var db = NewDb();
+        var integrationId = Guid.NewGuid();
+        db.Integrations.Add(new IntegrationEntity
+        {
+            IntegrationId = integrationId, Name = "example-api", Slug = "example-api", Type = "generic",
+            BaseUrl = "https://api.example.test", AllowPrivateNetwork = allowPrivate, VerifySsl = verifySsl, IsActive = true, Enabled = true,
+        });
+        db.IntegrationActions.Add(new IntegrationAction
+        {
+            IntegrationActionId = Guid.NewGuid(), IntegrationId = integrationId, OperationId = "get_status",
+            Name = "get-status", Method = "GET", Path = "/status", ReadOnly = true,
+        });
+        await db.SaveChangesAsync();
+        return (db, integrationId);
+    }
+
+    // ── item 8: refusals are final ─────────────────────────────────────────
+
+    [Fact]
+    public async Task Rest_call_raw_form_reports_a_refusal_once_without_retry()
+    {
+        using var clients = new RefusingClients();
+        var handler = new RestCallSnippetHandler(new Mapping.UnusedExecutor(), new Mapping.AllowAllGuard(), new Mapping.PassthroughSecrets(), clients);
+
+        var result = await handler.ExecuteAsync(
+            Mapping.Request(Snippet.TypeRestCall, new { url = "https://api.example.test/status", method = "GET" }), default);
+
+        AssertFinal(result);
+        Assert.Equal(1, clients.Attempts);
+    }
+
+    [Fact]
+    public async Task Rest_call_catalogued_form_and_the_chat_tool_report_a_refusal_as_final()
+    {
+        using var db = Mapping.NewDb();
+        using var clients = new RefusingClients();
+        var executor = await Mapping.NewExecutorAsync(db, clients);
+        // A host name, so the pinned resolver (which answers loopback) is consulted.
+        (await db.AiApiSpecs.SingleAsync()).BaseUrl = "https://api.example.test";
+        await db.SaveChangesAsync();
+
+        var step = await new RestCallSnippetHandler(executor, new Mapping.AllowAllGuard(), new Mapping.PassthroughSecrets(), clients)
+            .ExecuteAsync(Mapping.Request(Snippet.TypeRestCall, new { operation_id = "get_status" }), default);
+        AssertFinal(step);
+
+        var tool = await new ExecuteOperationHandler(executor).ExecuteAsync(
+            JsonSerializer.SerializeToElement(new { operation_id = "get_status" }), default);
+        Assert.Equal(EgressRefusedException.Code, tool.GetProperty("error_code").GetString());
+
+        Assert.Equal(2, clients.Attempts); // one per call, no retry inside either
+    }
+
+    [Fact]
+    public async Task An_integration_action_reports_a_refusal_once_without_retry()
+    {
+        var (db, _) = await IntegrationWithAction(allowPrivate: false);
+        await using var _db = db;
+        using var clients = new RefusingClients();
+        var handler = new IntegrationActionSnippetHandler(
+            db, new Mapping.NoAuth(), new Mapping.PassthroughSecrets(), new Mapping.AllowAllGuard(), clients,
+            NullLogger<IntegrationActionSnippetHandler>.Instance);
+
+        var result = await handler.ExecuteAsync(
+            Mapping.Request(Snippet.TypeIntegrationAction, new { integration = "example-api", action = "get_status" }), default);
+
+        AssertFinal(result);
+        Assert.Equal(1, clients.Attempts);
+    }
+
+    [Fact]
+    public async Task A_notification_refusal_is_one_attempt_not_three()
+    {
+        await using var db = NewDb();
+        var protector = new PlainProtector();
+        var channelId = Guid.NewGuid();
+        db.NotificationChannels.Add(new NotificationChannel
+        {
+            NotificationChannelId = channelId, Name = "example-channel", Slug = "example-channel",
+            Kind = NotificationChannel.KindWebhook, WebhookUrlEncrypted = protector.Encrypt("https://hooks.example.test/secret-token"),
+            Enabled = true,
+        });
+        await db.SaveChangesAsync();
+        using var clients = new RefusingClients();
+        var dispatcher = new NotificationDispatcher(db, protector, new Mapping.AllowAllGuard(), clients, NullLogger<NotificationDispatcher>.Instance);
+
+        var result = await dispatcher.SendAsync(channelId, "hello", null, default);
+
+        Assert.False(result.Success);
+        Assert.Equal(1, clients.Attempts);
+        Assert.Equal(EgressRefusedException.FinalMessage, result.Error);
+        Assert.DoesNotContain("secret-token", result.Error);
+    }
+
+    [Fact]
+    public async Task A_netbox_sync_refusal_is_a_validation_error_with_the_code()
+    {
+        await using var db = NewDb();
+        using var clients = new RefusingClients();
+        var service = new NetBoxSyncService(db, new HardeningTestUser(), new Mapping.PassthroughSecrets(), new Mapping.AllowAllGuard(), clients,
+            NullLogger<NetBoxSyncService>.Instance);
+
+        var error = await Assert.ThrowsAsync<ValidationException>(() => service.SyncAsync(
+            new InventorySource { Name = "example-netbox", BaseUrl = "https://netbox.example.test" }, dryRun: true, default));
+
+        Assert.Equal(EgressRefusedException.Code, error.Code);
+        Assert.Equal(1, clients.Attempts);
+    }
+
+    [Fact]
+    public async Task An_mcp_step_and_the_mcp_chat_tool_report_a_refusal_as_final()
+    {
+        await using var db = NewDb();
+        db.McpServers.Add(new McpServer { McpServerId = Guid.NewGuid(), Name = "srv", Url = "https://mcp.example.test/mcp", IsActive = true, Enabled = true });
+        await db.SaveChangesAsync();
+        var mcp = new RefusingMcp();
+
+        var step = await new McpCallSnippetHandler(db, mcp).ExecuteAsync(
+            Mapping.Request(Snippet.TypeMcpCall, new { server = "srv", tool = "t" }), default);
+        AssertFinal(step);
+
+        var tool = await new McpCallHandler(db, new HardeningTestUser(), mcp, NullLogger<McpCallHandler>.Instance).ExecuteAsync(
+            JsonSerializer.SerializeToElement(new { server = "srv", tool = "t", arguments = new { } }), default);
+        Assert.Equal(EgressRefusedException.Code, tool.GetProperty("error_code").GetString());
+    }
+
+    // The MCP SDK wraps transport failures; the refusal is found inside whatever wraps it.
+    private sealed class RefusingMcp : IMcpServerService
+    {
+        public Task<McpSyncResult> SyncToolsAsync(Guid serverId, CancellationToken ct) => throw new NotSupportedException();
+        public Task<IntegrationHealthLike> CheckAsync(Guid serverId, CancellationToken ct) => throw new NotSupportedException();
+        public Task<McpCallResult> CallAsync(Guid serverId, string toolName, JsonElement arguments, CancellationToken ct) =>
+            throw new InvalidOperationException("transport failed",
+                new HttpRequestException("send failed", new EgressRefusedException("loopback")));
+    }
+
+    // A refused token endpoint is not an expired grant: the server's status is left alone and the
+    // refusal reaches the caller (returning no token would send the MCP request without a bearer).
+    [Fact]
+    public async Task A_refused_mcp_token_endpoint_is_rethrown_and_does_not_mark_the_server()
+    {
+        var protector = new PlainProtector();
+        await using var db = NewDb();
+        var server = new McpServer
+        {
+            McpServerId = Guid.NewGuid(), Name = "srv", Url = "https://mcp.example.test/mcp", IsActive = true, Enabled = true,
+            AuthType = McpServer.AuthOAuthClientCredentials, Status = IntegrationEntity.StatusHealthy,
+            AuthConfigEncrypted = McpAuthConfigCodec.Encrypt(
+                new McpAuthConfig { ClientId = "cid", ClientSecret = "s", TokenUrl = "https://as.example.test/token" }, protector),
+        };
+        db.McpServers.Add(server);
+        await db.SaveChangesAsync();
+        using var clients = new RefusingClients();
+        var scopes = new ServiceCollection().AddSingleton(db).BuildServiceProvider().GetRequiredService<IServiceScopeFactory>();
+        var tokens = new McpTokenService(scopes, protector, new PermissiveGuard(), clients,
+            new McpOAuthService(clients, new PermissiveGuard(), NullLogger<McpOAuthService>.Instance), NullLogger<McpTokenService>.Instance);
+
+        var error = await Record.ExceptionAsync(() => tokens.GetValidAccessTokenAsync(server, default));
+
+        Assert.NotNull(EgressRefusedException.Find(error));
+        Assert.Equal(1, clients.Attempts);
+        Assert.Equal(IntegrationEntity.StatusHealthy, (await db.McpServers.AsNoTracking().SingleAsync()).Status);
+    }
+
+    [Fact]
+    public void The_finder_is_bounded_and_looks_through_aggregates()
+    {
+        var refusal = new EgressRefusedException("loopback");
+        Assert.Same(refusal, EgressRefusedException.Find(new AggregateException(new IOException("x"), new HttpRequestException("y", refusal))));
+        Assert.Null(EgressRefusedException.Find(new HttpRequestException("plain")));
+        Exception deep = refusal;
+        for (var i = 0; i < 20; i++) deep = new InvalidOperationException("wrap", deep);
+        Assert.Null(EgressRefusedException.Find(deep)); // deeper than the bound: not found, not a hang
+    }
+
+    // ── item 10: each caller selects the client its policy flag says ──────
+
+    [Theory]
+    [InlineData(false, "rest_call")]
+    [InlineData(true, "rest_call+private")]
+    public async Task NetBox_sync_selects_the_source_policy_client(bool allowPrivate, string expected)
+    {
+        await using var db = NewDb();
+        var clients = new RecordingClients();
+        var service = new NetBoxSyncService(db, new HardeningTestUser(), new Mapping.PassthroughSecrets(), new Mapping.AllowAllGuard(), clients,
+            NullLogger<NetBoxSyncService>.Instance);
+
+        await service.SyncAsync(new InventorySource
+        {
+            Name = "example-netbox", BaseUrl = "https://netbox.example.test", AllowPrivateNetwork = allowPrivate,
+        }, dryRun: true, default);
+
+        Assert.Equal([expected], clients.Names.Distinct());
+    }
+
+    [Theory]
+    [InlineData(false, true, "rest_call")]
+    [InlineData(true, true, "rest_call+private")]
+    [InlineData(false, false, "rest_call_insecure")]
+    [InlineData(true, false, "rest_call_insecure+private")]
+    public async Task Rest_call_raw_form_selects_the_input_policy_client(bool allowPrivate, bool verifySsl, string expected)
+    {
+        var clients = new RecordingClients();
+        var handler = new RestCallSnippetHandler(new Mapping.UnusedExecutor(), new Mapping.AllowAllGuard(), new Mapping.PassthroughSecrets(), clients);
+
+        await handler.ExecuteAsync(Mapping.Request(Snippet.TypeRestCall, new
+        {
+            url = "https://api.example.test/status", method = "GET", allow_private_network = allowPrivate, verify_ssl = verifySsl,
+        }), default);
+
+        Assert.Equal([expected], clients.Names);
+    }
+
+    [Theory]
+    [InlineData(false, true, "integration")]
+    [InlineData(true, true, "integration+private")]
+    [InlineData(true, false, "integration-insecure+private")]
+    public async Task Integration_actions_and_health_checks_select_the_integration_policy_client(bool allowPrivate, bool verifySsl, string expected)
+    {
+        var (db, integrationId) = await IntegrationWithAction(allowPrivate, verifySsl);
+        await using var _db = db;
+
+        var actions = new RecordingClients();
+        await new IntegrationActionSnippetHandler(
+                db, new Mapping.NoAuth(), new Mapping.PassthroughSecrets(), new Mapping.AllowAllGuard(), actions,
+                NullLogger<IntegrationActionSnippetHandler>.Instance)
+            .ExecuteAsync(Mapping.Request(Snippet.TypeIntegrationAction, new { integration = "example-api", action = "get_status" }), default);
+        Assert.Equal([expected], actions.Names);
+
+        var checks = new RecordingClients();
+        await new IntegrationHealthChecker(new Mapping.NoAuth(), new Mapping.PassthroughSecrets(), new Mapping.AllowAllGuard(), checks,
+                NullLogger<IntegrationHealthChecker>.Instance)
+            .CheckAsync(await db.Integrations.SingleAsync(i => i.IntegrationId == integrationId), default);
+        Assert.Equal([expected], checks.Names);
+    }
+
+    [Theory]
+    [InlineData(false, "integration")]
+    [InlineData(true, "integration+private")]
+    public async Task Integration_oauth_token_requests_select_the_integration_policy_client(bool allowPrivate, string expected)
+    {
+        var services = new ServiceCollection();
+        services.AddSingleton<ISecretResolver>(new Mapping.PassthroughSecrets());
+        using var provider = services.BuildServiceProvider();
+        var clients = new RecordingClients();
+        var tokens = new IntegrationOAuthTokenService(
+            provider.GetRequiredService<IServiceScopeFactory>(), new Mapping.AllowAllGuard(), clients,
+            NullLogger<IntegrationOAuthTokenService>.Instance);
+        var integration = new IntegrationEntity
+        {
+            IntegrationId = Guid.NewGuid(), Name = "example-api", Slug = "example-api", Type = "generic",
+            BaseUrl = "https://api.example.test", AllowPrivateNetwork = allowPrivate, VerifySsl = true,
+        };
+
+        var token = await tokens.GetAccessTokenAsync(integration, new IntegrationAuthConfig
+        {
+            Method = IntegrationAuthConfig.MethodOAuthClientCredentials,
+            TokenUrl = "https://as.example.test/token", ClientId = "cid", ClientSecret = "secret",
+        }, new HardeningTestUser(authenticated: false), default);
+
+        Assert.Equal("at", token);
+        Assert.Equal([expected], clients.Names);
+    }
+
+    [Theory]
+    [InlineData(false, "notifications")]
+    [InlineData(true, "notifications+private")]
+    public async Task Notifications_select_the_channel_policy_client(bool allowPrivate, string expected)
+    {
+        await using var db = NewDb();
+        var protector = new PlainProtector();
+        var channelId = Guid.NewGuid();
+        db.NotificationChannels.Add(new NotificationChannel
+        {
+            NotificationChannelId = channelId, Name = "example-channel", Slug = "example-channel",
+            Kind = NotificationChannel.KindWebhook, WebhookUrlEncrypted = protector.Encrypt("https://hooks.example.test/x"),
+            Enabled = true, AllowPrivateNetwork = allowPrivate,
+        });
+        await db.SaveChangesAsync();
+        var clients = new RecordingClients();
+
+        await new NotificationDispatcher(db, protector, new Mapping.AllowAllGuard(), clients, NullLogger<NotificationDispatcher>.Instance)
+            .SendAsync(channelId, "hello", null, default);
+
+        Assert.Equal([expected], clients.Names);
+    }
+
+    // The MCP connection carries the server's flag to the transport.
+    [Theory]
+    [InlineData(false, false, "mcp")]
+    [InlineData(true, false, "mcp+private")]
+    [InlineData(true, true, "mcp-insecure+private")]
+    public async Task The_mcp_connection_hands_the_server_policy_to_the_transport(bool allowPrivate, bool skipVerify, string expected)
+    {
+        await using var db = NewDb();
+        var server = new McpServer
+        {
+            McpServerId = Guid.NewGuid(), Name = "srv", Url = "https://mcp.example.test/mcp", IsActive = true, Enabled = true,
+            AllowPrivateNetwork = allowPrivate, TlsSkipVerify = skipVerify,
+        };
+        var connections = new McpConnectionFactory(new PlainProtector(), new Mapping.AllowAllGuard(), new NoTokens(), db,
+            NullLogger<McpConnectionFactory>.Instance);
+
+        var connection = await connections.CreateAsync(server, default);
+        Assert.Equal(allowPrivate, connection.AllowPrivateNetwork);
+
+        var clients = new RecordingClients();
+        await Record.ExceptionAsync(() => new McpClient(connections, clients, NullLoggerFactory.Instance, TimeSpan.FromSeconds(5))
+            .ListToolsAsync(server, default));
+        Assert.Equal(expected, clients.Names.First());
+    }
+
+    private sealed class NoTokens : IMcpTokenService
+    {
+        public Task<string?> GetValidAccessTokenAsync(McpServer server, CancellationToken ct) => Task.FromResult<string?>(null);
+    }
+
+    private sealed class PlainProtector : ISecretProtector
+    {
+        public byte[]? Encrypt(string? plaintext) => plaintext is null ? null : Encoding.UTF8.GetBytes(plaintext);
+        public string? Decrypt(byte[]? ciphertext) => ciphertext is null ? null : Encoding.UTF8.GetString(ciphertext);
+    }
+}

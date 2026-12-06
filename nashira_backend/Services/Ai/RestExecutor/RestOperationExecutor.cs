@@ -222,6 +222,11 @@ public sealed class RestOperationExecutor : IRestOperationExecutor
             {
                 await _integrationAuth.ApplyAsync(msg, integration, cts.Token);
             }
+            catch (Exception ex) when (EgressRefusedException.Find(ex) is not null)
+            {
+                _logger.LogWarning("rest.executor.auth_egress_refused operation_id={OperationId}", operationId);
+                return Fail($"authentication did not complete: {EgressRefusedException.FinalMessage}", EgressRefusedException.Code);
+            }
             catch (RedirectRefusedException ex)
             {
                 // The token endpoint redirected, before the API was called at all. Same final
@@ -307,6 +312,13 @@ public sealed class RestOperationExecutor : IRestOperationExecutor
                 "rest.executor.redirect_refused operation_id={OperationId} host={Host} status={Status} reason={Reason}",
                 operationId, host, ex.StatusCode, ex.Reason);
             return Fail($"{ex.Message} (the server answered HTTP {ex.StatusCode})", RedirectRefusedException.Code);
+        }
+        catch (HttpRequestException ex) when (EgressRefusedException.Find(ex) is { } refused)
+        {
+            _logger.LogWarning(
+                "rest.executor.egress_refused operation_id={OperationId} host={Host} reason={Reason}",
+                operationId, host, refused.Reason);
+            return Fail(EgressRefusedException.FinalMessage, EgressRefusedException.Code);
         }
         catch (HttpRequestException ex)
         {
