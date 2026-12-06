@@ -114,4 +114,91 @@ public class CanonicalJsonTests
         Assert.Throws<CanonicalJsonException>(() => CanonicalJson.Canonicalize(deep));
         Assert.Throws<CanonicalJsonException>(() => CanonicalJson.Canonicalize("\"" + new string('a', 100) + "\"", maxBytes: 50));
     }
+
+    // ── fix round 1 ──────────────────────────────────────────────────────
+
+    // An integer literal (no exponent) must survive the trip through binary64, or it is refused:
+    // otherwise 9007199254740993 and 2^53 share one hash.
+    [Theory]
+    [InlineData("[9007199254740993]")]
+    [InlineData("[-9007199254740993]")]
+    [InlineData("[9007199254740993.0]")]
+    [InlineData("[9007199254740993.000]")]
+    [InlineData("[18446744073709551615]")]          // UInt64.MaxValue
+    [InlineData("[1000000000000000000000000000001]")]
+    [InlineData("{\"id\":12345678901234567891}")]
+    public void A_non_representable_integer_literal_is_refused(string input)
+        => Assert.Throws<CanonicalJsonException>(() => CanonicalJson.Canonicalize(input));
+
+    [Theory]
+    [InlineData("[9007199254740992]", "[9007199254740992]")]
+    [InlineData("[9007199254740992.0]", "[9007199254740992]")]
+    [InlineData("[-9007199254740992]", "[-9007199254740992]")]
+    [InlineData("[9007199254740994]", "[9007199254740994]")]      // exactly representable above 2^53
+    [InlineData("[18446744073709551616]", "[18446744073709552000]")] // 2^64, exact
+    [InlineData("[-0]", "[0]")]
+    [InlineData("[1E30]", "[1e+30]")]                             // exponent form keeps double semantics (RFC 3.2.2)
+    [InlineData("[0.1]", "[0.1]")]
+    [InlineData("[333333333.33333329]", "[333333333.3333333]")]  // RFC 3.2.2
+    public void Representable_integers_and_floating_literals_canonicalize(string input, string expected)
+        => Assert.Equal(expected, CanonicalJson.Canonicalize(input));
+
+    [Fact]
+    public void The_two_integers_either_side_of_the_rounding_no_longer_share_a_hash()
+    {
+        var exact = CanonicalJson.Sha256Hex("[9007199254740992]");
+        Assert.Throws<CanonicalJsonException>(() => CanonicalJson.Sha256Hex("[9007199254740993]"));
+        Assert.Matches("^[0-9a-f]{64}$", exact);
+    }
+
+    [Fact]
+    public void The_element_overloads_enforce_the_byte_limit_on_the_canonical_form()
+    {
+        using var doc = JsonDocument.Parse(JsonSerializer.Serialize(new { k = new string('a', 100) }));
+        var canonicalLength = Encoding.UTF8.GetByteCount(CanonicalJson.Canonicalize(doc.RootElement));
+
+        Assert.Equal(CanonicalJson.Canonicalize(doc.RootElement), CanonicalJson.Canonicalize(doc.RootElement, canonicalLength));
+        Assert.Throws<CanonicalJsonException>(() => CanonicalJson.Canonicalize(doc.RootElement, canonicalLength - 1));
+        Assert.Throws<CanonicalJsonException>(() => CanonicalJson.Sha256Hex(doc.RootElement, canonicalLength - 1));
+        Assert.Matches("^[0-9a-f]{64}$", CanonicalJson.Sha256Hex(doc.RootElement, canonicalLength));
+    }
+
+    [Fact]
+    public void The_element_overloads_default_to_one_mebibyte()
+    {
+        using var doc = JsonDocument.Parse(JsonSerializer.Serialize(new { k = new string('a', CanonicalJson.DefaultMaxBytes) }));
+        Assert.Throws<CanonicalJsonException>(() => CanonicalJson.Canonicalize(doc.RootElement));
+        Assert.Throws<CanonicalJsonException>(() => CanonicalJson.Sha256Hex(doc.RootElement));
+    }
+
+    // Escapes expand the canonical text (a control character becomes six bytes), so the output
+    // limit is checked as well as the input limit on the string overload.
+    [Fact]
+    public void Escaping_that_grows_past_the_limit_is_refused()
+    {
+        var input = "[\"" + new string('\u0001', 100) + "\"]";
+        Assert.Throws<CanonicalJsonException>(() => CanonicalJson.Canonicalize(input, maxBytes: 300));
+    }
+
+    // Built at run time: a lone surrogate in an attribute argument is stored as UTF-8 and comes
+    // back as U+FFFD, which would not test anything.
+    [Fact]
+    public void A_raw_unpaired_surrogate_in_the_input_string_is_a_canonical_json_refusal()
+    {
+        var high = ((char)0xD800).ToString();
+        var low = ((char)0xDC00).ToString();
+        foreach (var input in new[] { "[\"" + high + "\"]", "[\"" + low + "x\"]", "{\"" + high + "\":1}", "[1]" + high })
+        {
+            Assert.Equal(1, input.Count(char.IsSurrogate));
+            var error = Record.Exception(() => CanonicalJson.Canonicalize(input));
+            Assert.IsType<CanonicalJsonException>(error);
+        }
+    }
+
+    [Fact]
+    public void Format_number_refuses_non_finite_values_itself()
+    {
+        Assert.Throws<CanonicalJsonException>(() => CanonicalJson.FormatNumber(double.NaN));
+        Assert.Throws<CanonicalJsonException>(() => CanonicalJson.FormatNumber(double.PositiveInfinity));
+    }
 }

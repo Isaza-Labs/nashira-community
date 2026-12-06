@@ -16,19 +16,39 @@ namespace nashira_backend.Services.Security;
 //   - numbers written as ECMAScript Number.prototype.toString writes the IEEE-754 double.
 //
 // Input must be I-JSON (RFC 7493). This class refuses, rather than guesses at:
-// duplicate member names, lone surrogates, numbers that are not finite doubles, nesting deeper
-// than MaxDepth, and input larger than the caller's byte limit. A refusal is a
-// CanonicalJsonException; a caller that binds approvals must treat it as "no approval possible".
+// duplicate member names (also when one is spelled with escapes), unpaired surrogates (escaped
+// or raw), numbers that are not finite doubles, nesting deeper than MaxDepth, and input or
+// canonical output larger than the byte limit (1 MiB by default, on every overload). A refusal
+// is a CanonicalJsonException; a caller that binds approvals must treat it as "no approval
+// possible".
+//
+// Numbers (fix round 1). RFC 8785 serializes the IEEE-754 double a number parses to, so two
+// literals that round to the same double share one canonical form. For approval binding that is
+// only acceptable where the literal's author could not have meant two different values. The
+// rule applied here, the strictest one that still passes RFC 8785's own vectors:
+//   - a literal written WITHOUT an exponent whose value is an integer (9007199254740993,
+//     9007199254740993.0) must be exactly representable as a double, or it is refused. Without
+//     this, 9007199254740993 and 9007199254740992 (2^53) would hash equal, and a 64-bit consumer
+//     receiving the raw arguments would act on a value nobody approved;
+//   - a literal with a fraction or an exponent (0.1, 333333333.33333329, 1E30) is a floating-
+//     point value by its own spelling and keeps the RFC's shortest-double serialization. The
+//     RFC's 3.2.2 example contains exactly such literals (1E30 is not exactly representable),
+//     so refusing them would not be RFC 8785.
+// Consequence for P1: execute the canonical arguments (what was hashed and approved), not the
+// raw text, so a consumer can never see digits the approval did not cover.
 public static class CanonicalJson
 {
     public const int MaxDepth = 64;
 
-    /// <summary>The default input size limit for <see cref="Canonicalize(string,int)"/>: 1 MiB of UTF-8.</summary>
+    /// <summary>The default size limit, in UTF-8 bytes, of the input (string overloads) and of the canonical output (all overloads): 1 MiB.</summary>
     public const int DefaultMaxBytes = 1024 * 1024;
 
     public static string Canonicalize(string json, int maxBytes = DefaultMaxBytes)
     {
         ArgumentNullException.ThrowIfNull(json);
+        // A raw unpaired surrogate in the .NET string cannot be UTF-8; refuse it before the size
+        // count (which would substitute U+FFFD) and before the parser (which throws its own type).
+        CheckWellFormed(json);
         if (Encoding.UTF8.GetByteCount(json) > maxBytes)
             throw new CanonicalJsonException("input exceeds the size limit");
 
@@ -43,16 +63,17 @@ public static class CanonicalJson
         }
         using (doc)
         {
-            return Canonicalize(doc.RootElement);
+            return Canonicalize(doc.RootElement, maxBytes);
         }
     }
 
-    public static string Canonicalize(JsonElement element)
+    public static string Canonicalize(JsonElement element, int maxBytes = DefaultMaxBytes)
     {
+        if (maxBytes <= 0) throw new ArgumentOutOfRangeException(nameof(maxBytes));
         var sb = new StringBuilder();
         try
         {
-            Write(element, sb, depth: 0);
+            Write(element, sb, depth: 0, maxBytes);
         }
         catch (InvalidOperationException)
         {
@@ -60,21 +81,26 @@ public static class CanonicalJson
             // surrogate) as a .NET string; that is the same refusal as CheckWellFormed's.
             throw new CanonicalJsonException("string is not well-formed UTF-16");
         }
-        return sb.ToString();
+        var canonical = sb.ToString();
+        if (Encoding.UTF8.GetByteCount(canonical) > maxBytes)
+            throw new CanonicalJsonException("canonical form exceeds the size limit");
+        return canonical;
     }
 
     /// <summary>Lower-case hex SHA-256 of the UTF-8 canonical form.</summary>
     public static string Sha256Hex(string json, int maxBytes = DefaultMaxBytes) => HashOf(Canonicalize(json, maxBytes));
 
     /// <summary>Lower-case hex SHA-256 of the UTF-8 canonical form.</summary>
-    public static string Sha256Hex(JsonElement element) => HashOf(Canonicalize(element));
+    public static string Sha256Hex(JsonElement element, int maxBytes = DefaultMaxBytes) => HashOf(Canonicalize(element, maxBytes));
 
     private static string HashOf(string canonical) =>
         Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(canonical)));
 
-    private static void Write(JsonElement e, StringBuilder sb, int depth)
+    private static void Write(JsonElement e, StringBuilder sb, int depth, int maxBytes)
     {
         if (depth > MaxDepth) throw new CanonicalJsonException("input is nested too deeply");
+        // Every char is at least one UTF-8 byte, so more chars than maxBytes is already too large.
+        if (sb.Length > maxBytes) throw new CanonicalJsonException("canonical form exceeds the size limit");
 
         switch (e.ValueKind)
         {
@@ -98,7 +124,7 @@ public static class CanonicalJson
                     if (i > 0) sb.Append(',');
                     WriteString(members[i].Name, sb);
                     sb.Append(':');
-                    Write(members[i].Value, sb, depth + 1);
+                    Write(members[i].Value, sb, depth + 1, maxBytes);
                 }
                 sb.Append('}');
                 break;
@@ -111,7 +137,7 @@ public static class CanonicalJson
                 {
                     if (!first) sb.Append(',');
                     first = false;
-                    Write(item, sb, depth + 1);
+                    Write(item, sb, depth + 1, maxBytes);
                 }
                 sb.Append(']');
                 break;
@@ -127,6 +153,8 @@ public static class CanonicalJson
             {
                 if (!e.TryGetDouble(out var d) || !double.IsFinite(d))
                     throw new CanonicalJsonException("number is not a finite IEEE-754 double");
+                if (!PreservesIntegerLiteral(e.GetRawText(), d))
+                    throw new CanonicalJsonException("integer is not exactly representable as an IEEE-754 double");
                 sb.Append(FormatNumber(d));
                 break;
             }
@@ -142,6 +170,20 @@ public static class CanonicalJson
             default:
                 throw new CanonicalJsonException("unsupported JSON value");
         }
+    }
+
+    // The literal-preservation rule for integers (see the class comment). JSON number grammar:
+    // -? int frac? exp?. A literal with an exponent is left to the RFC's double semantics. One
+    // without, whose fraction is all zeros, must equal the double exactly. Only called after the
+    // double was found finite, so the integer part has at most 309 digits.
+    internal static bool PreservesIntegerLiteral(string literal, double value)
+    {
+        if (literal.AsSpan().IndexOfAny('e', 'E') >= 0) return true;
+        var dot = literal.IndexOf('.');
+        if (dot >= 0 && literal.AsSpan(dot + 1).IndexOfAnyExcept('0') >= 0) return true; // has a real fraction
+        var integerText = dot >= 0 ? literal[..dot] : literal;
+        var exact = System.Numerics.BigInteger.Parse(integerText, NumberStyles.AllowLeadingSign, CultureInfo.InvariantCulture);
+        return exact == new System.Numerics.BigInteger(value);
     }
 
     // I-JSON forbids unpaired surrogates; JSON.stringify would escape them, but two different
@@ -195,6 +237,7 @@ public static class CanonicalJson
     // string ECMAScript uses; only the layout (where the decimal point and exponent go) differs.
     internal static string FormatNumber(double value)
     {
+        if (!double.IsFinite(value)) throw new CanonicalJsonException("number is not a finite IEEE-754 double");
         if (value == 0) return "0"; // both +0 and -0
 
         var negative = value < 0;
