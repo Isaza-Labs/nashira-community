@@ -153,7 +153,7 @@ public sealed class IntegrationHealthChecker : IIntegrationHealthChecker
         }
         catch (Exception ex) when (EgressRefusedException.Find(ex) is { } refused)
         {
-            // The egress policy refused the address (fix round 2). Unreachable from here, said with
+            // The egress policy refused the address. Unreachable from here, said with
             // fixed text: the transport exception around the refusal names the host.
             sw.Stop();
             _logger.LogWarning(

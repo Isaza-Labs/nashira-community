@@ -109,7 +109,7 @@ public class OAuthClientPinningTests
         Assert.Equal(0, listener.Connections);
     }
 
-    // Fix round 1 (Gemini SF-6.2): the authorization-code exchange and the integration OAuth token
+    // The authorization-code exchange and the integration OAuth token
     // request, end to end through the real pinned clients, against an endpoint that resolves to loopback.
     [Fact]
     public async Task The_code_exchange_is_refused_by_the_pinned_mcp_client()

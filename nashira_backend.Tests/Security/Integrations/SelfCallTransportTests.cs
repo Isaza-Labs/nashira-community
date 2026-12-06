@@ -112,7 +112,7 @@ public class SelfCallTransportTests
     }
 
     // A spec with no base URL of its own, linked to an integration, takes the INTEGRATION's policy
-    // (Gemini SF-6.3): the spec's own AllowPrivateNetwork=true must not select the private client.
+    // The spec's own AllowPrivateNetwork=true must not select the private client.
     [Theory]
     [InlineData(false, "rest_call")]
     [InlineData(true, "rest_call+private")]

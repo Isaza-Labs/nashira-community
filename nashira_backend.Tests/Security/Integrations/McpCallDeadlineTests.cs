@@ -16,7 +16,7 @@ namespace nashira_backend.Tests.Security.Integrations;
 // that never finished held the call for as long as the caller's token allowed, which on a
 // background path is forever.
 //
-// Fix round 1 (Codex should-fix 4): every test runs the call under an independent watchdog, so a
+// Every test runs the call under an independent watchdog, so a
 // regressed deadline FAILS with a distinct "WATCHDOG" message instead of hanging the run; and the
 // handshake and operation stages are covered, not only the connection stage.
 public class McpCallDeadlineTests
@@ -24,7 +24,7 @@ public class McpCallDeadlineTests
     private static readonly TimeSpan Deadline = TimeSpan.FromMilliseconds(300);
 
     // The handshake and operation stages need the SDK's discovery probe and initialize to finish
-    // inside the budget first; 300 ms was too tight on a loaded runner (fix round 2). Still far
+    // inside the budget first; 300 ms was too tight on a loaded runner. Still far
     // below the watchdog, and far below the SDK's own 20 s / 60 s timeouts, so only the call
     // deadline can be what ends the call.
     private static readonly TimeSpan StageDeadline = TimeSpan.FromSeconds(3);
@@ -35,7 +35,7 @@ public class McpCallDeadlineTests
     {
         var clock = Stopwatch.StartNew();
         // On the thread pool: a regression that blocks synchronously before the call returns its Task
-        // (a synchronous DNS lookup, fix round 2) must still meet the watchdog instead of hanging.
+        // (a synchronous DNS lookup) must still meet the watchdog instead of hanging.
         var task = Task.Run(call);
         var winner = await Task.WhenAny(task, Task.Delay(Watchdog));
         if (winner != task)
@@ -87,7 +87,7 @@ public class McpCallDeadlineTests
         Assert.True(server.HangWasCancelled, "the stuck operation request was never cancelled");
     }
 
-    // Fix round 2 (Codex #4): the REAL connection factory validates the MCP server's URL, and that
+    // The REAL connection factory validates the MCP server's URL, and that
     // check's host lookup is synchronous and cannot be cancelled. A lookup that never returns must
     // not hold the call past its deadline.
     [Fact]
@@ -116,7 +116,7 @@ public class McpCallDeadlineTests
         }
     }
 
-    // Fix round 3 (Codex final #1): a REDIRECT during OAuth discovery, whose target's lookup never
+    // A REDIRECT during OAuth discovery, whose target's lookup never
     // returns. The redirect handler judges the target with the real UrlGuard; that judgement must
     // run under the call's token, so the call ends at its deadline (not by the watchdog). Everything
     // on the way is real: token service, OAuth service, connection factory, redirect handler.

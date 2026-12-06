@@ -1,12 +1,11 @@
 namespace nashira_backend.Services.Net;
 
-// Fix round 3 (Codex final #2). UrlGuard reports a denied URL as InvalidOperationException, with the
-// host in the message; most callers rely on that (they show "SSRF blocked: ..." to an admin). On the
-// MCP OAuth and token path, though, a generic exception means "maybe transient": discovery skipped to
-// the next probe, and the token service marked the server needs_authorization and returned no token,
-// so the MCP request went out without a bearer. There, a guard denial is converted to a final
-// EgressRefusedException (fixed text, no host), which the existing refusal handling already treats
-// as final. Only the guard call is wrapped, so nothing else is reinterpreted.
+// UrlGuard reports a denied URL as an InvalidOperationException (fixed text, the refusal as its
+// inner exception). On the MCP OAuth and token path a generic exception means "maybe transient":
+// discovery would skip to the next probe, and the token service would mark the server
+// needs_authorization and return no token, so the MCP request would go out without a bearer. There,
+// a guard denial is rethrown as the EgressRefusedException it carries, which the refusal handling
+// treats as final. Only the guard call is wrapped, so nothing else is reinterpreted.
 public static class EgressPrecheck
 {
     public const string DeniedReason = "url_check_refused";

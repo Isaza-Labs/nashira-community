@@ -25,8 +25,7 @@ namespace nashira_backend.Services.Security;
 // Numbers. RFC 8785 serializes the IEEE-754 double a number parses to, so two literals that
 // round to the same double share one canonical form. For approval binding that is only
 // acceptable where the literal's author could not have meant two different values. The rule
-// (fix round 2; the round-1 rule accepted 2^64 written out and changed its digits, and then
-// refused its own output):
+// (a looser one accepted 2^64 written out, changed its digits, and then refused its own output):
 //   - an INTEGER literal written without an exponent (an optional all-zero fraction allowed) is
 //     accepted only if it is already canonical: its digits equal the canonical text of the
 //     double it parses to. Canonicalization therefore never changes the digits of such a

@@ -166,7 +166,7 @@ public sealed class GitHubService : IGitHubService
         }
         catch (HttpRequestException ex) when (EgressRefusedException.Find(ex) is { } refused)
         {
-            // Fix round 2: final, and without the transport exception (its message names the host).
+            // Final, and without the transport exception (its message names the host).
             throw new ValidationException($"GitHub API: {refused.PublicMessage}", EgressRefusedException.Code);
         }
         using var responseLease = response;

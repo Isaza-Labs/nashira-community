@@ -63,7 +63,7 @@ public class PrivateNetworkMigrationReportTests
         Assert.Equal(("ai_api_spec", PrivateNetworkMigrationReport.OriginInheritsIntegration), byName["linked"]);
         Assert.Equal(("ai_api_spec", PrivateNetworkMigrationReport.OriginSelfCall), byName["builtin"]);
         Assert.Equal(("ai_api_spec", PrivateNetworkMigrationReport.OriginSelfCall), byName["orphaned"]);
-        Assert.Equal(("ai_api_spec", PrivateNetworkMigrationReport.OriginSelfCall), byName["unlinked-by-delete"]); // Gemini NEW-7
+        Assert.Equal(("ai_api_spec", PrivateNetworkMigrationReport.OriginSelfCall), byName["unlinked-by-delete"]); // a soft-deleted link is no link
         Assert.Equal(("integration", PrivateNetworkMigrationReport.OriginExplicit), byName["netbox"]);
         Assert.Equal(("mcp_server", PrivateNetworkMigrationReport.OriginExplicit), byName["onprem-mcp"]);
         Assert.DoesNotContain("closed", byName.Keys);      // AllowPrivateNetwork=false
@@ -160,7 +160,7 @@ public class PrivateNetworkMigrationReportTests
         Assert.Contains("Integrations:PrivateNetworkMigration", error.Message);
     }
 
-    // Ownership defaults: see ConnectionOwnershipInterceptorTests (fix round 1).
+    // Ownership defaults: see ConnectionOwnershipInterceptorTests.
 
     private sealed class ListLogger : ILogger
     {

@@ -24,15 +24,15 @@ using Mapping = nashira_backend.Tests.RedirectRefusalMappingTests;
 
 namespace nashira_backend.Tests.Security.Integrations;
 
-// Hybrid P0, fix round 1.
+// Hybrid P0.
 //
-// Item 8 (Gemini SF-3): a refusal by the pinned transport is final. Every caller that used to treat
+// A refusal by the pinned transport is final. Every caller that used to treat
 // it as a transient transport error (and retry it) now reports egress_refused once, without retry,
 // with fixed text. The refusals here are real: the real pinned clients, a resolver that answers with
 // loopback, and the transport's own wrapping. Each attempt is one lookup, so the resolver's call
 // count is the number of attempts.
 //
-// Item 10 (Codex should-fix 2): each caller asks for the client that matches its own network policy
+// Each caller asks for the client that matches its own network policy
 // flag, "name" or "name+private", for both values of the flag. A recording factory sits in front of
 // the real one.
 public class EgressRefusalHandlingAndPolicySelectionTests
@@ -124,7 +124,7 @@ public class EgressRefusalHandlingAndPolicySelectionTests
         return (db, integrationId);
     }
 
-    // ── item 8: refusals are final ─────────────────────────────────────────
+    // ── refusals are final ─────────────────────────────────────────
 
     [Fact]
     public async Task Rest_call_raw_form_reports_a_refusal_once_without_retry()
@@ -177,7 +177,7 @@ public class EgressRefusalHandlingAndPolicySelectionTests
         Assert.Equal(1, clients.Attempts);
     }
 
-    // Fix round 2 (Gemini NEW-7): a refusal at the AUTH stage (the integration's OAuth token request,
+    // A refusal at the AUTH stage (the integration's OAuth token request,
     // before the API is called) is final too, in the REST executor and in integration actions.
     private sealed class RefusingAuth : IIntegrationAuthApplier
     {
@@ -306,8 +306,7 @@ public class EgressRefusalHandlingAndPolicySelectionTests
                 new HttpRequestException("send failed", new EgressRefusedException("loopback")));
     }
 
-    // A refused token or metadata endpoint is not an expired grant. Fix round 2 (Codex #2, Gemini
-    // NEW-2): exercised through the authorization-code REFRESH path (expired access token, refresh
+    // A refused token or metadata endpoint is not an expired grant. Exercised through the authorization-code REFRESH path (expired access token, refresh
     // token present), the real McpTokenService, McpOAuthService, McpConnectionFactory and McpClient,
     // and real refusals. Before the fix, a refused discovery probe became "could not discover", the
     // server was marked needs_authorization and the MCP request went out WITHOUT a bearer.
@@ -346,7 +345,7 @@ public class EgressRefusalHandlingAndPolicySelectionTests
         Assert.DoesNotContain("example.test", error!.Message);
     }
 
-    // Fix round 3 (Codex final #2): the same, when the REAL URL guard denies the OAuth URL before any
+    // The same, when the REAL URL guard denies the OAuth URL before any
     // request (its denial is an InvalidOperationException that names the host). The guard resolves
     // the MCP server's host to a public address and the denied host to loopback; the transport is a
     // recording fake that answers the first discovery probe with an authorization server on the
@@ -468,7 +467,7 @@ public class EgressRefusalHandlingAndPolicySelectionTests
         Assert.Null(EgressRefusedException.Find(within));      // fully searched within the depth bound: absent
     }
 
-    // Fix round 2 (Codex #3): every limit, when it stops the search, fails closed: the answer is a
+    // Every limit, when it stops the search, fails closed: the answer is a
     // refusal with the incomplete reason, never "absent".
     [Fact]
     public void A_search_stopped_by_depth_fails_closed()
@@ -546,7 +545,7 @@ public class EgressRefusalHandlingAndPolicySelectionTests
         }
     }
 
-    // ── item 10: each caller selects the client its policy flag says ──────
+    // ── each caller selects the client its policy flag says ──────
 
     [Theory]
     [InlineData(false, "rest_call")]

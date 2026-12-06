@@ -11,10 +11,10 @@ namespace nashira_backend.Tests.Security.Integrations;
 // SR-03 (Hybrid P0): Security:AllowInternalUrls switches every SSRF check off. In Production the
 // backend refuses to start with it set, with an error that names the setting.
 //
-// Fix round 1 (Gemini SF-2, brief item 5): the key test exercises UrlGuard and the pinned transport
+// The key test exercises UrlGuard and the pinned transport
 // themselves, and the boot test starts the real backend (the built nashira_backend.dll, through its
 // own Program entry point) as a child process and checks its exit and output. Nothing is matched
-// against source text. Ai:SelfBaseUrl validation (brief item 9) is checked the same way.
+// against source text. Ai:SelfBaseUrl validation is checked the same way.
 public class SR03_AllowInternalUrlsProductionTests
 {
     private static IConfiguration Config(string? value, string? selfBaseUrl = null) => new ConfigurationBuilder()
@@ -42,7 +42,7 @@ public class SR03_AllowInternalUrlsProductionTests
     [InlineData("Production", null)]
     [InlineData("Production", "false")]
     [InlineData("Development", "true")]
-    [InlineData("Staging", "true")] // unchanged from P0; listed as a decision for Hector
+    [InlineData("Staging", "true")] // allowed; refusing it is an open product decision
     public void SR03_other_combinations_boot(string environment, string? value)
         => EgressStartupCheck.ValidateForBoot(Config(value), environment);
 
@@ -69,7 +69,7 @@ public class SR03_AllowInternalUrlsProductionTests
         }
     }
 
-    // ── Ai:SelfBaseUrl (fix round 1, item 9) ──────────────────────────────
+    // ── Ai:SelfBaseUrl ──────────────────────────────
 
     [Theory]
     [InlineData(null, "http", "localhost", 8080)]                       // the documented default
@@ -86,7 +86,7 @@ public class SR03_AllowInternalUrlsProductionTests
     [InlineData("http://user:secret@backend:8080")]
     [InlineData("http://backend:8080/?x=1")]
     [InlineData("http://backend:8080/#frag")]
-    [InlineData("/api")]   // fix round 2 (Gemini NEW-4): used to fall back silently to the default
+    [InlineData("/api")]   // used to fall back silently to the default
     [InlineData("/")]
     [InlineData("/api/")]
     public void A_bad_self_base_url_refuses_to_boot_in_every_environment(string value)
@@ -165,7 +165,7 @@ public class SR03_AllowInternalUrlsProductionTests
         string environment, string[] args, string? until = null, IReadOnlyDictionary<string, string>? inherited = null)
     {
         var dll = FindBackendDll();
-        // Fix round 2 (Gemini NEW-3): the key ring goes to a per-run temp directory, not ./keyring under
+        // The key ring goes to a per-run temp directory, not ./keyring under
         // the build output, and is removed afterwards.
         var keyRing = Path.Combine(Path.GetTempPath(), $"sr03-keyring-{Guid.NewGuid():N}");
         var start = new ProcessStartInfo("dotnet")
@@ -185,7 +185,7 @@ public class SR03_AllowInternalUrlsProductionTests
         // environment, without touching this process's environment.
         foreach (var (key, value) in inherited ?? new Dictionary<string, string>()) start.Environment[key] = value;
 
-        // Fix round 2 (Gemini NEW-3): nothing from the runner's own environment that the backend reads
+        // Nothing from the runner's own environment that the backend reads
         // as configuration reaches the child; only what this test sets.
         foreach (var key in start.Environment.Keys.ToList())
         {
@@ -222,7 +222,7 @@ public class SR03_AllowInternalUrlsProductionTests
             catch (OperationCanceledException)
             {
                 exited = false;
-                // It may exit on its own between the check and the kill (Gemini NEW-7).
+                // It may exit on its own between the check and the kill.
                 try { process.Kill(entireProcessTree: true); } catch (InvalidOperationException) { }
                 await process.WaitForExitAsync();
             }
@@ -249,7 +249,7 @@ public class SR03_AllowInternalUrlsProductionTests
             lock (into) into.AppendLine(line);
     }
 
-    // Fix round 2 (Gemini NEW-3): the backend build that matches this test assembly's configuration
+    // The backend build that matches this test assembly's configuration
     // and target framework (…/nashira_backend.Tests/bin/<Config>/<tfm>/ -> …/nashira_backend/bin/<Config>/<tfm>/),
     // or the test output itself when the backend's runtimeconfig was copied there. Never "the newest
     // build of any configuration". Fails, never skips, when it is not there.

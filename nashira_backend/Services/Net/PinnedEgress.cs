@@ -159,7 +159,7 @@ public sealed class EgressRefusedException(string reason)
     /// The refusal behind a failure, or null when the whole exception graph was searched and holds none.
     /// The transport wraps what the ConnectCallback threw in an HttpRequestException, and a client library
     /// (the MCP SDK) may wrap that again, so inner exceptions and every child of an AggregateException are
-    /// searched, breadth-first. The work is bounded three ways (fix round 2): at most 8 levels deep, 64
+    /// searched, breadth-first. The work is bounded three ways: at most 8 levels deep, 64
     /// distinct exceptions examined, and 256 child links followed (so a very wide aggregate, or one that
     /// repeats the same exception many times, costs no more than that). When a limit stops the search
     /// before it can say, the answer is NOT "absent": it fails closed and returns a refusal with reason

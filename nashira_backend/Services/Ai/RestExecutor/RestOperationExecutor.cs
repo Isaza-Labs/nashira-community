@@ -451,7 +451,7 @@ public sealed class RestOperationExecutor : IRestOperationExecutor
     {
         // Only an UNSET value takes the default. A configured value that strips to nothing ("/api",
         // "/") is returned as it is, so the boot check (EgressStartupCheck) refuses it instead of the
-        // backend silently calling the default address (fix round 2, Gemini NEW-4).
+        // backend silently calling the default address.
         var configured = config[SelfBaseUrlKey]?.Trim();
         return string.IsNullOrWhiteSpace(configured)
             ? StripTrailingApiSegment(DefaultSelfBaseUrl)
@@ -477,7 +477,7 @@ public sealed class RestOperationExecutor : IRestOperationExecutor
         Uri.TryCreate(a, UriKind.Absolute, out var ua)
         && Uri.TryCreate(b, UriKind.Absolute, out var ub)
         && string.Equals(ua.Scheme, ub.Scheme, StringComparison.OrdinalIgnoreCase)
-        // IdnHost, as the self-call transport compares (fix round 1): a Unicode and a punycode
+        // IdnHost, as the self-call transport compares: a Unicode and a punycode
         // spelling of one host are one origin, and a homoglyph is not.
         && string.Equals(ua.IdnHost, ub.IdnHost, StringComparison.OrdinalIgnoreCase)
         && ua.Port == ub.Port;

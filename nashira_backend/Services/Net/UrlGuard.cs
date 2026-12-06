@@ -44,7 +44,7 @@ public sealed class UrlGuard : IUrlGuard
         await work.WaitAsync(ct);
     }
 
-    // The same thread-pool pattern for the quiet redirect-target check (fix round 3).
+    // The same thread-pool pattern for the quiet redirect-target check.
     public async Task<bool> IsAllowedQuietlyAsync(string url, bool allowPrivate, CancellationToken ct)
     {
         ct.ThrowIfCancellationRequested();

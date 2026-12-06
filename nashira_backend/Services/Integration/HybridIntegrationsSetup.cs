@@ -5,8 +5,8 @@ using nashira_backend.Data.Db;
 namespace nashira_backend.Services.Integration;
 
 // The Hybrid integrations wiring Program.cs runs, in one place so tests exercise exactly what
-// production runs (fix round 3, Codex final #3): before this, the registration and the boot report
-// were inline in Program.cs and no test reached them.
+// production runs. Inline in Program.cs, the registration and the boot report were reached by no
+// test.
 public static class HybridIntegrationsSetup
 {
     /// <summary>

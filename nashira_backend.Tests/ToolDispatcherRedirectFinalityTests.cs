@@ -83,7 +83,7 @@ public class ToolDispatcherRedirectFinalityTests
         Assert.Equal(2, handler.Calls);
     }
 
-    // Hybrid P0 fix round 2 (Gemini NEW-7): an egress refusal is final the same way, whether the tool
+    // An egress refusal is final the same way, whether the tool
     // reports it (error_code egress_refused) or lets the transport exception escape.
     [Fact]
     public async Task An_egress_refusal_reported_by_the_tool_is_final()

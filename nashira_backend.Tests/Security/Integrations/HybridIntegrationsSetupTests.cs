@@ -12,7 +12,7 @@ using nashira_backend.Services.Integration;
 
 namespace nashira_backend.Tests.Security.Integrations;
 
-// Fix round 3 (Codex final #3): the production wiring of the Hybrid P0 pieces. Before, the ownership
+// The production wiring of the Hybrid P0 pieces. Before, the ownership
 // interceptor was only ever registered by the tests themselves, and the boot report was inline in
 // Program.cs where no test reached it; losing either would not have failed the suite.
 //

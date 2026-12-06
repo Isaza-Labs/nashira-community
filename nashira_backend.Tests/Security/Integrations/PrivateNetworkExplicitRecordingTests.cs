@@ -15,7 +15,7 @@ using nashira_backend.Services.Integration;
 
 namespace nashira_backend.Tests.Security.Integrations;
 
-// Hybrid P0, fix round 1 (brief item 6, Codex should-fix 3, Gemini SF-6.5): the writes that record
+// Hybrid P0: the writes that record
 // whether a spec's AllowPrivateNetwork was chosen explicitly, through the real controller and the
 // real catalog, with the persisted state and the resulting migration-report classification.
 // Removing any one of the writes makes one of these fail.

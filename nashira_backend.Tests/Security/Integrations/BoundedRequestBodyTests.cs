@@ -20,7 +20,7 @@ using nashira_backend.Services.Modules;
 
 namespace nashira_backend.Tests.Security.Integrations;
 
-// Hybrid P0 (+ fix round 1): [BoundedRequestBody] caps a request body and answers 413 before model
+// [BoundedRequestBody] caps a request body and answers 413 before model
 // binding, whatever the body's framing; runs after the module gate; and acts once when stacked.
 public class BoundedRequestBodyTests : IAsyncLifetime
 {
@@ -108,7 +108,7 @@ public class BoundedRequestBodyTests : IAsyncLifetime
         Assert.True(ProbeControllerBase.Ran(id));
     }
 
-    // Fix round 1 (Gemini MF-2): a disabled module answers 503 before the size filter reads anything.
+    // A disabled module answers 503 before the size filter reads anything.
     [Fact]
     public async Task A_disabled_module_answers_503_not_413_even_for_an_oversize_body()
     {
@@ -122,7 +122,7 @@ public class BoundedRequestBodyTests : IAsyncLifetime
     public void The_size_filter_is_ordered_after_the_global_module_gate()
         => Assert.True(BoundedRequestBodyAttribute.FilterOrder > 0); // filters added with Filters.Add are order 0
 
-    // Fix round 1 (Gemini MF-2): controller 64 bytes, action 1024 bytes. The action's limit applies.
+    // Controller 64 bytes, action 1024 bytes. The action's limit applies.
     [Fact]
     public async Task On_controller_and_action_the_action_limit_wins()
     {
@@ -231,7 +231,7 @@ public class BoundedRequestBodyTests : IAsyncLifetime
         Assert.Equal(StatusCodes.Status413PayloadTooLarge, result.StatusCode);
         Assert.Contains("application/problem+json", result.ContentTypes);
         Assert.Contains(BoundedRequestBodyAttribute.Code, JsonSerializer.Serialize(result.Value));
-        // No declared length: the server ceiling is left alone, the filter's read is the bound (fix round 2).
+        // No declared length: the server ceiling is left alone, the filter's read is the bound.
         if (limit is BodyLimit { IsReadOnly: false } writable) Assert.Equal(30_000_000, writable.MaxRequestBodySize);
         if (limit is BodyLimit { IsReadOnly: true } readOnly) Assert.Equal(30_000_000, readOnly.MaxRequestBodySize);
     }
@@ -311,9 +311,9 @@ public class BoundedRequestBodyTests : IAsyncLifetime
         Assert.Equal(StatusCodes.Status413PayloadTooLarge, Assert.IsType<ObjectResult>(refused.Result).StatusCode);
     }
 
-    // ── fix round 2 ───────────────────────────────────────────────────────
+    // ── framing edge cases ───────────────────────────────────────────────────────
 
-    // Grok r2 #1: a chunked body of exactly the limit was 413 on Kestrel, because the server ceiling
+    // A chunked body of exactly the limit was 413 on Kestrel, because the server ceiling
     // was set to the limit while the filter reads one byte more. Both framings, exact and one over.
     [Theory]
     [InlineData(false)]
@@ -363,7 +363,7 @@ public class BoundedRequestBodyTests : IAsyncLifetime
         Assert.Equal(30_000_000, untouched.MaxRequestBodySize);
     }
 
-    // Gemini NEW-5: a limit of long.MaxValue must not wrap the read cap negative.
+    // A limit of long.MaxValue must not wrap the read cap negative.
     [Fact]
     public async Task A_limit_of_long_max_value_reads_the_body_normally()
     {
@@ -377,7 +377,7 @@ public class BoundedRequestBodyTests : IAsyncLifetime
         Assert.Equal(json, run.BodySeenByNext);
     }
 
-    // Gemini NEW-5: Content-Length: 0 with Transfer-Encoding is contradictory; the body is read and capped.
+    // Content-Length: 0 with Transfer-Encoding is contradictory; the body is read and capped.
     [Fact]
     public async Task A_zero_length_with_transfer_encoding_is_still_read_and_capped()
     {

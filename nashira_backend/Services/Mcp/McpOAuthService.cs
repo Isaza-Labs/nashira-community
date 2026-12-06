@@ -268,7 +268,7 @@ public sealed class McpOAuthService : IMcpOAuthService
         }
         catch (Exception ex) when (EgressRefusedException.Find(ex) is { } refused)
         {
-            // Fix round 2: the egress policy refused the probe's address. That is not "no metadata here"
+            // The egress policy refused the probe's address. That is not "no metadata here"
             // either: the same refusal would meet every other probe and every retry. It reaches the
             // caller after this one probe, as the refusal itself (fixed text, no host), so the token
             // service treats it as final instead of marking the server needs_authorization and the

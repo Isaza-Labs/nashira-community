@@ -28,7 +28,7 @@ public class MigrationSnapshotTests
         Assert.Equal("20261206030000_Phase23_HybridP0", migrations[^1]);
     }
 
-    // Fix round 1 (Gemini SF-5): the migration's SQL, generated offline on the Npgsql provider
+    // The migration's SQL, generated offline on the Npgsql provider
     // (no database). It has never been run against Postgres in this environment; this at least
     // proves both directions generate and say what they should.
     [Fact]

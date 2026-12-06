@@ -11,7 +11,7 @@ namespace nashira_backend.Services.Integration;
 // OwnerUserId: copied from CreatedBy when not set. Metadata only, nothing reads it, and it keeps
 // new rows consistent with the migration's backfill.
 //
-// Visibility (fix round 1):
+// Visibility:
 //   - Integrations:Hub off: nothing is changed; the entity default "shared" (today's behaviour)
 //     or whatever the code set stands.
 //   - Hub on: the owner_only default applies only when nobody chose a visibility

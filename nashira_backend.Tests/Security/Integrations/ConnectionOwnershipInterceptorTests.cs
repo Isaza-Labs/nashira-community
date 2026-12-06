@@ -13,7 +13,7 @@ using nashira_backend.Services.Integration;
 
 namespace nashira_backend.Tests.Security.Integrations;
 
-// Hybrid P0, fix round 1 (Gemini MF-1): the ownership interceptor applies the owner_only default
+// Hybrid P0: the ownership interceptor applies the owner_only default
 // only to new rows that have an owner and no explicit visibility, never to ownerless (seeded)
 // rows, never over an explicit "shared", never to existing rows, and nothing at all with the
 // Integrations:Hub flag off.

@@ -115,7 +115,7 @@ public class CanonicalJsonTests
         Assert.Throws<CanonicalJsonException>(() => CanonicalJson.Canonicalize("\"" + new string('a', 100) + "\"", maxBytes: 50));
     }
 
-    // ── fix round 1 ──────────────────────────────────────────────────────
+    // ── rejected input ──────────────────────────────────────────────────────
 
     // An integer literal (no exponent) must survive the trip through binary64, or it is refused:
     // otherwise 9007199254740993 and 2^53 share one hash.
@@ -127,7 +127,7 @@ public class CanonicalJsonTests
     [InlineData("[18446744073709551615]")]          // UInt64.MaxValue
     [InlineData("[1000000000000000000000000000001]")]
     [InlineData("{\"id\":12345678901234567891}")]
-    // Fix round 2: exactly representable, but canonicalization would change the digits
+    // Exactly representable, but canonicalization would change the digits
     // (2^64 prints as 18446744073709552000; 10^21 prints as 1e+21), so it is not accepted.
     [InlineData("[18446744073709551616]")]
     [InlineData("[-18446744073709551616]")]
@@ -141,7 +141,7 @@ public class CanonicalJsonTests
     [InlineData("[9007199254740992.0]", "[9007199254740992]")]
     [InlineData("[-9007199254740992]", "[-9007199254740992]")]
     [InlineData("[9007199254740994]", "[9007199254740994]")]      // exactly representable above 2^53
-    [InlineData("[18446744073709552000]", "[18446744073709552000]")] // 2^64 in canonical form (fix round 2)
+    [InlineData("[18446744073709552000]", "[18446744073709552000]")] // 2^64 in canonical form
     [InlineData("[-0]", "[0]")]
     [InlineData("[1E30]", "[1e+30]")]                             // exponent form keeps double semantics (RFC 3.2.2)
     [InlineData("[0.1]", "[0.1]")]
@@ -179,7 +179,7 @@ public class CanonicalJsonTests
 
     // Escapes expand the canonical text (a control character becomes six bytes), so the output
     // limit is checked as well as the input limit on the string overload.
-    // Fix round 2 (Codex #5): valid input whose canonical form is longer than the input. The P0
+    // Valid input whose canonical form is longer than the input. The P0
     // version used raw control characters, which the parser refused before any size check ran.
     [Fact]
     public void A_canonical_form_that_grows_is_checked_at_the_output_boundary()
@@ -217,7 +217,7 @@ public class CanonicalJsonTests
         Assert.Throws<CanonicalJsonException>(() => CanonicalJson.FormatNumber(double.PositiveInfinity));
     }
 
-    // ── fix round 2: idempotence and parity ─────────────────────────────────
+    // ── idempotence and parity ─────────────────────────────────
 
     // Every accepted input: canonicalizing the canonical form gives the same text, and its hash is
     // the same as the original's. Covers the RFC 3.2.2 / 3.2.3 examples, all Appendix B outputs
@@ -269,7 +269,7 @@ public class CanonicalJsonTests
         Assert.Throws<CanonicalJsonException>(() => CanonicalJson.Canonicalize("[18446744073709551616]"));
     }
 
-    // Codex #6: 64 containers are accepted and 65 refused, through both overloads, with empty
+    // 64 containers are accepted and 65 refused, through both overloads, with empty
     // terminal containers too.
     [Theory]
     [InlineData("[", "]", "")]

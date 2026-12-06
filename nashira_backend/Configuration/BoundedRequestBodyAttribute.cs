@@ -79,7 +79,7 @@ public sealed class BoundedRequestBodyAttribute(long maxBytes) : Attribute, IAsy
 
         // The filter's own count decides; the server's ceiling is defence in depth only, and only
         // where the server counts exactly what the filter counts: a body with a declared length. It
-        // goes to limit + 1, lower only (a stricter ceiling stays). Fix round 2: lowering it for a
+        // goes to limit + 1, lower only (a stricter ceiling stays). Lowering it for a
         // chunked or unframed body refused a body of exactly the limit, because Kestrel's chunked
         // limit check trips before the filter's limit + 1 read (observed with limit and with
         // limit + 1). Those bodies are bounded by the filter's read, which never asks for more than

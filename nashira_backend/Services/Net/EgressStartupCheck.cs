@@ -7,10 +7,10 @@ namespace nashira_backend.Services.Net;
 // It exists for local development against services on the same machine. In Production it
 // would silently make every integration, MCP server and spec able to reach loopback, the
 // metadata address and the private network, so the process refuses to start instead.
-// (Staging is allowed, as in P0; whether to refuse it everywhere but Development is a decision
-// for Hector.)
+// (Staging is allowed; whether to refuse it everywhere but Development is an open product
+// decision.)
 //
-// Ai:SelfBaseUrl (fix round 1) is where the backend reaches its own API, and the one endpoint the
+// Ai:SelfBaseUrl is where the backend reaches its own API, and the one endpoint the
 // trusted self-call transport may dial. It is validated here, in every environment, instead of
 // when the first built-in tool call builds that transport: it must be an absolute http or https
 // URL with a host and nothing else (no user info, query or fragment). A bad value refuses to boot.
