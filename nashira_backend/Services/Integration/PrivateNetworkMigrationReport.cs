@@ -17,8 +17,9 @@ namespace nashira_backend.Services.Integration;
 //                        land here even if an admin chose true back then).
 //   inherits_integration - a spec with no base URL of its own, linked to an integration: the
 //                        executor uses the integration's policy, the spec's flag is unused.
-//   self_call          - a built-in spec (no base URL, no integration): it calls this backend
-//                        through the self-call transport, so the flag is unused.
+//   self_call          - a built-in spec (no base URL, no live integration; a link to a
+//                        soft-deleted integration counts as none, as in the executor): it calls
+//                        this backend through the self-call transport, so the flag is unused.
 //
 // Nothing secret is reported: no URLs (a base URL may carry a ${secret:...} reference),
 // no auth configuration, only kind, id, name and origin.
@@ -61,10 +62,15 @@ public sealed class PrivateNetworkMigrationReport : IPrivateNetworkMigrationRepo
             .Where(s => s.IsActive && s.AllowPrivateNetwork)
             .Select(s => new { s.AiApiSpecId, s.Api, s.BaseUrl, s.IntegrationId, s.AllowPrivateNetworkExplicit })
             .ToListAsync(ct);
+        // As RestOperationExecutor resolves it: a link to an integration that is soft-deleted is no
+        // link (the executor finds no active integration and falls back to the self URL).
+        var activeIntegrations = (await _db.Integrations.AsNoTracking()
+            .Where(i => i.IsActive).Select(i => i.IntegrationId).ToListAsync(ct)).ToHashSet();
         foreach (var s in specs)
         {
             var ownUrl = !string.IsNullOrWhiteSpace(s.BaseUrl);
-            var origin = !ownUrl && s.IntegrationId is null ? OriginSelfCall
+            var linked = s.IntegrationId is { } id && activeIntegrations.Contains(id);
+            var origin = !ownUrl && !linked ? OriginSelfCall
                 : !ownUrl ? OriginInheritsIntegration
                 : s.AllowPrivateNetworkExplicit ? OriginExplicit
                 : OriginLegacyDefault;

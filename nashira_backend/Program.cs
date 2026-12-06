@@ -374,8 +374,8 @@ try
     // PKCE verifier and tokens (scoped — it writes McpServer rows).
     builder.Services.AddSingleton<IMcpOAuthService, McpOAuthService>();
     builder.Services.AddScoped<IMcpOAuthFlowService, McpOAuthFlowService>();
-    // GuardedHttpClients keeps MCP's transport timeout infinite for SSE; McpClient
-    // supplies the per-operation deadlines.
+    // GuardedHttpClients gives the MCP clients a 3-minute timeout backstop; McpClient
+    // supplies the deadlines (120 s per call, with the handshake and operation inside it).
 
     // SSH command execution (Phase 4): spawns the Python netmiko runner as a subprocess.
     builder.Services.AddSingleton<ISshCommandRunner, SshCommandRunner>();

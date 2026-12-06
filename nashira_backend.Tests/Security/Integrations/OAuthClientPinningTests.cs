@@ -109,6 +109,53 @@ public class OAuthClientPinningTests
         Assert.Equal(0, listener.Connections);
     }
 
+    // Fix round 1 (Gemini SF-6.2): the authorization-code exchange and the integration OAuth token
+    // request, end to end through the real pinned clients, against an endpoint that resolves to loopback.
+    [Fact]
+    public async Task The_code_exchange_is_refused_by_the_pinned_mcp_client()
+    {
+        var resolver = new ScriptedResolver([IPAddress.Loopback]);
+        var connector = new ForwardingConnector(1);
+        using var provider = EgressTestKit.Provider(resolver, connector);
+        var oauth = new McpOAuthService(provider.GetRequiredService<IHttpClientFactory>(), new PermissiveGuard(), NullLogger<McpOAuthService>.Instance);
+        var server = new McpServer { McpServerId = Guid.NewGuid(), Name = "srv", Url = "https://mcp.example.test/mcp", AllowPrivateNetwork = true };
+        var meta = new McpOAuthMetadata("https://as.test/authorize", "https://as.test/token", null, null);
+
+        var error = await Record.ExceptionAsync(() => oauth.ExchangeCodeAsync(
+            server, meta, new McpAuthConfig { ClientId = "cid" }, "code", "verifier", "https://backend/cb"));
+
+        Assert.Equal("loopback", EgressTestKit.FindRefusal(error)?.Reason);
+        Assert.Empty(connector.Requested);
+    }
+
+    [Fact]
+    public async Task The_integration_oauth_token_request_is_refused_by_the_pinned_integration_client()
+    {
+        var resolver = new ScriptedResolver([IPAddress.Parse("169.254.169.254")]);
+        var connector = new ForwardingConnector(1);
+        using var provider = EgressTestKit.Provider(resolver, connector);
+        var services = new ServiceCollection();
+        services.AddSingleton<Services.Ai.Secrets.ISecretResolver>(new RedirectRefusalMappingTests.PassthroughSecrets());
+        using var scopes = services.BuildServiceProvider();
+        var tokens = new IntegrationOAuthTokenService(
+            scopes.GetRequiredService<IServiceScopeFactory>(), new PermissiveGuard(),
+            provider.GetRequiredService<IHttpClientFactory>(), NullLogger<IntegrationOAuthTokenService>.Instance);
+        var integration = new Data.Models.Integration
+        {
+            IntegrationId = Guid.NewGuid(), Name = "example-api", Slug = "example-api", Type = "generic",
+            BaseUrl = "https://api.example.test", AllowPrivateNetwork = true, VerifySsl = true,
+        };
+
+        var error = await Record.ExceptionAsync(() => tokens.GetAccessTokenAsync(integration, new IntegrationAuthConfig
+        {
+            Method = IntegrationAuthConfig.MethodOAuthClientCredentials,
+            TokenUrl = "https://as.example.test/token", ClientId = "cid", ClientSecret = "secret",
+        }, new HardeningTestUser(authenticated: false), default));
+
+        Assert.Equal("link-local address", EgressTestKit.FindRefusal(error)?.Reason);
+        Assert.Empty(connector.Requested);
+    }
+
     private sealed class JsonFactory : IHttpClientFactory
     {
         public List<string> Names { get; } = [];

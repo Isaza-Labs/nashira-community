@@ -104,6 +104,9 @@ public class GuardedHttpClientTests
     [InlineData(McpHttpClients.Secure + EgressClients.PrivateSuffix)]
     [InlineData(IntegrationHttpClients.Secure + EgressClients.PrivateSuffix)]
     [InlineData(NotificationHttpClients.Name + EgressClients.PrivateSuffix)]
+    [InlineData("rest_call_insecure" + EgressClients.PrivateSuffix)]
+    [InlineData(IntegrationHttpClients.Insecure + EgressClients.PrivateSuffix)]
+    [InlineData(McpHttpClients.Insecure + EgressClients.PrivateSuffix)]
     public async Task Named_clients_never_follow_a_redirect_in_the_transport(string name)
     {
         var services = new ServiceCollection();

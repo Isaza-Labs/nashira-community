@@ -87,6 +87,7 @@ public class SelfCallTransportTests
     [InlineData("https://203.0.113.20", true, true, "rest_call+private")]
     [InlineData("https://203.0.113.20", true, false, "rest_call")]
     [InlineData("https://203.0.113.20", false, false, "rest_call_insecure")]
+    [InlineData("https://203.0.113.20", false, true, "rest_call_insecure+private")]
     public async Task The_executor_selects_the_client_for_the_call(string? baseUrl, bool verifySsl, bool allowPrivate, string expected)
     {
         await using var db = new AppDbContext(new DbContextOptionsBuilder<AppDbContext>()
@@ -95,6 +96,40 @@ public class SelfCallTransportTests
         {
             AiApiSpecId = Guid.NewGuid(), Api = "example-api", Content = "openapi: 3.0.0", OperationCount = 1,
             BaseUrl = baseUrl, AuthType = "none", IsActive = true, VerifySsl = verifySsl, AllowPrivateNetwork = allowPrivate,
+        });
+        await db.SaveChangesAsync();
+        var factory = new RecordingFactory();
+        var executor = new RestOperationExecutor(
+            db, new RedirectRefusalMappingTests.OneOperationIndex(), new RedirectRefusalMappingTests.PassthroughSecrets(),
+            new RedirectRefusalMappingTests.AllowAllGuard(), new HardeningTestUser(), factory,
+            new RedirectRefusalMappingTests.NoAuth(), new ConfigurationBuilder().Build(),
+            NullLogger<RestOperationExecutor>.Instance);
+
+        var empty = JsonSerializer.SerializeToElement(new { });
+        await executor.ExecuteAsync("get_status", empty, empty, default, CancellationToken.None);
+
+        Assert.Equal([expected], factory.Names);
+    }
+
+    // A spec with no base URL of its own, linked to an integration, takes the INTEGRATION's policy
+    // (Gemini SF-6.3): the spec's own AllowPrivateNetwork=true must not select the private client.
+    [Theory]
+    [InlineData(false, "rest_call")]
+    [InlineData(true, "rest_call+private")]
+    public async Task An_inherited_spec_uses_the_integration_policy_not_its_own(bool integrationAllowsPrivate, string expected)
+    {
+        await using var db = new AppDbContext(new DbContextOptionsBuilder<AppDbContext>()
+            .UseInMemoryDatabase($"self-call-{Guid.NewGuid()}").Options);
+        var integrationId = Guid.NewGuid();
+        db.Integrations.Add(new Integration
+        {
+            IntegrationId = integrationId, Name = "netbox", Slug = "netbox", Type = "netbox", BaseUrl = "https://203.0.113.21",
+            AllowPrivateNetwork = integrationAllowsPrivate, VerifySsl = true, IsActive = true, Enabled = true,
+        });
+        db.AiApiSpecs.Add(new AiApiSpec
+        {
+            AiApiSpecId = Guid.NewGuid(), Api = "example-api", Content = "openapi: 3.0.0", OperationCount = 1,
+            BaseUrl = null, IntegrationId = integrationId, AuthType = "none", IsActive = true, AllowPrivateNetwork = true,
         });
         await db.SaveChangesAsync();
         var factory = new RecordingFactory();

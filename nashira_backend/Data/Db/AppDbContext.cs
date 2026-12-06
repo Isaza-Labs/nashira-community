@@ -172,6 +172,11 @@ public class AppDbContext : DbContext
         {
             e.ToTable("ai_api_specs");
             e.HasKey(x => x.AiApiSpecId);
+            // Hybrid P0: declared so the model matches the Phase23 migration's column defaults (see the
+            // HashVersion note on audit_events): otherwise the next `migrations add` would drop them.
+            e.Property(x => x.Visibility).HasDefaultValue(ConnectionVisibility.Shared);
+            e.Property(x => x.TrustState).HasDefaultValue(ConnectionTrustState.Custom);
+            e.Property(x => x.AllowPrivateNetworkExplicit).HasDefaultValue(false);
             e.HasIndex(x => x.Api)
                 .IsUnique()
                 .HasFilter("\"IsActive\" = true");
@@ -584,6 +589,10 @@ public class AppDbContext : DbContext
         {
             e.ToTable("integrations");
             e.HasKey(x => x.IntegrationId);
+            // Hybrid P0: declared so the model matches the Phase23 migration's column defaults (see the
+            // HashVersion note on audit_events): otherwise the next `migrations add` would drop them.
+            e.Property(x => x.Visibility).HasDefaultValue(ConnectionVisibility.Shared);
+            e.Property(x => x.TrustState).HasDefaultValue(ConnectionTrustState.Custom);
             // Unique among LIVE integrations only. A plain unique index disagreed with
             // the application's own check, which has always scoped uniqueness to
             // `IsActive`: deleting an integration and creating another by the same name
@@ -615,6 +624,10 @@ public class AppDbContext : DbContext
         {
             e.ToTable("mcp_servers");
             e.HasKey(x => x.McpServerId);
+            // Hybrid P0: declared so the model matches the Phase23 migration's column defaults (see the
+            // HashVersion note on audit_events): otherwise the next `migrations add` would drop them.
+            e.Property(x => x.Visibility).HasDefaultValue(ConnectionVisibility.Shared);
+            e.Property(x => x.TrustState).HasDefaultValue(ConnectionTrustState.Custom);
             e.HasIndex(x => x.Name).IsUnique().HasFilter("\"IsActive\"");
         });
 

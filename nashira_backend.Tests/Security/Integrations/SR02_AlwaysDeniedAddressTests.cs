@@ -19,6 +19,7 @@ public class SR02_AlwaysDeniedAddressTests
         "224.0.0.1", "224.0.0.251", "239.255.255.250", "[::ffff:224.0.0.1]", "[64:ff9b::e000:1]",
         // broadcast and 240.0.0.0/4 reserved
         "255.255.255.255", "240.0.0.1", "250.1.2.3", "254.255.255.254",
+        "[::ffff:255.255.255.255]", "[::ffff:240.0.0.1]", "[64:ff9b::f000:1]",
         // IPv6 multicast ff00::/8
         "[ff02::1]", "[ff05::1:3]", "[ff0e::101]",
         // loopback and 0/8, unchanged

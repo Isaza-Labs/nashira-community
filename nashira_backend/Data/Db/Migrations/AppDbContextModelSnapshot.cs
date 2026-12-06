@@ -282,7 +282,9 @@ namespace nashira_backend.Data.Db.Migrations
                         .HasColumnType("boolean");
 
                     b.Property<bool>("AllowPrivateNetworkExplicit")
-                        .HasColumnType("boolean");
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("boolean")
+                        .HasDefaultValue(false);
 
                     b.Property<string>("Api")
                         .IsRequired()
@@ -325,7 +327,9 @@ namespace nashira_backend.Data.Db.Migrations
 
                     b.Property<string>("TrustState")
                         .IsRequired()
-                        .HasColumnType("text");
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("text")
+                        .HasDefaultValue("custom");
 
                     b.Property<DateTime>("UpdatedAt")
                         .HasColumnType("timestamp with time zone");
@@ -335,7 +339,9 @@ namespace nashira_backend.Data.Db.Migrations
 
                     b.Property<string>("Visibility")
                         .IsRequired()
-                        .HasColumnType("text");
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("text")
+                        .HasDefaultValue("shared");
 
                     b.HasKey("AiApiSpecId");
 
@@ -1181,7 +1187,9 @@ namespace nashira_backend.Data.Db.Migrations
 
                     b.Property<string>("TrustState")
                         .IsRequired()
-                        .HasColumnType("text");
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("text")
+                        .HasDefaultValue("custom");
 
                     b.Property<string>("Type")
                         .IsRequired()
@@ -1195,7 +1203,9 @@ namespace nashira_backend.Data.Db.Migrations
 
                     b.Property<string>("Visibility")
                         .IsRequired()
-                        .HasColumnType("text");
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("text")
+                        .HasDefaultValue("shared");
 
                     b.HasKey("IntegrationId");
 
@@ -1499,7 +1509,9 @@ namespace nashira_backend.Data.Db.Migrations
 
                     b.Property<string>("TrustState")
                         .IsRequired()
-                        .HasColumnType("text");
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("text")
+                        .HasDefaultValue("custom");
 
                     b.Property<bool>("TrustToolHints")
                         .HasColumnType("boolean");
@@ -1513,7 +1525,9 @@ namespace nashira_backend.Data.Db.Migrations
 
                     b.Property<string>("Visibility")
                         .IsRequired()
-                        .HasColumnType("text");
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("text")
+                        .HasDefaultValue("shared");
 
                     b.HasKey("McpServerId");
 

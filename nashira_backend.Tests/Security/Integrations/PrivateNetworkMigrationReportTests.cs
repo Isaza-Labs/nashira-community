@@ -39,6 +39,7 @@ public class PrivateNetworkMigrationReportTests
             Spec("chosen", true, "https://api.example.test", explicitChoice: true),
             Spec("linked", true, null, integrationId),
             Spec("builtin", true, null),
+            Spec("orphaned", true, null, Guid.NewGuid()),  // linked to an integration that no longer exists
             Spec("closed", false, "https://api.example.test", explicitChoice: true));
         await db.SaveChangesAsync();
         db.ChangeTracker.Clear();
@@ -58,6 +59,7 @@ public class PrivateNetworkMigrationReportTests
         Assert.Equal(("ai_api_spec", PrivateNetworkMigrationReport.OriginExplicit), byName["chosen"]);
         Assert.Equal(("ai_api_spec", PrivateNetworkMigrationReport.OriginInheritsIntegration), byName["linked"]);
         Assert.Equal(("ai_api_spec", PrivateNetworkMigrationReport.OriginSelfCall), byName["builtin"]);
+        Assert.Equal(("ai_api_spec", PrivateNetworkMigrationReport.OriginSelfCall), byName["orphaned"]);
         Assert.Equal(("integration", PrivateNetworkMigrationReport.OriginExplicit), byName["netbox"]);
         Assert.Equal(("mcp_server", PrivateNetworkMigrationReport.OriginExplicit), byName["onprem-mcp"]);
         Assert.DoesNotContain("closed", byName.Keys);      // AllowPrivateNetwork=false

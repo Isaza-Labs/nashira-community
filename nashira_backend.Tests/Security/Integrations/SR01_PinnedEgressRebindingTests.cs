@@ -22,6 +22,9 @@ public class SR01_PinnedEgressRebindingTests
     [InlineData(McpHttpClients.Secure)]
     [InlineData("integration")]
     [InlineData("notifications")]
+    [InlineData("rest_call+private")]          // the private policy refuses loopback too
+    [InlineData("mcp-insecure+private")]
+    [InlineData("integration-insecure")]
     public async Task SR01_a_rebinding_answer_after_the_check_is_refused_at_connect(string client)
     {
         await using var server = new LoopbackHttpServer();

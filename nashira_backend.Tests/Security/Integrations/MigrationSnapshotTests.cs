@@ -27,4 +27,35 @@ public class MigrationSnapshotTests
         var migrations = db.GetService<IMigrationsAssembly>().Migrations.Keys.Order(StringComparer.Ordinal).ToList();
         Assert.Equal("20261206030000_Phase23_HybridP0", migrations[^1]);
     }
+
+    // Fix round 1 (Gemini SF-5): the migration's SQL, generated offline on the Npgsql provider
+    // (no database). It has never been run against Postgres in this environment; this at least
+    // proves both directions generate and say what they should.
+    [Fact]
+    public void Phase23_up_and_down_generate_the_expected_sql()
+    {
+        using var db = NpgsqlContext();
+        var migrator = db.GetService<IMigrator>();
+        const string phase22 = "20261127212802_Phase22_PythonModuleInstallTargets";
+        const string phase23 = "20261206030000_Phase23_HybridP0";
+
+        var up = migrator.GenerateScript(fromMigration: phase22, toMigration: phase23);
+        foreach (var table in new[] { "mcp_servers", "integrations", "ai_api_specs" })
+        {
+            Assert.Contains($"ALTER TABLE {table} ADD \"OwnerUserId\" uuid", up);
+            Assert.Contains($"ALTER TABLE {table} ADD \"Visibility\" text NOT NULL DEFAULT 'shared'", up);
+            Assert.Contains($"ALTER TABLE {table} ADD \"TrustState\" text NOT NULL DEFAULT 'custom'", up);
+            Assert.Contains($"UPDATE {table} SET \"OwnerUserId\" = \"CreatedBy\" WHERE \"OwnerUserId\" IS NULL;", up);
+        }
+        Assert.Contains("ALTER TABLE ai_api_specs ADD \"AllowPrivateNetworkExplicit\" boolean NOT NULL DEFAULT FALSE", up);
+        // Nothing else is touched: no existing column is altered or dropped going up.
+        Assert.DoesNotContain("DROP COLUMN", up);
+        Assert.DoesNotContain("ALTER COLUMN", up);
+
+        var down = migrator.GenerateScript(fromMigration: phase23, toMigration: phase22);
+        foreach (var table in new[] { "mcp_servers", "integrations", "ai_api_specs" })
+            foreach (var column in new[] { "OwnerUserId", "Visibility", "TrustState" })
+                Assert.Contains($"ALTER TABLE {table} DROP COLUMN \"{column}\"", down);
+        Assert.Contains("ALTER TABLE ai_api_specs DROP COLUMN \"AllowPrivateNetworkExplicit\"", down);
+    }
 }

@@ -18,6 +18,7 @@ public class SR01b_TransportRefusesDeniedAddressTests
     [InlineData("rest_call")]
     [InlineData("rest_call_insecure")]
     [InlineData(IntegrationHttpClients.Secure)]
+    [InlineData(IntegrationHttpClients.Insecure)]
     [InlineData(McpHttpClients.Secure)]
     [InlineData(McpHttpClients.Insecure)]
     [InlineData(NotificationHttpClients.Name)]
