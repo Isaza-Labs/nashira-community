@@ -43,7 +43,8 @@ public interface IMcpOAuthService
 
 public sealed class McpOAuthService : IMcpOAuthService
 {
-    private static readonly TimeSpan HttpTimeout = TimeSpan.FromSeconds(20);
+    // Per-request budget for the OAuth endpoints (settable by tests only).
+    internal TimeSpan HttpTimeout { get; init; } = TimeSpan.FromSeconds(20);
 
     private readonly IHttpClientFactory _httpFactory;
     private readonly IUrlGuard _urlGuard;
@@ -139,10 +140,10 @@ public sealed class McpOAuthService : IMcpOAuthService
         var http = ClientFor(server);
         using var cts = Budget(ct);
         using var content = new StringContent(payload, Encoding.UTF8, "application/json");
-        using var resp = await http.PostAsync(registrationEndpoint, content, cts.Token);
+        using var resp = await SendFinalOnRedirectAsync(t => http.PostAsync(registrationEndpoint, content, t), cts, ct);
         var body = await resp.Content.ReadAsStringAsync(cts.Token);
         if (!resp.IsSuccessStatusCode)
-            throw new InvalidOperationException($"dynamic client registration failed ({(int)resp.StatusCode}): {Truncate(body, 300)}");
+            throw new InvalidOperationException($"dynamic client registration failed (HTTP {(int)resp.StatusCode}{OAuthErrorSuffix(body)})");
 
         using var doc = JsonDocument.Parse(body);
         var clientId = GetStr(doc.RootElement, "client_id");
@@ -197,12 +198,12 @@ public sealed class McpOAuthService : IMcpOAuthService
         var http = ClientFor(server);
         using var cts = Budget(ct);
         using var content = new FormUrlEncodedContent(form);
-        using var resp = await http.PostAsync(tokenEndpoint, content, cts.Token);
+        using var resp = await SendFinalOnRedirectAsync(t => http.PostAsync(tokenEndpoint, content, t), cts, ct);
         var body = await resp.Content.ReadAsStringAsync(cts.Token);
         if (!resp.IsSuccessStatusCode)
         {
             _logger.LogWarning("mcp.oauth.token_failed server={Server} status={Status}", server.McpServerId, (int)resp.StatusCode);
-            throw new InvalidOperationException($"token endpoint returned {(int)resp.StatusCode}: {Truncate(body, 300)}");
+            throw new InvalidOperationException($"token endpoint returned HTTP {(int)resp.StatusCode}{OAuthErrorSuffix(body)}");
         }
 
         using var doc = JsonDocument.Parse(body);
@@ -222,7 +223,24 @@ public sealed class McpOAuthService : IMcpOAuthService
     private HttpClient ClientFor(McpServer server)
         => _httpFactory.CreateClient(McpHttpClients.For(server.TlsSkipVerify, server.AllowPrivateNetwork));
 
-    private static CancellationTokenSource Budget(CancellationToken ct)
+    // Sends under the request-local budget. When the budget runs out while a redirect's target is being
+    // checked and the caller's own token is still live, the outcome is a final redirect refusal, not a
+    // timeout: retrying would meet the same redirect, and the token service must not treat it as a
+    // transient failure (which would send the MCP request without a bearer).
+    private static async Task<HttpResponseMessage> SendFinalOnRedirectAsync(
+        Func<CancellationToken, Task<HttpResponseMessage>> send, CancellationTokenSource budget, CancellationToken ct)
+    {
+        try
+        {
+            return await send(budget.Token);
+        }
+        catch (OperationCanceledException ex) when (RedirectRefusedException.FromInterruptedCheck(ex, ct) is { } refused)
+        {
+            throw refused;
+        }
+    }
+
+    private CancellationTokenSource Budget(CancellationToken ct)
     {
         var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
         cts.CancelAfter(HttpTimeout);
@@ -236,7 +254,7 @@ public sealed class McpOAuthService : IMcpOAuthService
             await _urlGuard.EnsureAllowedAsync(url, server.AllowPrivateNetwork, ct);
             var http = ClientFor(server);
             using var cts = Budget(ct);
-            using var resp = await http.GetAsync(url, cts.Token);
+            using var resp = await SendFinalOnRedirectAsync(t => http.GetAsync(url, t), cts, ct);
             if (!resp.IsSuccessStatusCode) return null;
             var body = await resp.Content.ReadAsStringAsync(cts.Token);
             using var doc = JsonDocument.Parse(body);
@@ -261,9 +279,29 @@ public sealed class McpOAuthService : IMcpOAuthService
         }
         catch (Exception ex) when (ex is not OperationCanceledException || !ct.IsCancellationRequested)
         {
-            _logger.LogDebug("mcp.oauth.discovery_probe_failed url={Url} err={Err}", url, ex.Message);
+            // The probe URL can come from the remote's own metadata, and the exception text can carry
+            // its host: only the server id and the failure type are logged.
+            _logger.LogDebug("mcp.oauth.discovery_probe_failed server={Server} error={Error}", server.McpServerId, ex.GetType().Name);
             return null;
         }
+    }
+
+    // A failed registration or token response is remote-chosen text. Only the standard OAuth error
+    // code (RFC 6749 section 5.2: lowercase letters and underscores) is kept, and only when the body
+    // carries one in that shape; nothing else from the body is repeated.
+    internal static string OAuthErrorSuffix(string body)
+    {
+        try
+        {
+            using var doc = JsonDocument.Parse(body);
+            if (doc.RootElement.ValueKind == JsonValueKind.Object
+                && doc.RootElement.TryGetProperty("error", out var e) && e.ValueKind == JsonValueKind.String
+                && e.GetString() is { Length: > 0 and <= 64 } code
+                && code.All(c => c is (>= 'a' and <= 'z') or '_'))
+                return $", error={code}";
+        }
+        catch (JsonException) { }
+        return string.Empty;
     }
 
     private static void AddClientAuth(Dictionary<string, string> form, McpAuthConfig auth)
@@ -297,7 +335,4 @@ public sealed class McpOAuthService : IMcpOAuthService
             if (item.ValueKind == JsonValueKind.String && item.GetString() is { Length: > 0 } s) list.Add(s);
         return list.Count > 0 ? list : null;
     }
-
-    private static string Truncate(string s, int max)
-        => string.IsNullOrEmpty(s) || s.Length <= max ? s : s[..max];
 }

@@ -38,7 +38,8 @@ public sealed class NotificationDispatcher : INotificationDispatcher
 {
     private const int MaxAttempts = 3;
     private const int PreviewChars = 500;
-    private static readonly TimeSpan Timeout = TimeSpan.FromSeconds(15);
+    // Per-attempt budget (settable by tests only).
+    internal TimeSpan Timeout { get; init; } = TimeSpan.FromSeconds(15);
 
     private readonly AppDbContext _db;
     private readonly ISecretProtector _protector;
@@ -110,6 +111,19 @@ public sealed class NotificationDispatcher : INotificationDispatcher
         int? lastStatus = null;
         var attemptsMade = 0;
 
+        // The guarded client refuses to follow a redirect, and a redirect will not go away on a retry.
+        // Recorded as a failed delivery so the channel's health and delivery history say so. Fixed
+        // text: the Location header belongs to the remote server, and the request URL is the
+        // webhook's secret.
+        NotificationResult RedirectRefused(int attempt)
+        {
+            _logger.LogWarning("notifications.redirect_refused channel={Channel} attempt={Attempt}", channel.Name, attempt);
+            sw.Stop();
+            return new NotificationResult(
+                false, null, "redirect refused; configure the channel's final webhook URL",
+                attempt, (int)sw.ElapsedMilliseconds);
+        }
+
         for (var attempt = 1; attempt <= MaxAttempts; attempt++)
         {
             attemptsMade = attempt;
@@ -122,9 +136,12 @@ public sealed class NotificationDispatcher : INotificationDispatcher
             }
             catch (InvalidOperationException ex)
             {
-                // A blocked target will not unblock on a retry.
+                // A blocked target will not unblock on a retry. Fixed text: the URL is the channel's
+                // secret, and the guard's reason category is logged with the channel.
+                var refused = EgressRefusedException.FromGuardDenial(ex);
+                _logger.LogWarning("notifications.url_refused channel={Channel} reason={Reason}", channel.Name, refused.Reason);
                 sw.Stop();
-                return new NotificationResult(false, null, ex.Message, attempt, (int)sw.ElapsedMilliseconds);
+                return new NotificationResult(false, null, refused.PublicMessage, attempt, (int)sw.ElapsedMilliseconds);
             }
 
             using var request = new HttpRequestMessage(HttpMethod.Post, url)
@@ -161,6 +178,13 @@ public sealed class NotificationDispatcher : INotificationDispatcher
                 // 4xx other than 429 is the caller's problem, not a transient one.
                 if (code < 500 && code != 429) break;
             }
+            catch (OperationCanceledException ex) when (RedirectRefusedException.FromInterruptedCheck(ex, ct) is not null)
+            {
+                // The webhook answered with a redirect and the per-attempt budget ran out while its
+                // target was being checked. A redirect is final whatever its target, so this is the
+                // same failed delivery as a refused redirect, not a timeout to retry.
+                return RedirectRefused(attempt);
+            }
             catch (OperationCanceledException) when (!ct.IsCancellationRequested)
             {
                 lastError = $"timed out after {Timeout.TotalSeconds:0}s";
@@ -174,7 +198,7 @@ public sealed class NotificationDispatcher : INotificationDispatcher
                     channel.Name, attempt, refused.Reason);
                 sw.Stop();
                 return new NotificationResult(
-                    false, null, EgressRefusedException.FinalMessage, attempt, (int)sw.ElapsedMilliseconds);
+                    false, null, refused.PublicMessage, attempt, (int)sw.ElapsedMilliseconds);
             }
             catch (HttpRequestException ex)
             {
@@ -182,17 +206,7 @@ public sealed class NotificationDispatcher : INotificationDispatcher
             }
             catch (RedirectRefusedException)
             {
-                // The guarded client refuses to follow a redirect, and a redirect will
-                // not go away on a retry. Record it as a failed delivery so the channel's
-                // health and delivery history say so. The message is fixed text: the
-                // Location header belongs to the remote server, and the request URL is
-                // the webhook's secret.
-                _logger.LogWarning(
-                    "notifications.redirect_refused channel={Channel} attempt={Attempt}", channel.Name, attempt);
-                sw.Stop();
-                return new NotificationResult(
-                    false, null, "redirect refused; configure the channel's final webhook URL",
-                    attempt, (int)sw.ElapsedMilliseconds);
+                return RedirectRefused(attempt);
             }
             catch (InvalidOperationException ex)
             {

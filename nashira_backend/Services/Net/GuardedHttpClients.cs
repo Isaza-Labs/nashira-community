@@ -125,6 +125,26 @@ public enum RedirectRefusalReason
 
     /// <summary>The target failed validation: a blocked address, a failed lookup, a non-HTTP scheme or an unparseable URL.</summary>
     TargetNotAllowed,
+
+    /// <summary>
+    /// The request's own time budget ran out while the target was being checked, so the target was
+    /// never examined. Refused like any other redirect: the 3xx is final whatever its target was.
+    /// </summary>
+    TargetNotChecked,
+}
+
+/// <summary>
+/// The redirect handler had a 3xx in hand, and the check of its target was cancelled. It is an
+/// OperationCanceledException on the same token, so a caller whose own token was cancelled sees
+/// ordinary cancellation. A caller that owns a shorter, request-local budget (and whose own token is
+/// still live) turns it into a final <see cref="RedirectRefusedException"/> with
+/// <see cref="RedirectRefusalReason.TargetNotChecked"/> via <see cref="RedirectRefusedException.FromInterruptedCheck"/>,
+/// instead of reporting a timeout that a retry would repeat.
+/// </summary>
+public sealed class RedirectCheckInterruptedException(int statusCode, CancellationToken token)
+    : OperationCanceledException("the request's time budget ran out before the redirect target was checked", token)
+{
+    public int StatusCode { get; } = statusCode;
 }
 
 // A guarded client refused to follow a redirect. It is an InvalidOperationException so existing
@@ -140,6 +160,23 @@ public sealed class RedirectRefusedException(int statusCode, RedirectRefusalReas
     public int StatusCode { get; } = statusCode;
 
     public RedirectRefusalReason Reason { get; } = reason;
+
+    /// <summary>
+    /// The final refusal for a redirect whose target check was cancelled by a request-local budget,
+    /// or null when <paramref name="callerToken"/> (the caller's own token) is cancelled (the caller
+    /// stopped waiting, which stays cancellation) or no interrupted check is in the chain. The inner
+    /// exception chain is followed to a bounded depth: HttpClient wraps a cancellation in
+    /// TaskCanceledException and, for its own timeout, TimeoutException.
+    /// </summary>
+    public static RedirectRefusedException? FromInterruptedCheck(Exception failure, CancellationToken callerToken)
+    {
+        if (callerToken.IsCancellationRequested) return null;
+        var e = failure;
+        for (var depth = 0; e is not null && depth <= MaxSearchDepth; depth++, e = e.InnerException)
+            if (e is RedirectCheckInterruptedException interrupted)
+                return new RedirectRefusedException(interrupted.StatusCode, RedirectRefusalReason.TargetNotChecked);
+        return null;
+    }
 
     /// <summary>The deepest level of an exception graph that is searched (the failure itself is level 0).</summary>
     internal const int MaxSearchDepth = 8;
@@ -305,14 +342,16 @@ internal sealed class RejectRedirectHandler(IUrlGuard guard) : DelegatingHandler
                 {
                     var target = location.IsAbsoluteUri ? location : new Uri(request.RequestUri!, location);
                     // Judged quietly: the target belongs to the remote server, and the guard's own
-                    // logging and error text would repeat its host. Judged under the request's token
-                    // (fix round 3): the lookup is synchronous, and a target whose lookup never
-                    // returns must not hold the caller past its deadline. Cancellation propagates.
+                    // logging and error text would repeat its host. Judged under the request's token:
+                    // the lookup is synchronous, and a target whose lookup never returns must not hold
+                    // the caller past its deadline.
                     allowed = await guard.IsAllowedQuietlyAsync(target.AbsoluteUri, allowPrivate: false, ct);
                 }
                 catch (OperationCanceledException) when (ct.IsCancellationRequested)
                 {
-                    throw;
+                    // Still cancellation (same token), but marked: a 3xx was in hand and its target was
+                    // not checked. A caller whose own token is live turns this into a final refusal.
+                    throw new RedirectCheckInterruptedException(status, ct);
                 }
                 catch (Exception)
                 {
