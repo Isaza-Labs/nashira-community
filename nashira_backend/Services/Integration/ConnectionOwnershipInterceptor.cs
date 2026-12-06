@@ -6,11 +6,22 @@ using nashira_backend.Data.Models;
 namespace nashira_backend.Services.Integration;
 
 // Fills the Hybrid P0 ownership columns on NEW mcp_servers / integrations / ai_api_specs rows.
+// Existing (loaded, Modified, Deleted) rows are never touched here.
 //
-// OwnerUserId is copied from CreatedBy when it is not set: metadata only, nothing reads it, and
-// it keeps new rows consistent with the migration's backfill. Visibility becomes owner_only
-// only when Integrations:Hub is on; with the flag off the entity default ("shared", today's
-// behaviour) stands. Existing rows are never touched here.
+// OwnerUserId: copied from CreatedBy when not set. Metadata only, nothing reads it, and it keeps
+// new rows consistent with the migration's backfill.
+//
+// Visibility (fix round 1):
+//   - Integrations:Hub off: nothing is changed; the entity default "shared" (today's behaviour)
+//     or whatever the code set stands.
+//   - Hub on: the owner_only default applies only when nobody chose a visibility
+//     (VisibilityIsExplicit is false) AND the row has an owner. An explicit choice, "shared"
+//     included, is kept. A row with no owner (a seeded built-in spec, or anything created with
+//     no signed-in user) stays "shared": owner_only with no owner is a row nobody could ever see
+//     or use once P2 enforces visibility.
+//   - Always (fail closed): a new row whose visibility is not a known value, or that is
+//     owner_only with no owner, is refused with an InvalidOperationException before anything is
+//     written. Nothing creates such a row today; the check keeps a later caller from doing so.
 public sealed class ConnectionOwnershipInterceptor : SaveChangesInterceptor
 {
     private readonly bool _hub;
@@ -35,22 +46,19 @@ public sealed class ConnectionOwnershipInterceptor : SaveChangesInterceptor
         if (context is null) return;
         foreach (var entry in context.ChangeTracker.Entries())
         {
-            if (entry.State != EntityState.Added) continue;
-            switch (entry.Entity)
-            {
-                case McpServer m:
-                    m.OwnerUserId ??= m.CreatedBy;
-                    if (_hub) m.Visibility = ConnectionVisibility.OwnerOnly;
-                    break;
-                case Data.Models.Integration i:
-                    i.OwnerUserId ??= i.CreatedBy;
-                    if (_hub) i.Visibility = ConnectionVisibility.OwnerOnly;
-                    break;
-                case AiApiSpec s:
-                    s.OwnerUserId ??= s.CreatedBy;
-                    if (_hub) s.Visibility = ConnectionVisibility.OwnerOnly;
-                    break;
-            }
+            if (entry.State != EntityState.Added || entry.Entity is not IOwnedConnection row) continue;
+
+            row.OwnerUserId ??= row.CreatedBy;
+
+            if (_hub && !row.VisibilityIsExplicit && row.OwnerUserId is not null)
+                row.Visibility = ConnectionVisibility.OwnerOnly;
+
+            if (!ConnectionVisibility.All.Contains(row.Visibility, StringComparer.Ordinal))
+                throw new InvalidOperationException(
+                    $"refusing to create a {entry.Metadata.ClrType.Name} with an unknown visibility");
+            if (row.Visibility == ConnectionVisibility.OwnerOnly && row.OwnerUserId is null)
+                throw new InvalidOperationException(
+                    $"refusing to create an owner_only {entry.Metadata.ClrType.Name} with no owner");
         }
     }
 }

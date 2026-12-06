@@ -1,9 +1,12 @@
-﻿namespace nashira_backend.Data.Models;
+﻿using System.ComponentModel.DataAnnotations.Schema;
+using System.Text.Json.Serialization;
+
+namespace nashira_backend.Data.Models;
 
 // One row = one OpenAPI 3.x YAML spec for a tenant. `Api` is the identifier the
 // agent passes to discover/detail/execute (e.g. "netbox"). Base URL + auth make
 // the spec self-contained so `execute_operation` (Phase 3 Slice B) can call it.
-public class AiApiSpec : BaseModel
+public class AiApiSpec : BaseModel, IOwnedConnection
 {
     public Guid AiApiSpecId { get; set; }
 
@@ -36,8 +39,22 @@ public class AiApiSpec : BaseModel
     // OwnerUserId: the creator; backfilled from CreatedBy, null when that is null.
     public Guid? OwnerUserId { get; set; }
     // ConnectionVisibility.*. "shared" is today's behaviour; new rows get "owner_only"
-    // only when Integrations:Hub is on (ConnectionOwnershipInterceptor).
-    public string Visibility { get; set; } = ConnectionVisibility.Shared;
+    // only when Integrations:Hub is on, the row has an owner, and nobody chose a visibility
+    // (ConnectionOwnershipInterceptor).
+    private string _visibility = ConnectionVisibility.Shared;
+    public string Visibility
+    {
+        get => _visibility;
+        set
+        {
+            _visibility = value;
+            VisibilityIsExplicit = true;
+        }
+    }
+    // True once code assigned Visibility. EF reads and writes the backing field directly, so a
+    // row loaded from the database is not "explicit"; only new (Added) rows are ever looked at.
+    [NotMapped, JsonIgnore]
+    public bool VisibilityIsExplicit { get; private set; }
     // ConnectionTrustState.*.
     public string TrustState { get; set; } = ConnectionTrustState.Custom;
 

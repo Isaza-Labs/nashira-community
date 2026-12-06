@@ -121,48 +121,7 @@ public class PrivateNetworkMigrationReportTests
         Assert.Contains("Integrations:PrivateNetworkMigration", error.Message);
     }
 
-    // ── ownership defaults ─────────────────────────────────────────────────
-
-    [Theory]
-    [InlineData(false, ConnectionVisibility.Shared)]
-    [InlineData(true, ConnectionVisibility.OwnerOnly)]
-    public async Task New_rows_get_their_owner_and_hub_dependent_visibility(bool hub, string visibility)
-    {
-        var creator = Guid.NewGuid();
-        await using var db = NewDb(new ConnectionOwnershipInterceptor(new IntegrationsOptions { Hub = hub }));
-        db.McpServers.Add(new McpServer { McpServerId = Guid.NewGuid(), Name = "m", Url = "https://m.test", CreatedBy = creator, IsActive = true });
-        db.Integrations.Add(new Integration { IntegrationId = Guid.NewGuid(), Name = "i", Slug = "i", Type = "rest", CreatedBy = creator, IsActive = true });
-        db.AiApiSpecs.Add(new AiApiSpec { AiApiSpecId = Guid.NewGuid(), Api = "s", Content = "x", CreatedBy = null, IsActive = true });
-        await db.SaveChangesAsync();
-
-        var m = await db.McpServers.SingleAsync();
-        var i = await db.Integrations.SingleAsync();
-        var s = await db.AiApiSpecs.SingleAsync();
-        Assert.Equal((creator, visibility, ConnectionTrustState.Custom), (m.OwnerUserId!.Value, m.Visibility, m.TrustState));
-        Assert.Equal((creator, visibility), (i.OwnerUserId!.Value, i.Visibility));
-        Assert.Null(s.OwnerUserId);                    // null CreatedBy stays null
-        Assert.Equal(visibility, s.Visibility);
-    }
-
-    [Fact]
-    public async Task Existing_rows_are_never_changed_by_the_interceptor()
-    {
-        var id = Guid.NewGuid();
-        var options = new DbContextOptionsBuilder<AppDbContext>().UseInMemoryDatabase($"pn-existing-{id}");
-        await using (var db = new AppDbContext(options.Options))
-        {
-            db.McpServers.Add(new McpServer { McpServerId = id, Name = "m", Url = "https://m.test", IsActive = true });
-            await db.SaveChangesAsync();
-        }
-        options.AddInterceptors(new ConnectionOwnershipInterceptor(new IntegrationsOptions { Hub = true }));
-        await using (var db = new AppDbContext(options.Options))
-        {
-            var row = await db.McpServers.SingleAsync();
-            row.Name = "renamed";
-            await db.SaveChangesAsync();
-            Assert.Equal(ConnectionVisibility.Shared, (await db.McpServers.AsNoTracking().SingleAsync()).Visibility);
-        }
-    }
+    // Ownership defaults: see ConnectionOwnershipInterceptorTests (fix round 1).
 
     private sealed class ListLogger : ILogger
     {

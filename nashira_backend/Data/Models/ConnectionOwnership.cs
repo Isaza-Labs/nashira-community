@@ -30,3 +30,12 @@ public static class ConnectionTrustState
 
     public static readonly IReadOnlyList<string> All = [Custom, AdminReviewed, VerifiedPinned];
 }
+
+/// <summary>The ownership columns shared by McpServer, Integration and AiApiSpec.</summary>
+public interface IOwnedConnection
+{
+    Guid? CreatedBy { get; }
+    Guid? OwnerUserId { get; set; }
+    string Visibility { get; set; }
+    bool VisibilityIsExplicit { get; }
+}
