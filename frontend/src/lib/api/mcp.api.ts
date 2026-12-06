@@ -250,11 +250,23 @@ export async function deleteMcpServer(id: string): Promise<void> {
 // Begin the OAuth authorization-code flow. The returned URL is where the
 // browser must go to consent; the backend's callback completes the exchange and
 // bounces back to /admin/mcp with ?mcp_authorized= or ?mcp_error=.
+// The caller assigns the result to window.location.href, so only an absolute
+// https URL without user information is returned; anything else is refused here
+// as well as by the backend.
 export async function oauthStartMcpServer(id: string): Promise<string> {
 	const r = await api<{ authorization_url: string }>(`/mcp/servers/${id}/oauth/start`, {
 		method: 'POST'
 	});
-	return r.authorization_url;
+	let url: URL;
+	try {
+		url = new URL(r.authorization_url);
+	} catch {
+		throw new Error('The authorization URL is not a valid https URL.');
+	}
+	if (url.protocol !== 'https:' || url.username !== '' || url.password !== '') {
+		throw new Error('The authorization URL is not a valid https URL.');
+	}
+	return url.href;
 }
 
 export async function syncMcpTools(id: string): Promise<McpSync> {

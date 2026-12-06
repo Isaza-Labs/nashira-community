@@ -77,6 +77,19 @@ public sealed class McpOAuthFlowService : IMcpOAuthFlowService
         if (string.IsNullOrEmpty(meta.AuthorizationEndpoint))
             return new McpOAuthStartResult(null, "no authorization_endpoint found; set it manually.");
 
+        // The browser is sent to this endpoint (AuthorizationEndpointPolicy). Both places it can come
+        // from are checked before anything else happens: the one used now (configured, or discovered
+        // from metadata the server chooses) and a configured one, which the merge below keeps.
+        var endpointRefusal = AuthorizationEndpointPolicy.RefusalReason(meta.AuthorizationEndpoint, out var authorizationEndpoint);
+        if (endpointRefusal is null && !string.IsNullOrEmpty(auth.AuthorizationEndpoint))
+            endpointRefusal = AuthorizationEndpointPolicy.RefusalReason(auth.AuthorizationEndpoint, out _);
+        if (endpointRefusal is not null)
+        {
+            _logger.LogWarning("mcp.oauth.start_authorization_endpoint_refused server={Server} reason={Reason}",
+                server.McpServerId, endpointRefusal);
+            return new McpOAuthStartResult(null, AuthorizationEndpointPolicy.RefusedMessage, AuthorizationEndpointPolicy.RefusedCode);
+        }
+
         // Resolve client_id — Dynamic Client Registration if we have none and the AS offers it.
         if (string.IsNullOrEmpty(auth.ClientId))
         {
@@ -111,7 +124,8 @@ public sealed class McpOAuthFlowService : IMcpOAuthFlowService
         var statePayload = JsonSerializer.Serialize(new { s = mcpServerId, n = nonce });
         var state = _stateProtector.Protect(statePayload, StateTtl);
 
-        var url = BuildAuthorizationUrl(meta.AuthorizationEndpoint!, auth, redirectUri, state, challenge, meta);
+        // Built from the checked URI, so the browser reads what was checked.
+        var url = BuildAuthorizationUrl(authorizationEndpoint!.AbsoluteUri, auth, redirectUri, state, challenge, meta);
         return new McpOAuthStartResult(url, null);
     }
 
