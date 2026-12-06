@@ -25,6 +25,14 @@ public sealed class McpClient : IMcpClient
     private static readonly TimeSpan ConnectionTimeout = TimeSpan.FromSeconds(20);
     private static readonly TimeSpan OperationTimeout = TimeSpan.FromSeconds(60);
 
+    // The end-to-end ceiling for one MCP call: building the connection (including any OAuth
+    // token fetch or refresh), the SDK handshake, the operation itself and reading its result.
+    // ConnectionTimeout and OperationTimeout only bound the handshake and the operation; the
+    // connection step before them ran on the caller's token alone, which on a background path
+    // can be "never". The named HttpClient's own timeout is a further backstop above this
+    // (GuardedHttpClients.McpHttpTimeout).
+    internal static readonly TimeSpan DefaultCallDeadline = TimeSpan.FromSeconds(120);
+
     // The agent path caps tool output centrally for the LLM budget; this is the
     // floor that keeps a runaway server from materialising an unbounded string.
     private const int MaxContentChars = 100_000;
@@ -37,14 +45,25 @@ public sealed class McpClient : IMcpClient
     private readonly IMcpConnectionFactory _factory;
     private readonly IHttpClientFactory _httpFactory;
     private readonly ILoggerFactory _loggerFactory;
+    private readonly TimeSpan _callDeadline;
 
     public McpClient(
         IMcpConnectionFactory factory, IHttpClientFactory httpFactory, ILoggerFactory loggerFactory)
+        : this(factory, httpFactory, loggerFactory, DefaultCallDeadline)
+    {
+    }
+
+    internal McpClient(
+        IMcpConnectionFactory factory, IHttpClientFactory httpFactory, ILoggerFactory loggerFactory,
+        TimeSpan callDeadline)
     {
         _factory = factory;
         _httpFactory = httpFactory;
         _loggerFactory = loggerFactory;
+        _callDeadline = callDeadline;
     }
+
+    internal TimeSpan CallDeadline => _callDeadline;
 
     public Task<IReadOnlyList<McpToolDescriptor>> ListToolsAsync(McpServer server, CancellationToken ct)
         => WithClientAsync(server, async (client, opCt) =>
@@ -72,9 +91,13 @@ public sealed class McpClient : IMcpClient
     private async Task<T> WithClientAsync<T>(
         McpServer server, Func<SdkClient, CancellationToken, Task<T>> op, CancellationToken ct)
     {
-        var conn = await _factory.CreateAsync(server, ct);
+        // One deadline over the whole call, started before the connection is built.
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        deadline.CancelAfter(_callDeadline);
 
-        using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        var conn = await _factory.CreateAsync(server, deadline.Token);
+
+        using var cts = CancellationTokenSource.CreateLinkedTokenSource(deadline.Token);
         cts.CancelAfter(OperationTimeout);
 
         var httpClient = _httpFactory.CreateClient(McpHttpClients.For(conn.TlsSkipVerify, conn.AllowPrivateNetwork));
