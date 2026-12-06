@@ -182,10 +182,11 @@ public sealed class McpOAuthFlowService : IMcpOAuthFlowService
             CallerCancellation.Throw(ex, ct);
             throw;
         }
-        catch (Exception ex) when (EgressRefusedException.Find(ex) is { } refused)
+        catch (Exception ex) when (EgressRefusedException.FindIncludingRedirectSearch(ex) is { } refused)
         {
             // The egress policy refused the metadata or token endpoint. Re-authorizing cannot fix
-            // that, so the server is not marked needs_authorization; the outcome is its own code.
+            // that, so the server is not marked needs_authorization; the outcome is its own code. An
+            // exchange failure that could not be inspected in full is final the same way.
             _logger.LogWarning("mcp.oauth.callback_egress_refused server={Server} reason={Reason}", server.McpServerId, refused.Reason);
             return FrontendUrl("error", EgressRefusedException.Code);
         }

@@ -181,6 +181,16 @@ public sealed class EgressRefusedException(string reason)
     /// </summary>
     public static EgressRefusedException? FindConclusive(Exception? error) => Search(error, out _);
 
+    /// <summary>
+    /// <see cref="Find"/>, and also the incomplete-inspection refusal when a redirect search of the same
+    /// graph could not finish. For the callers that store or return a failure's text when no refusal is
+    /// found (MCP sync and health, the OAuth callback): with the shared walk the egress search already
+    /// says "incomplete" first, and this keeps those callers on fixed text even if it ever did not.
+    /// </summary>
+    public static EgressRefusedException? FindIncludingRedirectSearch(Exception? error) =>
+        Find(error)
+        ?? (RedirectRefusedException.Search(error).IsIncomplete ? new EgressRefusedException(IncompleteReason) : null);
+
     private static EgressRefusedException? Search(Exception? error, out bool incomplete)
     {
         var outcome = ExceptionGraph.Search(error, static e => e is EgressRefusedException, out var found);

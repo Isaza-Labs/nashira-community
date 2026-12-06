@@ -55,11 +55,12 @@ public sealed class McpServerService : IMcpServerService
             CallerCancellation.Throw(ex, ct);
             throw;
         }
-        catch (Exception ex) when (EgressRefusedException.Find(ex) is { } refused)
+        catch (Exception ex) when (EgressRefusedException.FindIncludingRedirectSearch(ex) is { } refused)
         {
             // The egress policy refused the server's (or its token endpoint's) address: final, stored
             // and returned as fixed text with the egress code. The transport exception around the
-            // refusal names host:port, so its message is not kept.
+            // refusal names host:port, so its message is not kept. A failure whose exception graph could
+            // not be searched in full is treated the same way (inspection_incomplete).
             _logger.LogWarning("mcp.sync.egress_refused server={Server} reason={Reason}", server.McpServerId, refused.Reason);
             await MarkAsync(server, IntegrationEntity.StatusUnreachable, refused.PublicMessage, ct);
             throw new ValidationException($"could not list tools on '{server.Name}': {refused.PublicMessage}", EgressRefusedException.Code);
@@ -178,7 +179,7 @@ public sealed class McpServerService : IMcpServerService
             CallerCancellation.Throw(ex, ct);
             throw;
         }
-        catch (Exception ex) when (EgressRefusedException.Find(ex) is { } refused)
+        catch (Exception ex) when (EgressRefusedException.FindIncludingRedirectSearch(ex) is { } refused)
         {
             // As in SyncToolsAsync: fixed text, never the wrapper's host:port.
             sw.Stop();
