@@ -371,6 +371,22 @@ public class EgressRefusalHandlingAndPolicySelectionTests
         Assert.Equal(EgressRefusedException.IncompleteReason, EgressRefusedException.Find(many)?.Reason);
     }
 
+    // The MCP handlers keep their existing answer for a graph that cannot be inspected
+    // (failure_unclassified, also final); FindConclusive gives them only a refusal that is really there.
+    [Fact]
+    public void Find_conclusive_returns_only_a_refusal_present_in_the_graph()
+    {
+        var wide = new AggregateException(Enumerable.Range(0, 1000).Select(i => new IOException($"e{i}")));
+        Assert.Null(EgressRefusedException.FindConclusive(wide));
+        Assert.Equal(EgressRefusedException.IncompleteReason, EgressRefusedException.Find(wide)?.Reason);
+
+        var real = new EgressRefusedException("loopback");
+        Assert.Same(real, EgressRefusedException.FindConclusive(new HttpRequestException("x", real)));
+        // A refusal raised elsewhere with the incomplete reason, found intact, is still a real refusal.
+        var propagated = new EgressRefusedException(EgressRefusedException.IncompleteReason);
+        Assert.Same(propagated, EgressRefusedException.FindConclusive(new HttpRequestException("x", propagated)));
+    }
+
     // A caller sees an incomplete search as a final refusal: one attempt, egress_refused, not retryable.
     [Fact]
     public async Task A_caller_treats_an_incomplete_search_as_final()

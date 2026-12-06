@@ -637,9 +637,10 @@ public sealed class McpCallSnippetHandler : ISnippetHandler
         {
             return SnippetResult.Fail(ex.Message, "catalog_error");
         }
-        catch (Exception ex) when (EgressRefusedException.Find(ex) is not null)
+        catch (Exception ex) when (EgressRefusedException.FindConclusive(ex) is not null)
         {
             // The pinned transport refused the MCP server's address: final, like a refused redirect.
+            // (A graph too large to inspect goes to the failure_unclassified branch below, also final.)
             return SnippetResult.Fail($"MCP call failed: {EgressRefusedException.FinalMessage}", EgressRefusedException.Code);
         }
         catch (Exception ex)

@@ -122,6 +122,21 @@ public sealed class EgressRefusedException(string reason)
     /// </summary>
     public static EgressRefusedException? Find(Exception? error)
     {
+        var found = Search(error, out var incomplete);
+        return found ?? (incomplete ? new EgressRefusedException(IncompleteReason) : null);
+    }
+
+    /// <summary>
+    /// The refusal actually present in the graph, or null, including when the search was stopped by a
+    /// limit. For the callers that already have their own final answer for an exception graph that
+    /// could not be inspected in full (the MCP handlers report it as failure_unclassified, with the
+    /// detail withheld): they keep that answer.
+    /// </summary>
+    public static EgressRefusedException? FindConclusive(Exception? error) => Search(error, out _);
+
+    private static EgressRefusedException? Search(Exception? error, out bool incomplete)
+    {
+        incomplete = false;
         if (error is null) return null;
         var queue = new Queue<(Exception Node, int Depth)>();
         var seen = new HashSet<Exception>(ReferenceEqualityComparer.Instance);
@@ -131,7 +146,7 @@ public sealed class EgressRefusedException(string reason)
         {
             var (node, depth) = queue.Dequeue();
             if (!seen.Add(node)) continue;
-            if (seen.Count > MaxSearchNodes) return Incomplete();
+            if (seen.Count > MaxSearchNodes) { incomplete = true; return null; }
             if (node is EgressRefusedException refused) return refused;
 
             IReadOnlyList<Exception> children = node switch
@@ -141,17 +156,15 @@ public sealed class EgressRefusedException(string reason)
                 _ => [],
             };
             if (children.Count == 0) continue;
-            if (depth + 1 > MaxSearchDepth) return Incomplete();
+            if (depth + 1 > MaxSearchDepth) { incomplete = true; return null; }
             foreach (var child in children)
             {
-                if (++links > MaxSearchLinks) return Incomplete();
+                if (++links > MaxSearchLinks) { incomplete = true; return null; }
                 queue.Enqueue((child, depth + 1));
             }
         }
         return null;
     }
-
-    private static EgressRefusedException Incomplete() => new(IncompleteReason);
 }
 
 public sealed class PinnedConnector

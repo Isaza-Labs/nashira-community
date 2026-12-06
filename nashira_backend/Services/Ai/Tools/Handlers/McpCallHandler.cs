@@ -84,7 +84,7 @@ public sealed class McpCallHandler : IToolHandler
             // problem to fix, so they come back as a message rather than a 500.
             return Err(ex.Message);
         }
-        catch (Exception ex) when (EgressRefusedException.Find(ex) is { } egress)
+        catch (Exception ex) when (EgressRefusedException.FindConclusive(ex) is { } egress)
         {
             // Final: the egress policy refused the server's address; calling again would be refused again.
             _logger.LogWarning(
