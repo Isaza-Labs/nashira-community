@@ -240,7 +240,7 @@ public sealed class PinnedConnector
         // to look at, it refuses (fail closed).
         if (_policy.SelfScheme is { } scheme
             && !string.Equals(context.InitialRequestMessage?.RequestUri?.Scheme, scheme, StringComparison.OrdinalIgnoreCase))
-            throw Refuse("not_self_endpoint", EgressPolicy.NormalizeHost(context.DnsEndPoint.Host));
+            throw Refuse("not_self_endpoint");
         return ConnectAsync(context.DnsEndPoint.Host, context.DnsEndPoint.Port, ct);
     }
 
@@ -250,7 +250,7 @@ public sealed class PinnedConnector
 
         if (_policy.SelfEndpoint is { } self
             && !(string.Equals(name, self.Host, StringComparison.OrdinalIgnoreCase) && port == self.Port))
-            throw Refuse("not_self_endpoint", name);
+            throw Refuse("not_self_endpoint");
 
         IPAddress[] answers;
         if (IPAddress.TryParse(name, out var literal))
@@ -269,11 +269,11 @@ public sealed class PinnedConnector
             }
             catch (Exception)
             {
-                throw Refuse("dns_resolution_failed", name);
+                throw Refuse(EgressRefusedException.DnsResolutionFailedReason);
             }
         }
 
-        if (answers is null || answers.Length == 0) throw Refuse("dns_no_answer", name);
+        if (answers is null || answers.Length == 0) throw Refuse(EgressRefusedException.DnsNoAnswerReason);
 
         // Judge every answer before connecting to any: one refused answer refuses the whole set,
         // the same rule UrlGuard applies, so the two checks cannot disagree about a mixed answer.
@@ -283,7 +283,7 @@ public sealed class PinnedConnector
             {
                 var reason = EgressAddressPolicy.DenyReason(
                     address, _policy.AllowPrivate, out _, allowLoopback: _policy.SelfEndpoint is not null);
-                if (reason is not null) throw Refuse(reason, name);
+                if (reason is not null) throw Refuse(reason);
             }
         }
 
@@ -307,7 +307,7 @@ public sealed class PinnedConnector
         throw last ?? new IOException("connection failed");
     }
 
-    private EgressRefusedException Refuse(string reason, string host)
+    private EgressRefusedException Refuse(string reason)
     {
         // The reason category and the policy only: the host is the request's, and logging it here
         // would record every name a refused caller tried.

@@ -313,10 +313,11 @@ public sealed class RestOperationExecutor : IRestOperationExecutor
         }
         catch (RedirectRefusedException ex)
         {
-            // A redirect will not go away on a retry; say what to change instead.
+            // A redirect will not go away on a retry; say what to change instead. Logged with the
+            // operation id and the refusal's fields only.
             _logger.LogWarning(
-                "rest.executor.redirect_refused operation_id={OperationId} host={Host} status={Status} reason={Reason}",
-                operationId, host, ex.StatusCode, ex.Reason);
+                "rest.executor.redirect_refused operation_id={OperationId} status={Status} reason={Reason}",
+                operationId, ex.StatusCode, ex.Reason);
             return Fail($"{ex.Message} (the server answered HTTP {ex.StatusCode})", RedirectRefusedException.Code);
         }
         catch (HttpRequestException ex) when (EgressRefusedException.Find(ex) is { } refused)
