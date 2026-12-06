@@ -1,143 +1,169 @@
 using System.Net;
-using System.Net.Sockets;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.Logging.Abstractions;
 using nashira_backend.Services.Net;
 
 namespace nashira_backend.Tests.Security.Integrations;
 
-// The embedded-IPv4 rule, tested over the whole matrix:
-//   prefix   {64:ff9b::/96, 64:ff9b:1::/48, ::ffff:0:0/96 (mapped), ::ffff:0:0:0/96 (translated)}
-// x layout   {/96, /64, /56, /48}           (the RFC 6052 byte positions of the IPv4 address)
-// x embedded {8.8.8.8, 10.0.0.1, 100.64.0.1, 169.254.169.254, 100.100.100.200, 127.0.0.1, 0.0.0.0}
-// x tail     {zero, non-zero}               (the bytes after the IPv4 address, where the layout has any)
-// x u-octet  {zero, non-zero}               (byte 8, for the layouts that have one: /48, /56, /64)
+// The embedded-IPv4 rule, tested over the whole matrix
+//   prefix       {64:ff9b::/96, 64:ff9b:1::/48, ::ffff:0:0/96 (mapped), ::ffff:0:0:0/96 (translated)}
+// x layout       {/96, /64, /56, /48}   (where the IPv4 address is written)
+// x embedded     every always-denied range, 0.0.0.0/8, every RFC 1918 range, CGNAT, and public addresses
+// x tail         {zero, non-zero}       (the bytes after the IPv4 address, where the layout has any)
+// x u-octet      {zero, non-zero}       (bits 64-71, for the layouts that have one)
+// x operator     {zero, public-looking} (the local-use prefix bits the layout leaves free)
 // x allowPrivate {false, true}
 // through EgressAddressPolicy.DenyReason, UrlGuard.EnsureSafe and the pinned connector.
 //
-// The rule (EgressAddressPolicy): mapped, translated and well-known-prefix addresses are judged by
-// their last four bytes. A local-use address is judged by the IPv4 address read at every one of the
-// four positions, whatever the suffix bits; readings in 0.0.0.0/8 are skipped (never a
-// destination); an address with no other reading, or with a non-zero u-octet, is refused. Any
-// other address in ::/8 is reserved and refused.
-//
-// The expected outcome of each generated row comes from Reference below, which implements that rule
-// from this description with its own IPv4 range table, not from EgressAddressPolicy. Two further
-// tests state the properties directly: a denied embedded address is refused whatever the other bits
-// are (safety), and well-formed embeddings of allowed addresses pass at every position (liveness).
+// The expected outcome is derived from the REQUIREMENT, not from the production code:
+// - an address in 64:ff9b:1::/48 is refused if ANY reading a translator could extract is in a
+//   denied range (0.0.0.0/8 included), or if its u-octet is not zero; otherwise it is allowed;
+// - an address that is exactly mapped, translated or well-known-prefix is judged by its last 32 bits;
+// - anything else in ::/8 is refused.
+// The readings are computed from the RFC 6052 definition (the 32 bits after a prefix of length L,
+// skipping bits 64-71), bit by bit; the addresses are built from the RFC's byte-position figure. The
+// denied ranges are listed here, separately from the production policy.
 public class Nat64EmbeddingMatrixTests
 {
-    private enum Prefix { WellKnown, LocalUse, Mapped, Translated }
+    public enum Prefix { WellKnown, LocalUse, Mapped, Translated }
 
-    private static readonly int[][] Layouts = [[12, 13, 14, 15], [9, 10, 11, 12], [7, 9, 10, 11], [6, 7, 9, 10]];
-    private static readonly string[] LayoutNames = ["/96", "/64", "/56", "/48"];
-
-    private static readonly (string Name, byte[] Bytes)[] Embedded =
+    // RFC 6052 section 2.2, figure 1: byte positions of the IPv4 address for each prefix length.
+    private static readonly (string Name, int[] Bytes)[] Layouts =
     [
-        ("public 8.8.8.8", [8, 8, 8, 8]),
-        ("private 10.0.0.1", [10, 0, 0, 1]),
-        ("cgnat 100.64.0.1", [100, 64, 0, 1]),
-        ("metadata 169.254.169.254", [169, 254, 169, 254]),
-        ("cgnat metadata 100.100.100.200", [100, 100, 100, 200]),
-        ("loopback 127.0.0.1", [127, 0, 0, 1]),
-        ("zero 0.0.0.0", [0, 0, 0, 0]),
+        ("/96", [12, 13, 14, 15]),
+        ("/64", [9, 10, 11, 12]),
+        ("/56", [7, 9, 10, 11]),
+        ("/48", [6, 7, 9, 10]),
     ];
 
-    // ── the independent reference ───────────────────────────────────────────
+    private static readonly string[] Embedded =
+    [
+        // public
+        "8.8.8.8", "1.2.3.4", "93.184.216.34",
+        // 0.0.0.0/8
+        "0.0.0.0", "0.0.0.1", "0.1.2.3",
+        // always denied
+        "127.0.0.1", "169.254.169.254", "169.254.0.1", "100.100.100.200", "224.0.0.1", "239.255.255.250",
+        "240.0.0.1", "255.255.255.255", "198.18.0.1", "198.19.255.254", "192.0.0.1", "192.88.99.1",
+        // private (RFC 1918 and CGNAT)
+        "10.0.0.1", "10.255.255.254", "172.16.0.1", "172.31.255.254", "192.168.1.1", "100.64.0.1", "100.127.255.254",
+    ];
 
-    private static uint V4(byte[] a) => (uint)(a[0] << 24 | a[1] << 16 | a[2] << 8 | a[3]);
+    // ── the requirement ─────────────────────────────────────────────────────
 
-    private static bool InCidr(uint x, string net, int bits)
+    private static readonly (string Net, int Bits)[] AlwaysDenied =
+    [
+        ("0.0.0.0", 8), ("127.0.0.0", 8), ("169.254.0.0", 16), ("224.0.0.0", 4), ("240.0.0.0", 4),
+        ("100.100.100.200", 32), ("198.18.0.0", 15), ("192.0.0.0", 24), ("192.88.99.0", 24),
+    ];
+
+    private static readonly (string Net, int Bits)[] Private =
+    [
+        ("10.0.0.0", 8), ("172.16.0.0", 12), ("192.168.0.0", 16), ("100.64.0.0", 10),
+    ];
+
+    private static bool In(uint v4, (string Net, int Bits) range)
     {
-        var n = V4(IPAddress.Parse(net).GetAddressBytes());
-        var mask = bits == 0 ? 0u : uint.MaxValue << (32 - bits);
-        return (x & mask) == (n & mask);
+        var b = IPAddress.Parse(range.Net).GetAddressBytes();
+        var net = (uint)(b[0] << 24 | b[1] << 16 | b[2] << 8 | b[3]);
+        var mask = range.Bits == 0 ? 0u : uint.MaxValue << (32 - range.Bits);
+        return (v4 & mask) == (net & mask);
     }
 
-    private static bool V4Denied(byte[] a, bool allowPrivate)
-    {
-        var x = V4(a);
-        string[] always =
-        [
-            "0.0.0.0/8", "127.0.0.0/8", "169.254.0.0/16", "224.0.0.0/4", "240.0.0.0/4", "100.100.100.200/32",
-            "198.18.0.0/15", "192.0.0.0/24", "192.88.99.0/24",
-        ];
-        string[] privateRanges = ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "100.64.0.0/10"];
-        bool Any(string[] cidrs) => cidrs.Any(c => InCidr(x, c.Split('/')[0], int.Parse(c.Split('/')[1])));
-        return Any(always) || (!allowPrivate && Any(privateRanges));
-    }
+    private static bool Denied(uint v4, bool allowPrivate) =>
+        AlwaysDenied.Any(r => In(v4, r)) || (!allowPrivate && Private.Any(r => In(v4, r)));
 
-    private static bool Reference(byte[] b, bool allowPrivate)
-    {
-        byte[] Last4() => b[12..16];
-        bool Zero(int from, int to) => b[from..to].All(x => x == 0);
+    private static bool Bit(byte[] address, int i) => (address[i / 8] >> (7 - i % 8) & 1) == 1;
 
-        if (b[0] == 0x00 && b[1] == 0x64 && b[2] == 0xff && b[3] == 0x9b && b[4] == 0x00 && b[5] == 0x01)
+    // RFC 6052: the 32 bits that follow a prefix of length L, skipping bits 64-71.
+    private static uint ReadingAt(byte[] address, int prefixLength)
+    {
+        uint v = 0;
+        var taken = 0;
+        for (var i = prefixLength; taken < 32; i++)
         {
-            if (b[8] != 0) return true;
-            var readings = Layouts.Select(p => p.Select(i => b[i]).ToArray()).Where(r => r[0] != 0).ToList();
-            return readings.Count == 0 || readings.Any(r => V4Denied(r, allowPrivate));
+            if (i is >= 64 and < 72) continue;
+            v = v << 1 | (Bit(address, i) ? 1u : 0u);
+            taken++;
         }
-        if (Zero(0, 10) && b[10] == 0xff && b[11] == 0xff) return V4Denied(Last4(), allowPrivate);
-        if (Zero(0, 8) && b[8] == 0xff && b[9] == 0xff && b[10] == 0 && b[11] == 0) return V4Denied(Last4(), allowPrivate);
-        if (b[0] == 0x00 && b[1] == 0x64 && b[2] == 0xff && b[3] == 0x9b && Zero(4, 12)) return V4Denied(Last4(), allowPrivate);
-        return b[0] == 0; // the rest of ::/8: reserved, compatible, loopback, unspecified
+        return v;
+    }
+
+    private static bool Expected(byte[] a, bool allowPrivate)
+    {
+        bool Bytes(int from, params byte[] expected) => expected.Select((x, k) => a[from + k] == x).All(t => t);
+        bool Zero(int from, int to) => Enumerable.Range(from, to - from).All(k => a[k] == 0);
+        uint Last32() => ReadingAt(a, 96);
+
+        if (Bytes(0, 0x00, 0x64, 0xff, 0x9b, 0x00, 0x01))
+            return a[8] != 0 || new[] { 48, 56, 64, 96 }.Any(l => Denied(ReadingAt(a, l), allowPrivate));
+        if (Zero(0, 10) && Bytes(10, 0xff, 0xff)) return Denied(Last32(), allowPrivate);                      // mapped
+        if (Zero(0, 8) && Bytes(8, 0xff, 0xff, 0x00, 0x00)) return Denied(Last32(), allowPrivate);            // translated
+        if (Bytes(0, 0x00, 0x64, 0xff, 0x9b) && Zero(4, 12)) return Denied(Last32(), allowPrivate);           // well-known
+        return a[0] == 0; // the rest of ::/8
     }
 
     // ── the generated matrix ────────────────────────────────────────────────
 
-    private static byte[] Build(Prefix prefix, int layout, byte[] v4, bool tailNonZero, bool uNonZero)
+    private static readonly byte[] PublicOperatorBits = [0x5d, 0xb8, 0x00, 0xd8, 0x22, 0x01]; // bytes 6..11, u-octet zero
+
+    private static byte[] Build(Prefix prefix, int layout, string v4, bool tailNonZero, bool uNonZero, bool publicOperator)
     {
-        var b = new byte[16];
+        var a = new byte[16];
         switch (prefix)
         {
-            case Prefix.WellKnown: b[1] = 0x64; b[2] = 0xff; b[3] = 0x9b; break;
-            case Prefix.LocalUse: b[1] = 0x64; b[2] = 0xff; b[3] = 0x9b; b[5] = 0x01; break;
-            case Prefix.Mapped: b[10] = 0xff; b[11] = 0xff; break;
-            case Prefix.Translated: b[8] = 0xff; b[9] = 0xff; break;
+            case Prefix.WellKnown: a[1] = 0x64; a[2] = 0xff; a[3] = 0x9b; break;
+            case Prefix.LocalUse: a[1] = 0x64; a[2] = 0xff; a[3] = 0x9b; a[5] = 0x01; break;
+            case Prefix.Mapped: a[10] = 0xff; a[11] = 0xff; break;
+            case Prefix.Translated: a[8] = 0xff; a[9] = 0xff; break;
         }
-        var positions = Layouts[layout];
-        for (var i = 0; i < 4; i++) b[positions[i]] = v4[i];
+        if (publicOperator) PublicOperatorBits.CopyTo(a, 6);
+        var positions = Layouts[layout].Bytes;
+        var bytes = IPAddress.Parse(v4).GetAddressBytes();
+        for (var i = 0; i < 4; i++) a[positions[i]] = bytes[i];
         if (layout != 0)
         {
-            // The tail is every byte after the IPv4 address; the u-octet is byte 8.
-            for (var i = positions[3] + 1; i < 16; i++) b[i] = tailNonZero ? (byte)0x11 : (byte)0;
-            b[8] = uNonZero ? (byte)0x5a : (byte)0;
+            for (var i = positions[3] + 1; i < 16; i++) a[i] = tailNonZero ? (byte)0x11 : (byte)0;
+            a[8] = uNonZero ? (byte)0x5a : (byte)0;
         }
-        return b;
+        return a;
     }
 
-    private static IEnumerable<(string Label, byte[] Bytes)> Matrix()
+    private static IEnumerable<(string Label, byte[] Bytes)> Matrix(Prefix prefix)
     {
         var seen = new HashSet<string>();
-        foreach (var prefix in Enum.GetValues<Prefix>())
-            for (var layout = 0; layout < Layouts.Length; layout++)
-                foreach (var (name, v4) in Embedded)
-                    foreach (var tail in layout == 0 ? new[] { false } : new[] { false, true })
-                        foreach (var u in layout == 0 ? new[] { false } : new[] { false, true })
+        for (var layout = 0; layout < Layouts.Length; layout++)
+            foreach (var v4 in Embedded)
+                foreach (var tail in layout == 0 ? new[] { false } : new[] { false, true })
+                    foreach (var u in layout == 0 ? new[] { false } : new[] { false, true })
+                        foreach (var op in prefix == Prefix.LocalUse ? new[] { false, true } : new[] { false })
                         {
-                            var bytes = Build(prefix, layout, v4, tail, u);
-                            if (!seen.Add(Convert.ToHexString(bytes))) continue;
-                            yield return ($"{prefix} {LayoutNames[layout]} {name} tail={(tail ? "nonzero" : "zero")} u={(u ? "nonzero" : "zero")}", bytes);
+                            var a = Build(prefix, layout, v4, tail, u, op);
+                            if (seen.Add(Convert.ToHexString(a)))
+                                yield return ($"{prefix} {Layouts[layout].Name} {v4} tail={(tail ? 1 : 0)} u={(u ? 1 : 0)} op={(op ? 1 : 0)}", a);
                         }
     }
 
-    public static TheoryData<string, string, bool, bool> MatrixRows()
-    {
-        var rows = new TheoryData<string, string, bool, bool>();
-        foreach (var (label, bytes) in Matrix())
-            foreach (var allowPrivate in new[] { false, true })
-                rows.Add(label, new IPAddress(bytes).ToString(), allowPrivate, Reference(bytes, allowPrivate));
-        return rows;
-    }
+    private static readonly UrlGuard Guard = new(new ConfigurationBuilder().Build(), NullLogger<UrlGuard>.Instance);
 
     [Theory]
-    [MemberData(nameof(MatrixRows))]
-    public async Task Every_matrix_row_is_judged_the_same_by_the_policy_the_guard_and_the_connector(
-        string label, string address, bool allowPrivate, bool expectedDenied)
+    [InlineData(Prefix.LocalUse)]
+    [InlineData(Prefix.WellKnown)]
+    [InlineData(Prefix.Mapped)]
+    [InlineData(Prefix.Translated)]
+    public async Task Every_matrix_address_is_judged_as_the_requirement_says_by_the_policy_the_guard_and_the_connector(Prefix prefix)
     {
-        _ = label;
-        await AssertOutcome(IPAddress.Parse(address), allowPrivate, expectedDenied);
+        var failures = new List<string>();
+        var rows = 0;
+        foreach (var (label, bytes) in Matrix(prefix))
+            foreach (var allowPrivate in new[] { false, true })
+            {
+                rows++;
+                var problem = await Check(new IPAddress(bytes), allowPrivate, Expected(bytes, allowPrivate));
+                if (problem is not null) failures.Add($"{label} allowPrivate={allowPrivate}: {problem}");
+            }
+        Assert.True(rows > 100, $"only {rows} rows");
+        Assert.Empty(failures);
     }
 
     // ── literal rows ────────────────────────────────────────────────────────
@@ -145,27 +171,30 @@ public class Nat64EmbeddingMatrixTests
     public static TheoryData<string, bool, bool, string> LiteralRows => new()
     {
         // address, allowPrivate, expectedDenied, why
-        { "64:ff9b:1:a9fe:a9:fe01:808:808", false, true, "metadata at /48 behind a non-zero suffix, public at /96" },
-        { "64:ff9b:1:a9fe:a9:fe01:808:808", true, true, "the same, allowPrivate does not open metadata" },
-        { "64:ff9b:1:a9:fe:a9fe:808:808", false, true, "metadata at /56 behind a non-zero suffix" },
-        { "64:ff9b:1:a9:fe:a9fe:808:808", true, true, "the same" },
+        { "64:ff9b:1::100:0", true, true, "/64 reading 0.0.0.1 (the /96 reading 1.0.0.0 is public)" },
+        { "64:ff9b:1:808::111:1111", true, true, "/64 reading 0.0.0.1 behind a non-zero suffix" },
+        { "64:ff9b:1:800::808:808", true, true, "/56 reading 0.0.0.0 behind a non-zero tail" },
+        { "64:ff9b:1:808:8:808:0:1", true, true, "/96 reading 0.0.0.1 beside public readings" },
+        { "64:ff9b:1:808:8:808::", true, true, "/96 reading 0.0.0.0 beside public readings" },
+        { "64:ff9b:1:a9fe:a9:fe01:808:808", true, true, "metadata at /48 behind a non-zero suffix, public at /96" },
+        { "64:ff9b:1:a9:fe:a9fe:808:808", true, true, "metadata at /56 behind a non-zero suffix" },
         { "64:ff9b:1:0:a9:fea9:fe01:808", true, true, "metadata at /64 behind a non-zero suffix" },
-        { "64:ff9b:1:a00:0:100::", false, true, "10.0.0.1 at /48: private" },
-        { "64:ff9b:1:a00:0:100::", true, false, "10.0.0.1 at /48 with allowPrivate: the 0.0.0.0/8 readings at /56, /64, /96 are padding" },
-        { "64:ff9b:1:a:0:1::", false, true, "10.0.0.1 at /56: private" },
-        { "64:ff9b:1:a:0:1::", true, false, "10.0.0.1 at /56 with allowPrivate" },
-        { "64:ff9b:1:808:8:800::", false, false, "8.8.8.8 at /48 (other readings 8.8.8.0, 8.8.0.0, 0.0.0.0)" },
-        { "64:ff9b:1:8:8:808::", false, false, "8.8.8.8 at /56" },
-        { "64:ff9b:1:0:8:808:800::", false, false, "8.8.8.8 at /64 (the /96 reading is 8.0.0.0)" },
-        { "64:ff9b:1::808:808", false, false, "8.8.8.8 at /96 with a zero operator prefix" },
-        { "64:ff9b:1::", true, true, "no destination: every reading is 0.0.0.0" },
-        { "64:ff9b:1:0:5a00::808:808", true, true, "non-zero u-octet" },
-        { "64:ff9b:1:80a:0:100::", false, true, "over-refusal: 8.10.0.1 at /48 reads 10.0.1.0 at /56" },
-        { "64:ff9b:1:80a:0:100::", true, false, "the same with allowPrivate" },
+        { "64:ff9b:1::a9fe:a9fe", true, true, "metadata at /96" },
+        { "64:ff9b:1:a00:0:100::", true, true, "10.0.0.1 at /48: refused, its /96 reading is 0.0.0.0" },
+        { "64:ff9b:1:a:0:1::", true, true, "10.0.0.1 at /56: refused, its /48 reading is 0.10.0.0" },
+        { "64:ff9b:1:808:8:800::", false, true, "8.8.8.8 at /48 with zero padding: refused (over-refusal by design)" },
+        { "64:ff9b:1::808:808", false, true, "8.8.8.8 at /96 with a zero operator prefix: refused, its /48 reading is 0.0.0.0" },
+        { "64:ff9b:1:5db8:d8:2201:808:808", false, false, "8.8.8.8 at /96 with an operator prefix whose readings are all public" },
+        { "64:ff9b:1:5db8:d8:2201:a00:1", false, true, "10.0.0.1 at /96, public operator prefix, without allowPrivate" },
+        { "64:ff9b:1:5db8:d8:2201:a00:1", true, false, "the same with allowPrivate" },
+        { "64:ff9b:1::", true, true, "every reading is 0.0.0.0" },
+        { "64:ff9b:1:5db8:5a00:2201:808:808", true, true, "non-zero u-octet" },
         { "64:ff9b:0:a9fe:a9:fe00::", true, true, "well-known prefix with the address at /48: reserved" },
         { "64:ff9b::a9fe:a9fe", true, true, "well-known prefix, metadata" },
+        { "64:ff9b::1", true, true, "well-known prefix, 0.0.0.1" },
         { "64:ff9b::808:808", false, false, "well-known prefix, public" },
-        { "::ffff:0:a9fe:a9fe", true, true, "translated, metadata" },
+        { "::ffff:0.0.0.1", true, true, "mapped, 0.0.0.1" },
+        { "::ffff:0:0:1", true, true, "translated, 0.0.0.1" },
         { "::ffff:0:808:808", false, false, "translated, public" },
         { "::ffff:0:a00:1", false, true, "translated, private" },
         { "::ffff:0:a00:1", true, false, "translated, private with allowPrivate" },
@@ -176,77 +205,34 @@ public class Nat64EmbeddingMatrixTests
     [MemberData(nameof(LiteralRows))]
     public async Task Literal_rows(string address, bool allowPrivate, bool expectedDenied, string why)
     {
-        _ = why;
-        Assert.Equal(expectedDenied, Reference(IPAddress.Parse(address).GetAddressBytes(), allowPrivate));
-        await AssertOutcome(IPAddress.Parse(address), allowPrivate, expectedDenied);
+        Assert.True(expectedDenied == Expected(IPAddress.Parse(address).GetAddressBytes(), allowPrivate),
+            $"the literal row disagrees with the requirement: {why}");
+        var problem = await Check(IPAddress.Parse(address), allowPrivate, expectedDenied);
+        Assert.True(problem is null, $"{address} ({why}): {problem}");
     }
 
-    // ── the properties, stated directly ─────────────────────────────────────
-
-    // Safety: whatever the tail and u-octet bits, an embedded address that is denied (and is a
-    // destination at all, so not in 0.0.0.0/8) is refused, in every prefix and at every layout.
+    // The bit-level reading agrees with the RFC's byte figure on a known example, so the oracle is
+    // checked against something other than itself.
     [Fact]
-    public void A_denied_embedded_address_is_refused_whatever_the_other_bits_are()
+    public void The_rfc_reading_matches_the_rfc_figure()
     {
-        var failures = new List<string>();
-        foreach (var prefix in Enum.GetValues<Prefix>())
-            for (var layout = 0; layout < Layouts.Length; layout++)
-                foreach (var (name, v4) in Embedded.Where(e => e.Bytes[0] != 0))
-                    foreach (var allowPrivate in new[] { false, true })
-                    {
-                        if (!V4Denied(v4, allowPrivate)) continue;
-                        foreach (var tail in new[] { false, true })
-                            foreach (var u in new[] { false, true })
-                            {
-                                var address = new IPAddress(Build(prefix, layout, v4, tail, u));
-                                if (EgressAddressPolicy.DenyReason(address, allowPrivate, out _) is null)
-                                    failures.Add($"{address} ({prefix} {LayoutNames[layout]} {name} tail={tail} u={u} allowPrivate={allowPrivate})");
-                            }
-                    }
-        Assert.Empty(failures);
-    }
-
-    // Liveness: a well-formed embedding (zero tail, zero u-octet) of an address the policy allows
-    // is allowed: every local-use position for 8.8.8.8, and 10.0.0.1 and 100.64.0.1 with
-    // allowPrivate; and the /96 forms of the other prefixes.
-    [Fact]
-    public void A_well_formed_embedding_of_an_allowed_address_passes_at_every_position()
-    {
-        var failures = new List<string>();
-        void Expect(Prefix prefix, int layout, byte[] v4, bool allowPrivate)
-        {
-            var address = new IPAddress(Build(prefix, layout, v4, tailNonZero: false, uNonZero: false));
-            if (EgressAddressPolicy.DenyReason(address, allowPrivate, out _) is { } reason)
-                failures.Add($"{address} ({prefix} {LayoutNames[layout]}) denied: {reason}");
-        }
-        for (var layout = 0; layout < Layouts.Length; layout++)
-        {
-            Expect(Prefix.LocalUse, layout, [8, 8, 8, 8], false);
-            Expect(Prefix.LocalUse, layout, [10, 0, 0, 1], true);
-            Expect(Prefix.LocalUse, layout, [100, 64, 0, 1], true);
-        }
-        foreach (var prefix in new[] { Prefix.WellKnown, Prefix.Mapped, Prefix.Translated })
-        {
-            Expect(prefix, 0, [8, 8, 8, 8], false);
-            Expect(prefix, 0, [10, 0, 0, 1], true);
-        }
-        Assert.Empty(failures);
+        var a = IPAddress.Parse("64:ff9b:1:c000:2:2100::").GetAddressBytes(); // 192.0.2.33 at /48 (RFC 6052 section 2.4 shape)
+        Assert.Equal(0xC0000221u, ReadingAt(a, 48));
+        var b = IPAddress.Parse("64:ff9b::192.0.2.33").GetAddressBytes();
+        Assert.Equal(0xC0000221u, ReadingAt(b, 96));
     }
 
     // ── shared check ────────────────────────────────────────────────────────
 
-    private static readonly UrlGuard Guard = new(new ConfigurationBuilder().Build(), NullLogger<UrlGuard>.Instance);
-
-    private static async Task AssertOutcome(IPAddress address, bool allowPrivate, bool expectedDenied)
+    private static async Task<string?> Check(IPAddress address, bool allowPrivate, bool expectedDenied)
     {
         var reason = EgressAddressPolicy.DenyReason(address, allowPrivate, out _);
-        Assert.True(expectedDenied == reason is not null, $"{address} allowPrivate={allowPrivate}: policy said {reason ?? "allowed"}");
+        if (expectedDenied != reason is not null) return $"policy said {reason ?? "allowed"}";
 
-        var url = $"http://[{address}]:8080/";
-        var guardError = Record.Exception(() => Guard.EnsureSafe(url, allowPrivate));
-        Assert.True(expectedDenied == guardError is not null, $"{address}: guard {(guardError is null ? "allowed" : "refused")}");
-        if (guardError is not null)
-            Assert.DoesNotContain(address.ToString(), guardError.Message, StringComparison.OrdinalIgnoreCase);
+        var guardError = Record.Exception(() => Guard.EnsureSafe($"http://[{address}]:8080/", allowPrivate));
+        if (expectedDenied != guardError is not null) return $"guard {(guardError is null ? "allowed" : "refused")}";
+        if (guardError is not null && guardError.Message.Contains(address.ToString(), StringComparison.OrdinalIgnoreCase))
+            return "guard message names the address";
 
         var sockets = new ForwardingConnector(1);
         var connector = new PinnedConnector(allowPrivate ? EgressPolicy.Private : EgressPolicy.Public,
@@ -254,13 +240,14 @@ public class Nat64EmbeddingMatrixTests
         var connectError = await Record.ExceptionAsync(async () => await connector.ConnectAsync("target.test", 443, default));
         if (expectedDenied)
         {
-            Assert.IsType<EgressRefusedException>(connectError);
-            Assert.Empty(sockets.Requested);
+            if (connectError is not EgressRefusedException) return $"connector: {connectError?.GetType().Name ?? "connected"}";
+            if (sockets.Requested.Count != 0) return "connector dialled";
         }
         else
         {
-            Assert.IsNotType<EgressRefusedException>(connectError);       // the test socket itself refuses
-            Assert.Equal(address, Assert.Single(sockets.Requested).Address);
+            if (connectError is EgressRefusedException) return "connector refused";
+            if (sockets.Requested.Count != 1 || !sockets.Requested[0].Address.Equals(address)) return "connector did not dial the address";
         }
+        return null;
     }
 }

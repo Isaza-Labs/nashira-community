@@ -18,7 +18,8 @@ namespace nashira_backend.Services.Net;
 // address they embed: IPv4-mapped (::ffff:a.b.c.d), IPv4-translated (::ffff:0:a.b.c.d) and the
 // NAT64 well-known prefix (64:ff9b::a.b.c.d) by the one IPv4 address in their last four bytes,
 // and the local-use NAT64 prefix 64:ff9b:1::/48 by the IPv4 address read at EVERY RFC 6052
-// position (see DenyReason for the exact rule). Any other address in ::/8 is refused as reserved.
+// position: accepted only when none of the four readings is refused (see DenyReason, including
+// the over-refusal this implies). Any other address in ::/8 is refused as reserved.
 public static class EgressAddressPolicy
 {
     /// <summary>
@@ -29,32 +30,31 @@ public static class EgressAddressPolicy
     public static string? DenyReason(IPAddress address, bool allowPrivate, out IPAddress judged, bool allowLoopback = false)
     {
         // RFC 8215 local-use NAT64 (64:ff9b:1::/48). The IPv4 address can sit at any of the RFC 6052
-        // positions for a prefix inside the /48 (/48, /56, /64, /96), and a translator reads its own
-        // position whatever the other bits hold (RFC 6052 says translators should ignore non-zero
-        // suffix bits). So the IPv4 read at EVERY position is judged, whatever the suffix bits, and
-        // one refused reading refuses the address. A reading in 0.0.0.0/8 is skipped: that block is
-        // never a destination (RFC 1122 section 3.2.1.3, RFC 6890), and the zero padding of every
-        // well-formed embedding produces such readings at the other positions (the /96 reading of a
-        // /48 embedding is 0.0.0.0). An address whose readings are all in 0.0.0.0/8 names no
-        // destination and is refused, and so is one whose bits 64-71 (which must be zero) are not.
+        // positions for a prefix inside the /48 (/48, /56, /64, /96), and the translator in front of
+        // the network reads its own position whatever the other bits hold (RFC 6052 says translators
+        // should ignore non-zero suffix bits); which position that is cannot be known here. So the
+        // IPv4 address read at EVERY position is judged, whatever the u-octet and suffix bits, and the
+        // address is accepted only when NONE of the four readings is refused. There is no exemption:
+        // a reading in 0.0.0.0/8 is refused like any other reserved address. This over-refuses on
+        // purpose: the zero padding of a well-formed /48 or /56 embedding, and of the canonical /96
+        // form with a zero operator prefix, reads as 0.0.0.0/8 at another position, so those forms are
+        // refused even for an address that would otherwise be allowed. Local-use NAT64 destinations are
+        // therefore reachable only when every position reads an allowed address. A non-zero u-octet
+        // (bits 64-71, which must be zero) is refused as malformed.
         if (IsNat64LocalUsePrefix(address))
         {
             judged = address;
             if (address.GetAddressBytes()[8] != 0) return "malformed NAT64 address";
-            IPAddress? firstAllowed = null;
             foreach (var reading in LocalUseNat64Readings(address))
             {
-                if (reading.GetAddressBytes()[0] == 0) continue;
                 var reason = DenyReason(reading, allowPrivate, out var inner, allowLoopback);
                 if (reason is not null)
                 {
                     judged = inner;
                     return reason;
                 }
-                firstAllowed ??= reading;
             }
-            if (firstAllowed is null) return "NAT64 address with no destination";
-            judged = firstAllowed;
+            judged = LocalUseNat64Readings(address).Last();
             return null;
         }
 
