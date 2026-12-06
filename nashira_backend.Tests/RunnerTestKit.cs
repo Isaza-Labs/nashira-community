@@ -33,7 +33,8 @@ internal sealed class RunnerTestKit : IAsyncDisposable
 
     public RunnerTestKit(
         ScriptedHttp http, RecordingSink? sink = null, int deadlineSeconds = 240, string providerType = "custom",
-        ICurrentUser? caller = null, string providerConfig = "{}")
+        ICurrentUser? caller = null, string providerConfig = "{}",
+        Func<ICurrentUser, (ToolRegistry Registry, ToolDispatcher Dispatcher)>? tools = null)
     {
         Http = http;
         Sink = sink ?? new RecordingSink();
@@ -57,16 +58,19 @@ internal sealed class RunnerTestKit : IAsyncDisposable
 
         var user = caller ?? new SignedInUser();
         var chat = Options.Create(new AiChatOptions { StreamDeadlineSeconds = deadlineSeconds });
+        // An unregistered tool is answered before the guard, autonomy, audit and
+        // self-correction services are reached, so those stay null unless a test
+        // brings its own registry and dispatcher.
         var registry = new ToolRegistry(NullLogger<ToolRegistry>.Instance);
+        var dispatcher = new ToolDispatcher(registry, null!, user,
+            new PermissionClassifier(NullLogger<PermissionClassifier>.Instance), null!, null!, null!, null!,
+            NullLogger<ToolDispatcher>.Instance, new NoopTrace());
+        if (tools is not null) (registry, dispatcher) = tools(user);
         Runner = new AgentConversationRunner(
             Db,
             new LlmProviderFactory(Db, user, http, new PassthroughProtector(), NullLoggerFactory.Instance, chat),
             registry,
-            // An unregistered tool is answered before the guard, autonomy, audit and
-            // self-correction services are reached, so those stay null.
-            new ToolDispatcher(registry, null!, user,
-                new PermissionClassifier(NullLogger<PermissionClassifier>.Instance), null!, null!, null!, null!,
-                NullLogger<ToolDispatcher>.Instance, new NoopTrace()),
+            dispatcher,
             new Prompt(),
             new ScopedSkillCatalog(Db, null!),
             new UserProfileContextLoader(Db, user),
@@ -268,14 +272,21 @@ internal sealed class RecordingSink(TimeSpan textDelay = default, TimeSpan toolR
     }
 }
 
-// The runner's log lines as written, so a test can read the per-round line.
+// The runner's log lines as written, so a test can read the per-round line, and every
+// entry with its level and the full text of any exception logged with it.
 internal sealed class RunnerLog : ILogger<AgentConversationRunner>
 {
     private readonly List<string> _messages = [];
+    private readonly List<(LogLevel Level, string Message, string? Exception)> _entries = [];
 
     public IReadOnlyList<string> Rounds
     {
         get { lock (_messages) return _messages.Where(m => m.StartsWith("ai.chat.iteration ")).ToList(); }
+    }
+
+    public IReadOnlyList<(LogLevel Level, string Message, string? Exception)> Entries
+    {
+        get { lock (_messages) return _entries.ToList(); }
     }
 
     public IDisposable? BeginScope<TState>(TState state) where TState : notnull => null;
@@ -285,6 +296,11 @@ internal sealed class RunnerLog : ILogger<AgentConversationRunner>
         LogLevel logLevel, EventId eventId, TState state, Exception? exception,
         Func<TState, Exception?, string> formatter)
     {
-        lock (_messages) _messages.Add(formatter(state, exception));
+        var message = formatter(state, exception);
+        lock (_messages)
+        {
+            _messages.Add(message);
+            _entries.Add((logLevel, message, exception?.ToString()));
+        }
     }
 }

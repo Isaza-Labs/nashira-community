@@ -11,6 +11,7 @@ using nashira_backend.Services.Ai.Providers;
 using nashira_backend.Services.Ai.Skills;
 using nashira_backend.Services.Ai.Tools;
 using nashira_backend.Services.Identity;
+using nashira_backend.Services.Net;
 using nashira_backend.Services.Trace;
 
 namespace nashira_backend.Services.Ai.Conversation;
@@ -403,6 +404,17 @@ public sealed class AgentConversationRunner
             turnStatus = AgentTurn.StatusTimeout;
             turnError = $"the turn exceeded the {deadlineSeconds}s deadline";
             await SafeErrorAsync(sink, turnError, "timeout");
+        }
+        catch (Exception ex) when (ct.IsCancellationRequested)
+        {
+            // The caller stopped waiting. Logged without the exception and recorded with fixed text:
+            // a failure that raced the cancellation (a refusal, a transport error) can name a host.
+            _logger.LogInformation("ai.chat.cancelled conversation={ConversationId} iterations={Iterations} error={Error}",
+                conversationId, iterations, ex.GetType().Name);
+            errored = true;
+            turnStatus = AgentTurn.StatusError;
+            turnError = CallerCancellation.Message;
+            await SafeErrorAsync(sink, turnError, null);
         }
         catch (Exception ex)
         {

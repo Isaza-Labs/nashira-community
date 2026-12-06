@@ -1,4 +1,3 @@
-using System.Runtime.ExceptionServices;
 using System.Collections.Concurrent;
 using nashira_backend.Services.Integration;
 using nashira_backend.Services.Mcp;
@@ -236,19 +235,29 @@ public sealed class RequestBudget : IDisposable
 /// <summary>
 /// One rule for every place that maps a failure to an error result: when the original caller (see
 /// <see cref="RequestBudget"/>) has cancelled, the failure is cancellation, whatever it looks like.
-/// It is rethrown as such (an OperationCanceledException as it is, anything else wrapped in one), never
-/// turned into a retryable error, a needs-authorization status or a stored error text. Used as the
-/// first catch: <c>catch (Exception ex) when (CallerCancellation.Applies(ct)) { CallerCancellation.Throw(ex, ct); throw; }</c>.
+/// It is thrown as a plain OperationCanceledException on the original caller's token, never turned
+/// into a retryable error, a needs-authorization status or a stored error text. Used as the first
+/// catch: <c>catch (Exception ex) when (CallerCancellation.Applies(ct)) { CallerCancellation.Throw(ex, ct); throw; }</c>.
 /// </summary>
 public static class CallerCancellation
 {
+    /// <summary>The text of the cancellation <see cref="Throw"/> raises; nothing from the failure goes in it.</summary>
+    public const string Message = "the caller cancelled the request";
+
     public static bool Applies(CancellationToken caller) => RequestBudget.OriginalOf(caller).IsCancellationRequested;
 
+    /// <summary>
+    /// Throws a new cancellation with no inner exception, whatever <paramref name="failure"/> is (an
+    /// OperationCanceledException included). The failure that raced the cancellation can be a refusal
+    /// or a transport error whose text names host:port, and whoever catches the cancellation may log
+    /// the whole exception, so none of it is carried. Nothing reads the failure off the cancellation:
+    /// every caller only needs to know that its caller stopped waiting.
+    /// </summary>
     [System.Diagnostics.CodeAnalysis.DoesNotReturn]
     public static void Throw(Exception failure, CancellationToken caller)
     {
-        if (failure is OperationCanceledException) ExceptionDispatchInfo.Capture(failure).Throw();
-        throw new OperationCanceledException("the caller cancelled the request", failure, RequestBudget.OriginalOf(caller));
+        _ = failure;
+        throw new OperationCanceledException(Message, RequestBudget.OriginalOf(caller));
     }
 }
 
