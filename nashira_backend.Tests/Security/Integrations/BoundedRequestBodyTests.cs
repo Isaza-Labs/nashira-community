@@ -231,7 +231,8 @@ public class BoundedRequestBodyTests : IAsyncLifetime
         Assert.Equal(StatusCodes.Status413PayloadTooLarge, result.StatusCode);
         Assert.Contains("application/problem+json", result.ContentTypes);
         Assert.Contains(BoundedRequestBodyAttribute.Code, JsonSerializer.Serialize(result.Value));
-        if (limit is BodyLimit { IsReadOnly: false } writable) Assert.Equal(1024, writable.MaxRequestBodySize);
+        // No declared length: the server ceiling is left alone, the filter's read is the bound (fix round 2).
+        if (limit is BodyLimit { IsReadOnly: false } writable) Assert.Equal(30_000_000, writable.MaxRequestBodySize);
         if (limit is BodyLimit { IsReadOnly: true } readOnly) Assert.Equal(30_000_000, readOnly.MaxRequestBodySize);
     }
 
@@ -308,6 +309,88 @@ public class BoundedRequestBodyTests : IAsyncLifetime
         var refused = await RunFilters(tooLarge, new BoundedRequestBodyAttribute(64), new BoundedRequestBodyAttribute(1024));
         Assert.False(refused.NextRan);
         Assert.Equal(StatusCodes.Status413PayloadTooLarge, Assert.IsType<ObjectResult>(refused.Result).StatusCode);
+    }
+
+    // ── fix round 2 ───────────────────────────────────────────────────────
+
+    // Grok r2 #1: a chunked body of exactly the limit was 413 on Kestrel, because the server ceiling
+    // was set to the limit while the filter reads one byte more. Both framings, exact and one over.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Exactly_the_limit_passes_and_one_byte_more_is_413_for_both_framings(bool chunked)
+    {
+        HttpContent Body(int bytes)
+        {
+            var json = Encoding.UTF8.GetBytes(Json(bytes - Json(0).Length));
+            Assert.Equal(bytes, json.Length);
+            return chunked ? new ChunkedContent(json) : new ByteArrayContent(json) { Headers = { ContentType = new("application/json") } };
+        }
+
+        var (exact, exactId) = await PostAsync("/p0-probe/bounded", Body(1024));
+        Assert.Equal(HttpStatusCode.OK, exact.StatusCode);
+        Assert.True(ProbeControllerBase.Ran(exactId));
+
+        var (over, overId) = await PostAsync("/p0-probe/bounded", Body(1025));
+        await AssertTooLarge(over);
+        Assert.False(ProbeControllerBase.Ran(overId));
+    }
+
+    // With a declared length the server ceiling goes to limit + 1 (only ever down); without one it
+    // is left alone and the filter's own capped read decides.
+    [Fact]
+    public async Task The_server_ceiling_goes_to_limit_plus_one_for_a_declared_length_and_only_ever_down()
+    {
+        DefaultHttpContext Declared(BodyLimit limit, int bytes)
+        {
+            var body = Encoding.UTF8.GetBytes(Json(bytes));
+            var http = NoFramingRequest("HTTP/1.1", new CountingStream(body), canHaveBody: true, limit: limit);
+            http.Request.ContentLength = body.Length;
+            return http;
+        }
+
+        var higher = new BodyLimit(isReadOnly: false) { MaxRequestBodySize = 30_000_000 };
+        await RunFilters(Declared(higher, 10), new BoundedRequestBodyAttribute(100));
+        Assert.Equal(101, higher.MaxRequestBodySize);
+
+        var stricter = new BodyLimit(isReadOnly: false) { MaxRequestBodySize = 50 };
+        await RunFilters(Declared(stricter, 10), new BoundedRequestBodyAttribute(100));
+        Assert.Equal(50, stricter.MaxRequestBodySize);
+
+        var untouched = new BodyLimit(isReadOnly: false) { MaxRequestBodySize = 30_000_000 };
+        var unframed = NoFramingRequest("HTTP/2", new CountingStream(Encoding.UTF8.GetBytes(Json(10))), canHaveBody: true, limit: untouched);
+        await RunFilters(unframed, new BoundedRequestBodyAttribute(100));
+        Assert.Equal(30_000_000, untouched.MaxRequestBodySize);
+    }
+
+    // Gemini NEW-5: a limit of long.MaxValue must not wrap the read cap negative.
+    [Fact]
+    public async Task A_limit_of_long_max_value_reads_the_body_normally()
+    {
+        var json = Json(500);
+        var http = NoFramingRequest("HTTP/2", new CountingStream(Encoding.UTF8.GetBytes(json)), canHaveBody: true,
+            limit: new BodyLimit(isReadOnly: false));
+
+        var run = await RunFilters(http, new BoundedRequestBodyAttribute(long.MaxValue));
+
+        Assert.True(run.NextRan);
+        Assert.Equal(json, run.BodySeenByNext);
+    }
+
+    // Gemini NEW-5: Content-Length: 0 with Transfer-Encoding is contradictory; the body is read and capped.
+    [Fact]
+    public async Task A_zero_length_with_transfer_encoding_is_still_read_and_capped()
+    {
+        var http = new DefaultHttpContext();
+        http.Request.Method = "POST";
+        http.Request.ContentLength = 0;
+        http.Request.Headers.TransferEncoding = "chunked";
+        http.Request.Body = new CountingStream(Encoding.UTF8.GetBytes(Json(5000)));
+
+        var run = await RunFilters(http, new BoundedRequestBodyAttribute(1024));
+
+        Assert.False(run.NextRan);
+        Assert.Equal(StatusCodes.Status413PayloadTooLarge, Assert.IsType<ObjectResult>(run.Result).StatusCode);
     }
 
     // ── doubles ────────────────────────────────────────────────────────────

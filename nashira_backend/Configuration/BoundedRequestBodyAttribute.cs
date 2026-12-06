@@ -56,6 +56,9 @@ public sealed class BoundedRequestBodyAttribute(long maxBytes) : Attribute, IAsy
 
     public int Order => FilterOrder;
 
+    // limit + 1, saturating at long.MaxValue (a limit of long.MaxValue must not wrap to a negative cap).
+    private long ReadCap => MaxBytes == long.MaxValue ? long.MaxValue : MaxBytes + 1;
+
     public async Task OnResourceExecutionAsync(ResourceExecutingContext context, ResourceExecutionDelegate next)
     {
         // Controller + action: only the last (most specific) instance in the pipeline acts.
@@ -74,12 +77,19 @@ public sealed class BoundedRequestBodyAttribute(long maxBytes) : Attribute, IAsy
             return;
         }
 
+        // The filter's own count decides; the server's ceiling is defence in depth only, and only
+        // where the server counts exactly what the filter counts: a body with a declared length. It
+        // goes to limit + 1, lower only (a stricter ceiling stays). Fix round 2: lowering it for a
+        // chunked or unframed body refused a body of exactly the limit, because Kestrel's chunked
+        // limit check trips before the filter's limit + 1 read (observed with limit and with
+        // limit + 1). Those bodies are bounded by the filter's read, which never asks for more than
+        // limit + 1 bytes and runs before anything else reads the body.
         var feature = http.Features.Get<IHttpMaxRequestBodySizeFeature>();
-        if (feature is { IsReadOnly: false }
-            && (feature.MaxRequestBodySize is null || feature.MaxRequestBodySize > MaxBytes))
+        if (request.ContentLength is not null
+            && feature is { IsReadOnly: false }
+            && (feature.MaxRequestBodySize is null || feature.MaxRequestBodySize > ReadCap))
         {
-            // Lower only: a stricter limit already in place stays.
-            feature.MaxRequestBodySize = MaxBytes;
+            feature.MaxRequestBodySize = ReadCap;
         }
 
         if (MayHaveBody(http))
@@ -91,8 +101,8 @@ public sealed class BoundedRequestBodyAttribute(long maxBytes) : Attribute, IAsy
                 var chunk = new byte[ChunkSize];
                 while (true)
                 {
-                    // Never ask for more than one byte past the limit in total.
-                    var allowance = (int)Math.Min(chunk.Length, MaxBytes + 1 - buffer.Length);
+                    // Never ask for more than one byte past the limit in total (overflow-safe).
+                    var allowance = (int)Math.Min(chunk.Length, ReadCap - buffer.Length);
                     var read = await request.Body.ReadAsync(chunk.AsMemory(0, allowance), http.RequestAborted);
                     if (read == 0) break;
                     buffer.Write(chunk, 0, read);
@@ -130,7 +140,8 @@ public sealed class BoundedRequestBodyAttribute(long maxBytes) : Attribute, IAsy
     // server's own body detection decides (HTTP/1.1, HTTP/2 and HTTP/3 alike); without it, read.
     internal static bool MayHaveBody(HttpContext http)
     {
-        if (http.Request.ContentLength == 0) return false;
+        // Content-Length: 0 together with Transfer-Encoding is contradictory framing; read it (fail closed).
+        if (http.Request.ContentLength == 0 && http.Request.Headers.TransferEncoding.Count == 0) return false;
         return http.Features.Get<IHttpRequestBodyDetectionFeature>()?.CanHaveBody ?? true;
     }
 
