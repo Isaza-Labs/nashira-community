@@ -222,6 +222,34 @@ public class Nat64EmbeddingMatrixTests
         Assert.Equal(0xC0000221u, ReadingAt(b, 96));
     }
 
+    // The /32 and /40 layouts are not readings of this block: a /32 or /40 prefix is shorter than
+    // 64:ff9b:1::/48, and inside the block those positions start in its fixed bits (0x0001 at bits
+    // 32-47), so they read 0.1.x.x and 1.x.x.x whatever the address holds. They cannot carry an
+    // internal target, and the rule does not judge them: an address whose four readings are public is
+    // allowed although its /32 position reads a 0.0.0.0/8 address.
+    [Theory]
+    [InlineData("64:ff9b:1::")]
+    [InlineData("64:ff9b:1:5db8:d8:2201:808:808")]
+    [InlineData("64:ff9b:1:a9fe:a9:fe00::")]
+    [InlineData("64:ff9b:1:ffff:ffff:ffff:ffff:ffff")]
+    [InlineData("64:ff9b:1:7f00:0:100::")]
+    public void The_32_and_40_positions_inside_the_block_hold_its_fixed_bits(string address)
+    {
+        var a = IPAddress.Parse(address).GetAddressBytes();
+        Assert.Equal(0x0001u, ReadingAt(a, 32) >> 16);   // 0.1.x.x
+        Assert.Equal(0x01u, ReadingAt(a, 40) >> 24);     // 1.x.x.x
+    }
+
+    [Fact]
+    public async Task An_all_public_local_use_address_is_allowed_although_its_32_position_reads_zero_slash_eight()
+    {
+        var address = IPAddress.Parse("64:ff9b:1:5db8:d8:2201:808:808");
+        var a = address.GetAddressBytes();
+        Assert.True(Denied(ReadingAt(a, 32), allowPrivate: true));                         // 0.1.93.184
+        Assert.False(new[] { 48, 56, 64, 96 }.Any(l => Denied(ReadingAt(a, l), allowPrivate: false)));
+        Assert.Null(await Check(address, allowPrivate: false, expectedDenied: false));
+    }
+
     // ── shared check ────────────────────────────────────────────────────────
 
     private static async Task<string?> Check(IPAddress address, bool allowPrivate, bool expectedDenied)

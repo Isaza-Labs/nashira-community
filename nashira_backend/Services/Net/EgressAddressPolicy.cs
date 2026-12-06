@@ -18,7 +18,8 @@ namespace nashira_backend.Services.Net;
 // address they embed: IPv4-mapped (::ffff:a.b.c.d), IPv4-translated (::ffff:0:a.b.c.d) and the
 // NAT64 well-known prefix (64:ff9b::a.b.c.d) by the one IPv4 address in their last four bytes,
 // and the local-use NAT64 prefix 64:ff9b:1::/48 by the IPv4 address read at EVERY RFC 6052
-// position: accepted only when none of the four readings is refused (see DenyReason, including
+// position a prefix inside that block can use (/48, /56, /64, /96; a /32 or /40 prefix is shorter
+// than the block): accepted only when none of the four readings is refused (see DenyReason, including
 // the over-refusal this implies). Any other address in ::/8 is refused as reserved.
 public static class EgressAddressPolicy
 {
@@ -30,7 +31,9 @@ public static class EgressAddressPolicy
     public static string? DenyReason(IPAddress address, bool allowPrivate, out IPAddress judged, bool allowLoopback = false)
     {
         // RFC 8215 local-use NAT64 (64:ff9b:1::/48). The IPv4 address can sit at any of the RFC 6052
-        // positions for a prefix inside the /48 (/48, /56, /64, /96), and the translator in front of
+        // positions for a prefix inside the /48 (/48, /56, /64, /96; the /32 and /40 positions start
+        // inside the block's own fixed bits, so they always read 0.1.x.x and 1.x.x.x and no prefix in
+        // the block can use them), and the translator in front of
         // the network reads its own position whatever the other bits hold (RFC 6052 says translators
         // should ignore non-zero suffix bits); which position that is cannot be known here. So the
         // IPv4 address read at EVERY position is judged, whatever the u-octet and suffix bits, and the
