@@ -305,8 +305,14 @@ internal sealed class RejectRedirectHandler(IUrlGuard guard) : DelegatingHandler
                 {
                     var target = location.IsAbsoluteUri ? location : new Uri(request.RequestUri!, location);
                     // Judged quietly: the target belongs to the remote server, and the guard's own
-                    // logging and error text would repeat its host.
-                    allowed = guard.IsAllowedQuietly(target.AbsoluteUri);
+                    // logging and error text would repeat its host. Judged under the request's token
+                    // (fix round 3): the lookup is synchronous, and a target whose lookup never
+                    // returns must not hold the caller past its deadline. Cancellation propagates.
+                    allowed = await guard.IsAllowedQuietlyAsync(target.AbsoluteUri, allowPrivate: false, ct);
+                }
+                catch (OperationCanceledException) when (ct.IsCancellationRequested)
+                {
+                    throw;
                 }
                 catch (Exception)
                 {

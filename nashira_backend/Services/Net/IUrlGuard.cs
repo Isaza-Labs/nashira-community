@@ -19,6 +19,16 @@ public interface IUrlGuard
         return Task.CompletedTask;
     }
 
+    // IsAllowedQuietly for a caller with a deadline (fix round 3): the redirect handler judges a
+    // redirect target under the request's token, so a lookup that never returns cannot hold the call
+    // past its deadline. OperationCanceledException when `ct` fires first. The default runs the
+    // synchronous check inline (test doubles).
+    Task<bool> IsAllowedQuietlyAsync(string url, bool allowPrivate, CancellationToken ct)
+    {
+        ct.ThrowIfCancellationRequested();
+        return Task.FromResult(IsAllowedQuietly(url, allowPrivate));
+    }
+
     // The same decision for an address a remote server supplied (a redirect target): true when it
     // would pass, with nothing logged and nothing thrown that repeats the address. An implementation
     // that does not log can rely on this default.

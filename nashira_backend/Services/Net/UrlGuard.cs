@@ -44,6 +44,17 @@ public sealed class UrlGuard : IUrlGuard
         await work.WaitAsync(ct);
     }
 
+    // The same thread-pool pattern for the quiet redirect-target check (fix round 3).
+    public async Task<bool> IsAllowedQuietlyAsync(string url, bool allowPrivate, CancellationToken ct)
+    {
+        ct.ThrowIfCancellationRequested();
+        if (_allowInternal) return true;
+        var work = Task.Run(() => IsAllowedQuietly(url, allowPrivate), CancellationToken.None);
+        _ = work.ContinueWith(static t => _ = t.Exception, CancellationToken.None,
+            TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
+        return await work.WaitAsync(ct);
+    }
+
     // The address a remote server asked to be redirected to is data the remote server chose: its host,
     // path and query can carry anything. It gets the same checks, in the same order, but is judged
     // without logging and without an error that repeats it, so the only record of it is the caller's

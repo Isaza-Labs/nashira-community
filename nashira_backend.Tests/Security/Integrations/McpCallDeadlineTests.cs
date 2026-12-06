@@ -1,3 +1,4 @@
+using Microsoft.Extensions.DependencyInjection;
 using Microsoft.EntityFrameworkCore;
 using System.Diagnostics;
 using System.Net;
@@ -113,6 +114,80 @@ public class McpCallDeadlineTests
         {
             release.Set(); // let the abandoned lookup finish
         }
+    }
+
+    // Fix round 3 (Codex final #1): a REDIRECT during OAuth discovery, whose target's lookup never
+    // returns. The redirect handler judges the target with the real UrlGuard; that judgement must
+    // run under the call's token, so the call ends at its deadline (not by the watchdog). Everything
+    // on the way is real: token service, OAuth service, connection factory, redirect handler.
+    [Fact]
+    public async Task A_redirect_during_oauth_discovery_with_a_hanging_target_lookup_is_cut_off_by_the_call_deadline()
+    {
+        using var release = new ManualResetEventSlim(false);
+        try
+        {
+            var guard = new Services.Net.UrlGuard(new Microsoft.Extensions.Configuration.ConfigurationBuilder().Build(),
+                NullLogger<Services.Net.UrlGuard>.Instance,
+                host =>
+                {
+                    if (host == "slow-redirect.test") release.Wait(); // the redirect target's lookup hangs
+                    return [EgressTestKit.PublicTestAddress];
+                });
+            var redirects = new RedirectingTransport("http://slow-redirect.test/.well-known/next");
+            var http = new RedirectClients(guard, redirects);
+            var protector = new PlainProtector();
+            await using var db = new Data.Db.AppDbContext(new Microsoft.EntityFrameworkCore.DbContextOptionsBuilder<Data.Db.AppDbContext>()
+                .UseInMemoryDatabase($"deadline-redirect-{Guid.NewGuid()}").Options);
+            var server = new McpServer
+            {
+                McpServerId = Guid.NewGuid(), Name = "srv", Url = "https://mcp.example.test/mcp", IsActive = true, Enabled = true,
+                AuthType = McpServer.AuthOAuthAuthorizationCode,
+                AuthConfigEncrypted = McpAuthConfigCodec.Encrypt(new McpAuthConfig
+                {
+                    ClientId = "cid", AccessToken = "expired", RefreshToken = "r", ExpiresAt = DateTime.UtcNow.AddHours(-1),
+                }, protector),
+            };
+            db.McpServers.Add(server);
+            await db.SaveChangesAsync();
+            var scopes = new Microsoft.Extensions.DependencyInjection.ServiceCollection().AddSingleton(db)
+                .BuildServiceProvider().GetRequiredService<Microsoft.Extensions.DependencyInjection.IServiceScopeFactory>();
+            var oauth = new McpOAuthService(http, guard, NullLogger<McpOAuthService>.Instance);
+            var tokens = new McpTokenService(scopes, protector, guard, http, oauth, NullLogger<McpTokenService>.Instance);
+            var connections = new McpConnectionFactory(protector, guard, tokens, db, NullLogger<McpConnectionFactory>.Instance);
+            var client = new McpClient(connections, http, NullLoggerFactory.Instance, Deadline);
+
+            var error = await UnderWatchdog(
+                () => client.CallToolAsync(server, "tool", JsonSerializer.SerializeToElement(new { }), CancellationToken.None),
+                "OAuth discovery redirect validation");
+
+            Assert.IsAssignableFrom<OperationCanceledException>(error);
+            Assert.Equal(1, redirects.Requests); // the discovery probe was sent and redirected; nothing else
+        }
+        finally
+        {
+            release.Set(); // let the abandoned lookup finish
+        }
+    }
+
+    // Answers every request with a 302 to `location`.
+    private sealed class RedirectingTransport(string location) : HttpMessageHandler
+    {
+        private int _requests;
+        public int Requests => Volatile.Read(ref _requests);
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
+        {
+            Interlocked.Increment(ref _requests);
+            var response = new HttpResponseMessage(HttpStatusCode.Found);
+            response.Headers.Location = new Uri(location);
+            return Task.FromResult(response);
+        }
+    }
+
+    // The production redirect handler (with the given guard) in front of the transport.
+    private sealed class RedirectClients(Services.Net.IUrlGuard guard, HttpMessageHandler transport) : IHttpClientFactory
+    {
+        public HttpClient CreateClient(string name) =>
+            new(new Services.Net.RejectRedirectHandler(guard) { InnerHandler = transport }, disposeHandler: false);
     }
 
     private sealed class NoTokens : IMcpTokenService
