@@ -12,9 +12,12 @@ namespace nashira_backend.Services.Net;
 // else listed here is refused whatever allowPrivate says: loopback (unless the caller is
 // the narrow self-call transport), link-local and the metadata address, 0.0.0.0/8,
 // multicast, broadcast, the 240.0.0.0/4 reserved block, IPv6 unique-local, link-local,
-// site-local, multicast, unspecified, IPv4-compatible, 6to4 and Teredo. IPv4-mapped
-// (::ffff:a.b.c.d) and NAT64 well-known-prefix (64:ff9b::a.b.c.d) addresses are judged by
-// the IPv4 address they embed.
+// site-local, multicast, unspecified, IPv4-compatible, 6to4 and Teredo; and, also always, the
+// CGNAT-hosted metadata address 100.100.100.200 and the special-use IPv4 ranges 198.18.0.0/15,
+// 192.0.0.0/24 and 192.88.99.0/24. Addresses that embed an IPv4 address are judged by the
+// address they embed: IPv4-mapped (::ffff:a.b.c.d), IPv4-translated (::ffff:0:a.b.c.d), the
+// NAT64 well-known prefix (64:ff9b::a.b.c.d) and the local-use NAT64 prefix 64:ff9b:1::/48 at
+// every well-formed RFC 6052 position.
 public static class EgressAddressPolicy
 {
     /// <summary>
@@ -24,8 +27,30 @@ public static class EgressAddressPolicy
     /// </summary>
     public static string? DenyReason(IPAddress address, bool allowPrivate, out IPAddress judged, bool allowLoopback = false)
     {
+        // RFC 8215 local-use NAT64 (64:ff9b:1::/48): the IPv4 address can sit at any of the RFC 6052
+        // positions for a prefix inside the /48 (/48, /56, /64, /96). Every well-formed embedding is
+        // judged and one refused candidate refuses the address; an address in the prefix with no
+        // well-formed embedding cannot be translated safely and is refused.
+        if (IsNat64LocalUsePrefix(address))
+        {
+            judged = address;
+            var candidates = LocalUseNat64Candidates(address).ToList();
+            if (candidates.Count == 0) return "malformed NAT64 address";
+            foreach (var candidate in candidates)
+            {
+                var reason = DenyReason(candidate, allowPrivate, out var inner, allowLoopback);
+                if (reason is not null)
+                {
+                    judged = inner;
+                    return reason;
+                }
+            }
+            judged = candidates[0];
+            return null;
+        }
+
         var ip = address.IsIPv4MappedToIPv6 ? address.MapToIPv4()
-            : IsNat64WellKnownPrefix(address) ? new IPAddress(address.GetAddressBytes().AsSpan(12, 4))
+            : IsNat64WellKnownPrefix(address) || IsIPv4Translated(address) ? new IPAddress(address.GetAddressBytes().AsSpan(12, 4))
             : address;
         judged = ip;
 
@@ -35,6 +60,16 @@ public static class EgressAddressPolicy
         if (ip.AddressFamily == AddressFamily.InterNetwork)
         {
             var b = ip.GetAddressBytes();
+
+            // Never bypassed by allowPrivate: the metadata address a provider hosts inside its
+            // carrier-grade NAT range (100.100.100.200), and special-use ranges that are never a
+            // destination an integration needs: benchmarking (198.18.0.0/15), IETF protocol
+            // assignments (192.0.0.0/24) and the deprecated 6to4 relay anycast (192.88.99.0/24).
+            if (b[0] == 100 && b[1] == 100 && b[2] == 100 && b[3] == 200) return "metadata address";
+            if (b[0] == 198 && b[1] is 18 or 19) return "reserved address";
+            if (b[0] == 192 && b[1] == 0 && b[2] == 0) return "reserved address";
+            if (b[0] == 192 && b[1] == 88 && b[2] == 99) return "reserved address";
+
             var isPrivate =
                 b[0] == 10
                 || (b[0] == 172 && b[1] is >= 16 and <= 31)
@@ -79,6 +114,45 @@ public static class EgressAddressPolicy
 
         // Neither IPv4 nor IPv6: nothing an HTTP client should connect to.
         return "unsupported address family";
+    }
+
+    // ::ffff:0:a.b.c.d (::ffff:0:0/96, RFC 2765 / 6145 IPv4-translated): bytes 8-9 are ffff, 10-11 zero,
+    // and the last four bytes are an IPv4 address.
+    internal static bool IsIPv4Translated(IPAddress address)
+    {
+        if (address.AddressFamily != AddressFamily.InterNetworkV6) return false;
+        var b = address.GetAddressBytes();
+        return b.AsSpan(0, 8).IndexOfAnyExcept((byte)0) < 0 && b[8] == 0xff && b[9] == 0xff && b[10] == 0 && b[11] == 0;
+    }
+
+    // 64:ff9b:1::/48 (RFC 8215), the local-use NAT64 prefix.
+    internal static bool IsNat64LocalUsePrefix(IPAddress address)
+    {
+        if (address.AddressFamily != AddressFamily.InterNetworkV6) return false;
+        var b = address.GetAddressBytes();
+        return b[0] == 0x00 && b[1] == 0x64 && b[2] == 0xff && b[3] == 0x9b && b[4] == 0x00 && b[5] == 0x01;
+    }
+
+    // The IPv4 addresses an RFC 6052 translator with a prefix of length 48, 56, 64 or 96 inside
+    // 64:ff9b:1::/48 would connect to. A form counts only when it is well formed: bits 64-71 (the
+    // "u" octet, byte 8) are zero and every suffix byte after the IPv4 address is zero.
+    internal static IEnumerable<IPAddress> LocalUseNat64Candidates(IPAddress address)
+    {
+        var b = address.GetAddressBytes();
+        if (b[8] != 0) yield break;
+        // prefix length -> (IPv4 byte positions, first suffix byte)
+        (int[] Positions, int SuffixFrom)[] layouts =
+        [
+            ([6, 7, 9, 10], 11),   // /48
+            ([7, 9, 10, 11], 12),  // /56
+            ([9, 10, 11, 12], 13), // /64
+            ([12, 13, 14, 15], 16), // /96
+        ];
+        foreach (var (positions, suffixFrom) in layouts)
+        {
+            if (suffixFrom < 16 && b.AsSpan(suffixFrom).IndexOfAnyExcept((byte)0) >= 0) continue;
+            yield return new IPAddress(positions.Select(p => b[p]).ToArray());
+        }
     }
 
     // 64:ff9b::/96 (RFC 6052), the NAT64 well-known prefix: the last four bytes are an IPv4 address.

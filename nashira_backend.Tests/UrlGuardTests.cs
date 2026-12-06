@@ -184,9 +184,11 @@ public class UrlGuardTests
     }
 
     // 100.64.0.0/10 is carrier-grade NAT space: private, so open only with the opt-in.
+    // (100.100.100.200, the metadata address some providers host in this range, is refused
+    // always; see EmbeddedIPv4AndSpecialUseAddressTests.)
     [Theory]
     [InlineData("100.64.0.1")]
-    [InlineData("100.100.100.200")]
+    [InlineData("100.100.100.201")]
     [InlineData("100.127.255.254")]
     public void Cgnat_addresses_are_private(string address)
     {
