@@ -22,20 +22,25 @@ namespace nashira_backend.Services.Security;
 // is a CanonicalJsonException; a caller that binds approvals must treat it as "no approval
 // possible".
 //
-// Numbers (fix round 1). RFC 8785 serializes the IEEE-754 double a number parses to, so two
-// literals that round to the same double share one canonical form. For approval binding that is
-// only acceptable where the literal's author could not have meant two different values. The
-// rule applied here, the strictest one that still passes RFC 8785's own vectors:
-//   - a literal written WITHOUT an exponent whose value is an integer (9007199254740993,
-//     9007199254740993.0) must be exactly representable as a double, or it is refused. Without
-//     this, 9007199254740993 and 9007199254740992 (2^53) would hash equal, and a 64-bit consumer
-//     receiving the raw arguments would act on a value nobody approved;
+// Numbers. RFC 8785 serializes the IEEE-754 double a number parses to, so two literals that
+// round to the same double share one canonical form. For approval binding that is only
+// acceptable where the literal's author could not have meant two different values. The rule
+// (fix round 2; the round-1 rule accepted 2^64 written out and changed its digits, and then
+// refused its own output):
+//   - an INTEGER literal written without an exponent (an optional all-zero fraction allowed) is
+//     accepted only if it is already canonical: its digits equal the canonical text of the
+//     double it parses to. Canonicalization therefore never changes the digits of such a
+//     literal. 9007199254740993 (canonical 9007199254740992), 18446744073709551616 (canonical
+//     18446744073709552000) and 1000000000000000000000 (canonical 1e+21) are refused;
+//     9007199254740994 and 18446744073709552000 are accepted unchanged;
 //   - a literal with a fraction or an exponent (0.1, 333333333.33333329, 1E30) is a floating-
 //     point value by its own spelling and keeps the RFC's shortest-double serialization. The
 //     RFC's 3.2.2 example contains exactly such literals (1E30 is not exactly representable),
 //     so refusing them would not be RFC 8785.
-// Consequence for P1: execute the canonical arguments (what was hashed and approved), not the
-// raw text, so a consumer can never see digits the approval did not cover.
+// Every canonical output is accepted again and canonicalizes to itself (idempotence), so stored
+// canonical arguments can be re-hashed. Consequence for P1: execute the canonical arguments
+// (what was hashed and approved), not the raw text, so a consumer never sees digits the
+// approval did not cover.
 public static class CanonicalJson
 {
     public const int MaxDepth = 64;
@@ -46,6 +51,7 @@ public static class CanonicalJson
     public static string Canonicalize(string json, int maxBytes = DefaultMaxBytes)
     {
         ArgumentNullException.ThrowIfNull(json);
+        if (maxBytes <= 0) throw new ArgumentOutOfRangeException(nameof(maxBytes));
         // A raw unpaired surrogate in the .NET string cannot be UTF-8; refuse it before the size
         // count (which would substitute U+FFFD) and before the parser (which throws its own type).
         CheckWellFormed(json);
@@ -99,6 +105,10 @@ public static class CanonicalJson
     private static void Write(JsonElement e, StringBuilder sb, int depth, int maxBytes)
     {
         if (depth > MaxDepth) throw new CanonicalJsonException("input is nested too deeply");
+        // The same container limit as the string overload's parser (MaxDepth containers deep), so an
+        // element parsed with a looser limit is judged the same way.
+        if (depth >= MaxDepth && e.ValueKind is JsonValueKind.Object or JsonValueKind.Array)
+            throw new CanonicalJsonException("input is nested too deeply");
         // Every char is at least one UTF-8 byte, so more chars than maxBytes is already too large.
         if (sb.Length > maxBytes) throw new CanonicalJsonException("canonical form exceeds the size limit");
 
@@ -107,6 +117,7 @@ public static class CanonicalJson
             case JsonValueKind.Object:
             {
                 var members = new List<(string Name, JsonElement Value)>();
+                var names = (long)sb.Length;
                 var seen = new HashSet<string>(StringComparer.Ordinal);
                 foreach (var p in e.EnumerateObject())
                 {
@@ -114,6 +125,8 @@ public static class CanonicalJson
                     CheckWellFormed(name);
                     if (!seen.Add(name)) throw new CanonicalJsonException("duplicate member name");
                     members.Add((name, p.Value));
+                    names += name.Length;
+                    if (names > maxBytes) throw new CanonicalJsonException("canonical form exceeds the size limit");
                 }
                 // UTF-16 code unit order, which is what string.CompareOrdinal compares.
                 members.Sort(static (a, b) => string.CompareOrdinal(a.Name, b.Name));
@@ -145,6 +158,7 @@ public static class CanonicalJson
             case JsonValueKind.String:
             {
                 var value = e.GetString()!;
+                if (sb.Length + (long)value.Length > maxBytes) throw new CanonicalJsonException("canonical form exceeds the size limit");
                 CheckWellFormed(value);
                 WriteString(value, sb);
                 break;
@@ -154,7 +168,7 @@ public static class CanonicalJson
                 if (!e.TryGetDouble(out var d) || !double.IsFinite(d))
                     throw new CanonicalJsonException("number is not a finite IEEE-754 double");
                 if (!PreservesIntegerLiteral(e.GetRawText(), d))
-                    throw new CanonicalJsonException("integer is not exactly representable as an IEEE-754 double");
+                    throw new CanonicalJsonException("integer literal is not in canonical form (not exactly representable, or its digits would change)");
                 sb.Append(FormatNumber(d));
                 break;
             }
@@ -172,18 +186,18 @@ public static class CanonicalJson
         }
     }
 
-    // The literal-preservation rule for integers (see the class comment). JSON number grammar:
-    // -? int frac? exp?. A literal with an exponent is left to the RFC's double semantics. One
-    // without, whose fraction is all zeros, must equal the double exactly. Only called after the
-    // double was found finite, so the integer part has at most 309 digits.
+    // The integer-literal rule (see the class comment). JSON number grammar: -? int frac? exp?.
+    // A literal with an exponent, or with a non-zero fraction, is left to the RFC's double
+    // semantics. One without, whose fraction is all zeros, must already be canonical: its integer
+    // digits must equal FormatNumber of the double it parses to ("-0" counts as "0").
     internal static bool PreservesIntegerLiteral(string literal, double value)
     {
         if (literal.AsSpan().IndexOfAny('e', 'E') >= 0) return true;
         var dot = literal.IndexOf('.');
         if (dot >= 0 && literal.AsSpan(dot + 1).IndexOfAnyExcept('0') >= 0) return true; // has a real fraction
         var integerText = dot >= 0 ? literal[..dot] : literal;
-        var exact = System.Numerics.BigInteger.Parse(integerText, NumberStyles.AllowLeadingSign, CultureInfo.InvariantCulture);
-        return exact == new System.Numerics.BigInteger(value);
+        if (integerText == "-0") integerText = "0";
+        return string.Equals(integerText, FormatNumber(value), StringComparison.Ordinal);
     }
 
     // I-JSON forbids unpaired surrogates; JSON.stringify would escape them, but two different

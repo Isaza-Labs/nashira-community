@@ -127,6 +127,12 @@ public class CanonicalJsonTests
     [InlineData("[18446744073709551615]")]          // UInt64.MaxValue
     [InlineData("[1000000000000000000000000000001]")]
     [InlineData("{\"id\":12345678901234567891}")]
+    // Fix round 2: exactly representable, but canonicalization would change the digits
+    // (2^64 prints as 18446744073709552000; 10^21 prints as 1e+21), so it is not accepted.
+    [InlineData("[18446744073709551616]")]
+    [InlineData("[-18446744073709551616]")]
+    [InlineData("[36028797018963968]")]                 // 2^55, prints 36028797018963970
+    [InlineData("[1000000000000000000000]")]
     public void A_non_representable_integer_literal_is_refused(string input)
         => Assert.Throws<CanonicalJsonException>(() => CanonicalJson.Canonicalize(input));
 
@@ -135,7 +141,7 @@ public class CanonicalJsonTests
     [InlineData("[9007199254740992.0]", "[9007199254740992]")]
     [InlineData("[-9007199254740992]", "[-9007199254740992]")]
     [InlineData("[9007199254740994]", "[9007199254740994]")]      // exactly representable above 2^53
-    [InlineData("[18446744073709551616]", "[18446744073709552000]")] // 2^64, exact
+    [InlineData("[18446744073709552000]", "[18446744073709552000]")] // 2^64 in canonical form (fix round 2)
     [InlineData("[-0]", "[0]")]
     [InlineData("[1E30]", "[1e+30]")]                             // exponent form keeps double semantics (RFC 3.2.2)
     [InlineData("[0.1]", "[0.1]")]
@@ -173,11 +179,20 @@ public class CanonicalJsonTests
 
     // Escapes expand the canonical text (a control character becomes six bytes), so the output
     // limit is checked as well as the input limit on the string overload.
+    // Fix round 2 (Codex #5): valid input whose canonical form is longer than the input. The P0
+    // version used raw control characters, which the parser refused before any size check ran.
     [Fact]
-    public void Escaping_that_grows_past_the_limit_is_refused()
+    public void A_canonical_form_that_grows_is_checked_at_the_output_boundary()
     {
-        var input = "[\"" + new string('\u0001', 100) + "\"]";
-        Assert.Throws<CanonicalJsonException>(() => CanonicalJson.Canonicalize(input, maxBytes: 300));
+        const string input = "[1e20,\"\\u0001\"]";                      // 15 bytes in
+        const string expected = "[100000000000000000000,\"\\u0001\"]";  // 32 bytes out
+        Assert.Equal(15, Encoding.UTF8.GetByteCount(input));
+        Assert.Equal(32, Encoding.UTF8.GetByteCount(expected));
+
+        Assert.Equal(expected, CanonicalJson.Canonicalize(input, maxBytes: 32));
+        Assert.Throws<CanonicalJsonException>(() => CanonicalJson.Canonicalize(input, maxBytes: 31));
+        Assert.Matches("^[0-9a-f]{64}$", CanonicalJson.Sha256Hex(input, maxBytes: 32));
+        Assert.Throws<CanonicalJsonException>(() => CanonicalJson.Sha256Hex(input, maxBytes: 31));
     }
 
     // Built at run time: a lone surrogate in an attribute argument is stored as UTF-8 and comes
@@ -200,5 +215,95 @@ public class CanonicalJsonTests
     {
         Assert.Throws<CanonicalJsonException>(() => CanonicalJson.FormatNumber(double.NaN));
         Assert.Throws<CanonicalJsonException>(() => CanonicalJson.FormatNumber(double.PositiveInfinity));
+    }
+
+    // ── fix round 2: idempotence and parity ─────────────────────────────────
+
+    // Every accepted input: canonicalizing the canonical form gives the same text, and its hash is
+    // the same as the original's. Covers the RFC 3.2.2 / 3.2.3 examples, all Appendix B outputs
+    // (including the three integer outputs between 2^53 and 10^21 and the 2^64 double) and the
+    // integer edge cases.
+    public static IEnumerable<object[]> AcceptedInputs()
+    {
+        yield return ["""{"numbers":[333333333.33333329,1E30,4.50,2e-3,0.000000000000000000000000001],"string":"\u20ac$\u000F\u000aA'\u0042\u0022\u005c\\\"\/","literals":[null,true,false]}"""];
+        yield return ["""{"\u20ac":"Euro Sign","\r":"Carriage Return","\ufb33":"Hebrew","1":"One","\ud83d\ude00":"Emoji","\u0080":"Control","\u00f6":"o"}"""];
+        foreach (var bits in AppendixB)
+        {
+            var d = BitConverter.UInt64BitsToDouble(bits);
+            yield return [$"[{d.ToString("R", System.Globalization.CultureInfo.InvariantCulture)}]"];
+            yield return [$"[{CanonicalJson.FormatNumber(d)}]"];   // the canonical text itself, as input
+        }
+        foreach (var literal in new[] { "18446744073709552000", "1.8446744073709552e19", "18446744073709551616e0", "9007199254740992",
+                     "9007199254740994", "-9007199254740992", "9007199254740992.000", "1e21", "0", "-0", "-0.0", "1e-7", "123.456" })
+            yield return [$"[{literal}]"];
+    }
+
+    private static readonly ulong[] AppendixB =
+    [
+        0x0000000000000000, 0x8000000000000000, 0x0000000000000001, 0x8000000000000001, 0x7fefffffffffffff,
+        0xffefffffffffffff, 0x4340000000000000, 0xc340000000000000, 0x4430000000000000, 0x44b52d02c7e14af5,
+        0x44b52d02c7e14af6, 0x44b52d02c7e14af7, 0x444b1ae4d6e2ef4e, 0x444b1ae4d6e2ef4f, 0x444b1ae4d6e2ef50,
+        0x3eb0c6f7a0b5ed8c, 0x3eb0c6f7a0b5ed8d, 0x41b3de4355555553, 0x41b3de4355555554, 0x41b3de4355555555,
+        0x41b3de4355555556, 0x41b3de4355555557, 0xbecbf647612f3696, 0x43143ff3c1cb0959,
+        0x43F0000000000000, // 2^64
+    ];
+
+    [Theory]
+    [MemberData(nameof(AcceptedInputs))]
+    public void Canonicalization_is_idempotent_and_its_output_hashes_the_same(string input)
+    {
+        var once = CanonicalJson.Canonicalize(input);
+        var twice = CanonicalJson.Canonicalize(once);
+        Assert.Equal(once, twice);
+        Assert.Equal(CanonicalJson.Sha256Hex(input), CanonicalJson.Sha256Hex(once));
+        using var doc = JsonDocument.Parse(once);
+        Assert.Equal(once, CanonicalJson.Canonicalize(doc.RootElement));
+        Assert.Equal(CanonicalJson.Sha256Hex(input), CanonicalJson.Sha256Hex(doc.RootElement));
+    }
+
+    [Fact]
+    public void The_2_to_the_64_double_reaches_one_canonical_text_from_every_accepted_spelling()
+    {
+        foreach (var spelling in new[] { "[18446744073709552000]", "[1.8446744073709552e19]", "[18446744073709551616e0]", "[1.8446744073709551616E+19]" })
+            Assert.Equal("[18446744073709552000]", CanonicalJson.Canonicalize(spelling));
+        Assert.Throws<CanonicalJsonException>(() => CanonicalJson.Canonicalize("[18446744073709551616]"));
+    }
+
+    // Codex #6: 64 containers are accepted and 65 refused, through both overloads, with empty
+    // terminal containers too.
+    [Theory]
+    [InlineData("[", "]", "")]
+    [InlineData("[", "]", "[]")]
+    [InlineData("{\"a\":", "}", "{}")]
+    [InlineData("{\"a\":", "}", "1")]
+    public void Container_depth_is_judged_the_same_by_both_overloads(string open, string close, string innermost)
+    {
+        string Nest(int containers)
+        {
+            // `innermost` counts as one container when it is [] or {}.
+            var extra = innermost is "[]" or "{}" ? 1 : 0;
+            var n = containers - extra;
+            return string.Concat(Enumerable.Repeat(open, n)) + innermost + string.Concat(Enumerable.Repeat(close, n));
+        }
+
+        var ok = Nest(CanonicalJson.MaxDepth);
+        var tooDeep = Nest(CanonicalJson.MaxDepth + 1);
+
+        Assert.Equal(CanonicalJson.Canonicalize(ok), CanonicalJson.Canonicalize(CanonicalJson.Canonicalize(ok)));
+        Assert.Throws<CanonicalJsonException>(() => CanonicalJson.Canonicalize(tooDeep));
+
+        using var okDoc = JsonDocument.Parse(ok, new JsonDocumentOptions { MaxDepth = 200 });
+        using var deepDoc = JsonDocument.Parse(tooDeep, new JsonDocumentOptions { MaxDepth = 200 });
+        Assert.Equal(CanonicalJson.Canonicalize(ok), CanonicalJson.Canonicalize(okDoc.RootElement));
+        Assert.Throws<CanonicalJsonException>(() => CanonicalJson.Canonicalize(deepDoc.RootElement));
+        Assert.Throws<CanonicalJsonException>(() => CanonicalJson.Sha256Hex(deepDoc.RootElement));
+    }
+
+    [Fact]
+    public void Both_overloads_refuse_a_non_positive_limit_the_same_way()
+    {
+        using var doc = JsonDocument.Parse("[1]");
+        Assert.Throws<ArgumentOutOfRangeException>(() => CanonicalJson.Canonicalize("[1]", maxBytes: 0));
+        Assert.Throws<ArgumentOutOfRangeException>(() => CanonicalJson.Canonicalize(doc.RootElement, maxBytes: 0));
     }
 }
