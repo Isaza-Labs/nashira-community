@@ -598,7 +598,7 @@ public class AppDbContext : DbContext
             // HashVersion note on audit_events): otherwise the next `migrations add` would drop them.
             e.Property(x => x.Visibility).HasDefaultValue(ConnectionVisibility.Shared);
             e.Property(x => x.TrustState).HasDefaultValue(ConnectionTrustState.Custom);
-            // Hybrid P1: every existing row is legacy.
+            // Every row that existed before hub connections is legacy.
             e.Property(x => x.Origin).HasDefaultValue(ConnectionOrigin.Legacy);
             // Unique among LIVE integrations only. A plain unique index disagreed with
             // the application's own check, which has always scoped uniqueness to
@@ -635,7 +635,7 @@ public class AppDbContext : DbContext
             // HashVersion note on audit_events): otherwise the next `migrations add` would drop them.
             e.Property(x => x.Visibility).HasDefaultValue(ConnectionVisibility.Shared);
             e.Property(x => x.TrustState).HasDefaultValue(ConnectionTrustState.Custom);
-            // Hybrid P1: every existing row is legacy.
+            // Every row that existed before hub connections is legacy.
             e.Property(x => x.Origin).HasDefaultValue(ConnectionOrigin.Legacy);
             e.HasIndex(x => x.Name).IsUnique().HasFilter("\"IsActive\"");
         });
@@ -649,7 +649,7 @@ public class AppDbContext : DbContext
             e.Property(x => x.InputSchemaJson).HasColumnType("text");
         });
 
-        // Hybrid P1 enforcement (ToolEnforcement.cs).
+        // Hub connection enforcement (ToolEnforcement.cs).
         modelBuilder.Entity<ToolManifest>(e =>
         {
             e.ToTable("tool_manifests");

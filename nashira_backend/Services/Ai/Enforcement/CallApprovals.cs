@@ -2,6 +2,8 @@ using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using Microsoft.EntityFrameworkCore;
+using Npgsql;
+using NpgsqlTypes;
 using nashira_backend.Data.Db;
 using nashira_backend.Data.Models;
 using nashira_backend.Exceptions;
@@ -57,7 +59,7 @@ public sealed class CallApprovalService
         _clock = clock;
     }
 
-    private DateTime Now => _clock.GetUtcNow().UtcDateTime;
+    public DateTime Now => _clock.GetUtcNow().UtcDateTime;
 
     /// <summary>The text a destructive call's approver has to type: the tool's own name.</summary>
     public static string ConfirmTextFor(string toolName) => toolName;
@@ -92,17 +94,24 @@ public sealed class CallApprovalService
     }
 
     /// <summary>
-    /// The requester approves or denies a pending approval. Anyone else is told it does not exist.
-    /// A destructive call on a shared connection can be approved only by a requester who is an admin,
-    /// and only with the confirmation text typed exactly.
+    /// The requester approves or denies a pending approval. Anyone else is told it does not exist (and
+    /// the attempt is recorded). A destructive call on anything but an owner-only connection can be
+    /// approved only by a requester who is an admin, and only with the confirmation text typed exactly.
+    /// The change itself is one conditional update from pending: two decisions racing cannot both
+    /// apply, and a decided, consumed or expired approval cannot be decided again.
     /// </summary>
     public async Task<CallApproval> DecideAsync(Guid approvalId, bool approve, string? confirmText, CancellationToken ct)
     {
         if (!_user.IsAuthenticated) throw new NotFoundException("approval not found");
-        var row = await _db.CallApprovals.FirstOrDefaultAsync(a => a.ApprovalId == approvalId, ct);
-        if (row is null || row.RequesterUserId != _user.UserId) throw new NotFoundException("approval not found");
+        var row = await _db.CallApprovals.AsNoTracking().FirstOrDefaultAsync(a => a.ApprovalId == approvalId, ct);
+        if (row is null) throw new NotFoundException("approval not found");
+        if (row.RequesterUserId != _user.UserId)
+        {
+            await RefusalAuditAsync(row, HybridAuditEvents.Approval.Mismatch, "other_requester", ct);
+            throw new NotFoundException("approval not found");
+        }
         var connection = await ConnectionAccess.FindAsync(_db, row.ConnectionId, ct);
-        if (connection is null || connection.Kind != row.ConnectionKind || !ConnectionAccess.CanUse(connection, _user))
+        if (connection is null || !connection.IsHub || connection.Kind != row.ConnectionKind || !ConnectionAccess.CanUse(connection, _user))
             throw new NotFoundException("approval not found");
 
         if (row.Status != CallApprovalStatus.Pending || row.ConsumedAt is not null)
@@ -110,17 +119,19 @@ public sealed class CallApprovalService
             await RefusalAuditAsync(row, HybridAuditEvents.Approval.Mismatch, NotPendingCode, ct);
             throw new ValidationException("this approval was already decided", NotPendingCode);
         }
-        if (row.ExpiresAt <= Now)
+        var now = Now;
+        if (row.ExpiresAt <= now)
         {
-            row.Status = CallApprovalStatus.Expired;
-            row.DecidedAt = Now;
-            await AuditOrDetachAsync(row, HybridAuditEvents.Approval.Expired, ct);
-            throw new ValidationException("this approval has expired; ask again", ExpiredCode);
+            if (await TransitionAsync(row, CallApprovalStatus.Expired, null, null, now, HybridAuditEvents.Approval.Expired, ct))
+                throw new ValidationException("this approval has expired; ask again", ExpiredCode);
+            await RefusalAuditAsync(row, HybridAuditEvents.Approval.Mismatch, NotPendingCode, ct);
+            throw new ValidationException("this approval was already decided", NotPendingCode);
         }
 
+        string? confirmSha = null;
         if (approve && row.Tier == ToolRiskTier.Destructive)
         {
-            if (connection.Visibility == ConnectionVisibility.Shared && !ConnectionAccess.IsAdmin(_user))
+            if (connection.Visibility != ConnectionVisibility.OwnerOnly && !ConnectionAccess.IsAdmin(_user))
             {
                 await RefusalAuditAsync(row, HybridAuditEvents.Approval.Mismatch, RequiresAdminCode, ct);
                 throw new ForbiddenException("a destructive call on a shared connection must be approved by an administrator", RequiresAdminCode);
@@ -130,15 +141,62 @@ public sealed class CallApprovalService
                 await RefusalAuditAsync(row, HybridAuditEvents.Approval.Mismatch, ConfirmMismatchCode, ct);
                 throw new ValidationException("type the tool name exactly to approve a destructive call", ConfirmMismatchCode);
             }
-            row.ConfirmTextSha256 = Sha256(confirmText!);
+            confirmSha = Sha256(confirmText!);
         }
 
-        row.Status = approve ? CallApprovalStatus.Approved : CallApprovalStatus.Denied;
-        row.ApproverUserId = _user.UserId;
-        row.DecidedAt = Now;
-        await AuditOrDetachAsync(row, approve ? HybridAuditEvents.Approval.Approved : HybridAuditEvents.Approval.Denied, ct);
-        return row;
+        var status = approve ? CallApprovalStatus.Approved : CallApprovalStatus.Denied;
+        if (!await TransitionAsync(row, status, _user.UserId, confirmSha, now,
+                approve ? HybridAuditEvents.Approval.Approved : HybridAuditEvents.Approval.Denied, ct))
+        {
+            // Someone else's decision (or the expiry) got there first.
+            await RefusalAuditAsync(row, HybridAuditEvents.Approval.Mismatch, NotPendingCode, ct);
+            throw new ValidationException("this approval was already decided", NotPendingCode);
+        }
+        return await _db.CallApprovals.AsNoTracking().SingleAsync(a => a.ApprovalId == approvalId, ct);
     }
+
+    /// <summary>
+    /// Moves a pending, unconsumed, unexpired (unless expiring) approval to a new status together with
+    /// its required audit row: on a relational database one conditional UPDATE inside a transaction
+    /// that the audit write joins, so either both happen or neither. False when the row was no longer
+    /// pending.
+    /// </summary>
+    private async Task<bool> TransitionAsync(CallApproval seen, string status, Guid? approver, string? confirmSha, DateTime now,
+        string auditAction, CancellationToken ct)
+    {
+        var expiring = status == CallApprovalStatus.Expired;
+        if (_db.Database.IsRelational())
+        {
+            await using var tx = await _db.Database.BeginTransactionAsync(ct);
+            var changed = await _db.Database.ExecuteSqlInterpolatedAsync($"""
+                UPDATE call_approvals
+                   SET "Status" = {status}, "ApproverUserId" = {Typed("approver", approver, NpgsqlDbType.Uuid)},
+                       "ConfirmTextSha256" = {Typed("confirm", confirmSha, NpgsqlDbType.Text)}, "DecidedAt" = {now}
+                 WHERE "ApprovalId" = {seen.ApprovalId} AND "RequesterUserId" = {seen.RequesterUserId}
+                   AND "Status" = 'pending' AND "ConsumedAt" IS NULL
+                   AND ({expiring} OR "ExpiresAt" > {now})
+                """, ct);
+            if (changed != 1) return false;
+            var after = await _db.CallApprovals.AsNoTracking().SingleAsync(a => a.ApprovalId == seen.ApprovalId, ct);
+            await _audit.LogRequiredAsync(HybridAuditEvents.Approval.EntityType, seen.ApprovalId, auditAction, AuditBody(after), ct);
+            await tx.CommitAsync(ct);
+            return true;
+        }
+
+        // The in-memory provider (tests) has no transactions; the same condition, on the tracked row.
+        var row = await _db.CallApprovals.FirstAsync(a => a.ApprovalId == seen.ApprovalId, ct);
+        if (row.Status != CallApprovalStatus.Pending || row.ConsumedAt is not null || (!expiring && row.ExpiresAt <= now))
+            return false;
+        row.Status = status;
+        row.ApproverUserId = approver;
+        row.ConfirmTextSha256 = confirmSha;
+        row.DecidedAt = now;
+        await AuditOrDetachAsync(row, auditAction, ct);
+        return true;
+    }
+
+    private static NpgsqlParameter Typed(string name, object? value, NpgsqlDbType type) =>
+        new(name, type) { Value = value ?? DBNull.Value };
 
     /// <summary>
     /// Consumes an approved approval for exactly this call, once. On a relational database this is one
@@ -152,16 +210,21 @@ public sealed class CallApprovalService
         bool consumed;
         if (_db.Database.IsRelational())
         {
+            // Nullable fields compare with IS NOT DISTINCT FROM against typed parameters: no sentinel can
+            // stand in for "none".
             var ids = await _db.Database.SqlQuery<Guid>($"""
                 UPDATE call_approvals SET "ConsumedAt" = {now}
                 WHERE "ApprovalId" = {approvalId}
-                  AND "Status" = 'approved' AND "ConsumedAt" IS NULL AND "ExpiresAt" > {now}
+                  AND "Status" = 'approved' AND "ConsumedAt" IS NULL
+                  AND "ExpiresAt" > {now} AND "ExpiresAt" > clock_timestamp()
+                  AND "ApproverUserId" IS NOT NULL
+                  AND ("Tier" <> 'destructive' OR "ConfirmTextSha256" = {Sha256(ConfirmTextFor(b.ToolName))})
                   AND "RequesterUserId" = {b.RequesterUserId}
-                  AND COALESCE("ConversationId", '00000000-0000-0000-0000-000000000000'::uuid) = {b.ConversationId ?? Guid.Empty}
-                  AND COALESCE("RunId", '00000000-0000-0000-0000-000000000000'::uuid) = {b.RunId ?? Guid.Empty}
-                  AND COALESCE("StepSeq", -1) = {b.StepSeq ?? -1}
+                  AND "ConversationId" IS NOT DISTINCT FROM {Typed("conversation", b.ConversationId, NpgsqlDbType.Uuid)}
+                  AND "RunId" IS NOT DISTINCT FROM {Typed("run", b.RunId, NpgsqlDbType.Uuid)}
+                  AND "StepSeq" IS NOT DISTINCT FROM {Typed("step", b.StepSeq, NpgsqlDbType.Integer)}
                   AND "ConnectionKind" = {b.ConnectionKind} AND "ConnectionId" = {b.ConnectionId}
-                  AND COALESCE("CredentialBindingId", '') = {b.CredentialBindingId ?? string.Empty}
+                  AND "CredentialBindingId" IS NOT DISTINCT FROM {Typed("binding", b.CredentialBindingId, NpgsqlDbType.Text)}
                   AND "ToolName" = {b.ToolName} AND "ToolSha256" = {b.ToolSha256}
                   AND "ArgsSha256" = {b.ArgsSha256} AND "Tier" = {b.Tier}
                 RETURNING "ApprovalId" AS "Value"
@@ -182,6 +245,13 @@ public sealed class CallApprovalService
         }
 
         var current = await _db.CallApprovals.AsNoTracking().FirstOrDefaultAsync(a => a.ApprovalId == approvalId, ct);
+        // Expiry is checked again now that the statement has returned: time spent waiting on the
+        // database must not stretch an approval. Too late means spent and refused.
+        if (consumed && current!.ExpiresAt <= Now)
+        {
+            await AuditMismatchAsync(approvalId, "expired", b, ct);
+            return false;
+        }
         if (consumed)
         {
             await _audit.LogRequiredAsync(HybridAuditEvents.Approval.EntityType, approvalId, HybridAuditEvents.Approval.Consumed,
@@ -189,13 +259,21 @@ public sealed class CallApprovalService
             return true;
         }
 
-        // Why not: for the audit trail only. Nothing here authorizes anything.
-        var reason = current is null ? "unknown"
-            : current.RequesterUserId != b.RequesterUserId ? "other_requester"
-            : current.ConsumedAt is not null ? "consumed"
-            : current.Status != CallApprovalStatus.Approved ? "not_approved"
-            : current.ExpiresAt <= now ? "expired"
-            : "binding_mismatch";
+        await AuditMismatchAsync(approvalId, current is null ? "unknown" : WhyNot(current, b, now), b, ct);
+        return false;
+    }
+
+    /// <summary>Why an approval does not authorize a call: for the audit trail only.</summary>
+    public static string WhyNot(CallApproval current, ApprovalBinding b, DateTime now) =>
+        current.RequesterUserId != b.RequesterUserId ? "other_requester"
+        : current.ConsumedAt is not null ? "consumed"
+        : current.Status != CallApprovalStatus.Approved ? "not_approved"
+        : current.ExpiresAt <= now ? "expired"
+        : "binding_mismatch";
+
+    /// <summary>Records an approval id that authorized nothing (expired, or a mismatch with its reason).</summary>
+    public async Task AuditMismatchAsync(Guid approvalId, string reason, ApprovalBinding b, CancellationToken ct)
+    {
         try
         {
             await _audit.LogRequiredAsync(HybridAuditEvents.Approval.EntityType, approvalId,
@@ -206,16 +284,17 @@ public sealed class CallApprovalService
         {
             // Refused either way.
         }
-        return false;
     }
 
     /// <summary>The consume predicate (the relational UPDATE says the same in SQL).</summary>
     public static bool Matches(CallApproval a, ApprovalBinding b, DateTime now) =>
         a.Status == CallApprovalStatus.Approved && a.ConsumedAt is null && a.ExpiresAt > now
+        && a.ApproverUserId is not null
+        && (a.Tier != ToolRiskTier.Destructive || a.ConfirmTextSha256 == Sha256(ConfirmTextFor(b.ToolName)))
         && a.RequesterUserId == b.RequesterUserId
         && a.ConversationId == b.ConversationId && a.RunId == b.RunId && a.StepSeq == b.StepSeq
         && a.ConnectionKind == b.ConnectionKind && a.ConnectionId == b.ConnectionId
-        && (a.CredentialBindingId ?? string.Empty) == (b.CredentialBindingId ?? string.Empty)
+        && a.CredentialBindingId == b.CredentialBindingId
         && a.ToolName == b.ToolName && a.ToolSha256 == b.ToolSha256 && a.ArgsSha256 == b.ArgsSha256 && a.Tier == b.Tier;
 
     private async Task AuditOrDetachAsync(CallApproval row, string action, CancellationToken ct)
@@ -262,8 +341,11 @@ public sealed class CallApprovalService
 }
 
 /// <summary>
-/// A preview of a call's arguments that can be shown and stored: the canonical JSON with the values
-/// of secret-looking keys and of credential-shaped strings replaced, and cut to a fixed length.
+/// A preview of a call's arguments that can be shown and stored. It is written from the canonical
+/// arguments (sorted keys, canonical numbers), keeps numbers as numbers, replaces the values of
+/// secret-looking keys, credential-shaped strings and keys that themselves look like credentials,
+/// strips control, bidi and zero-width characters from what remains (so a value cannot dress itself
+/// up as something else on the card), and is cut to a fixed length.
 /// </summary>
 public static class ArgsPreview
 {
@@ -271,44 +353,141 @@ public static class ArgsPreview
     public const string Redacted = "[redacted]";
 
     private static readonly string[] SecretKeyParts =
-        ["pass", "secret", "token", "apikey", "api_key", "auth", "cookie", "credential", "private", "session", "bearer", "key"];
+        ["pass", "pwd", "secret", "token", "apikey", "api_key", "auth", "cookie", "credential", "private", "session", "bearer", "key",
+         "dsn", "connectionstring", "connection_string", "conn_str", "connstr"];
+
+    // Short names that are a secret only as a whole word of the key (pw, pin), not inside another word.
+    private static readonly HashSet<string> SecretKeyWords = new(StringComparer.OrdinalIgnoreCase) { "pw", "pin", "otp", "mfa" };
+
+    // A value that talks about a secret ("the password is ...") is hidden whole.
+    private static readonly System.Text.RegularExpressions.Regex SecretWords = new(
+        @"(?i)(?<![a-z])(?:pass(?:word|wd|phrase)?|pwd|secret|token|api[ _-]?key|access[ _-]?key|private[ _-]?key|credential|bearer)s?(?![a-z])",
+        System.Text.RegularExpressions.RegexOptions.None, TimeSpan.FromMilliseconds(100));
+
+    private static bool SecretKey(string key)
+    {
+        if (SecretKeyParts.Any(p => key.Contains(p, StringComparison.OrdinalIgnoreCase))) return true;
+        // camelCase and separators split the key into words: userPw, pw, db-pin.
+        var words = System.Text.RegularExpressions.Regex.Split(
+            System.Text.RegularExpressions.Regex.Replace(key, "([a-z0-9])([A-Z])", "$1 $2"), "[^A-Za-z0-9]+");
+        return words.Any(SecretKeyWords.Contains);
+    }
+
+    private static bool SecretValue(string s)
+    {
+        try
+        {
+            return CredentialShapes.LooksLikeCredential(s) || SecretWords.IsMatch(s);
+        }
+        catch (System.Text.RegularExpressions.RegexMatchTimeoutException)
+        {
+            return true;
+        }
+    }
 
     public static string For(JsonElement args)
     {
-        var text = JsonSerializer.Serialize(Redact(args, null));
+        JsonElement source = args;
+        try
+        {
+            using var doc = JsonDocument.Parse(nashira_backend.Services.Security.CanonicalJson.Canonicalize(args));
+            source = doc.RootElement.Clone();
+        }
+        catch (nashira_backend.Services.Security.CanonicalJsonException)
+        {
+            // Shown as sent, still redacted; such arguments are refused before anything runs.
+        }
+        using var buffer = new MemoryStream();
+        using (var writer = new Utf8JsonWriter(buffer))
+            Write(writer, source, null);
+        var text = Encoding.UTF8.GetString(buffer.ToArray());
         return text.Length <= MaxChars ? text : text[..MaxChars] + "…";
     }
 
-    private static object? Redact(JsonElement e, string? key)
+    private static void Write(Utf8JsonWriter w, JsonElement e, string? key)
     {
-        if (key is not null && SecretKeyParts.Any(p => key.Contains(p, StringComparison.OrdinalIgnoreCase)))
-            return Redacted;
-        return e.ValueKind switch
+        if (key is not null && SecretKey(key))
         {
-            JsonValueKind.Object => e.EnumerateObject().ToDictionary(p => p.Name, p => Redact(p.Value, p.Name)),
-            JsonValueKind.Array => e.EnumerateArray().Select(v => Redact(v, null)).ToList(),
-            JsonValueKind.String => CredentialShapes.LooksLikeCredential(e.GetString()!) ? Redacted : e.GetString(),
-            JsonValueKind.Number => e.GetRawText(),
-            JsonValueKind.True => true,
-            JsonValueKind.False => false,
-            _ => null,
-        };
+            w.WriteStringValue(Redacted);
+            return;
+        }
+        switch (e.ValueKind)
+        {
+            case JsonValueKind.Object:
+                w.WriteStartObject();
+                var hidden = 0;
+                foreach (var p in e.EnumerateObject())
+                {
+                    var name = CredentialShapes.LooksLikeCredential(p.Name) || (SecretWords.IsMatch(p.Name) && p.Name.Any(char.IsWhiteSpace))
+                        ? $"{Redacted}#{++hidden}" : Clean(p.Name);
+                    w.WritePropertyName(name);
+                    Write(w, p.Value, p.Name);
+                }
+                w.WriteEndObject();
+                break;
+            case JsonValueKind.Array:
+                w.WriteStartArray();
+                foreach (var v in e.EnumerateArray()) Write(w, v, null);
+                w.WriteEndArray();
+                break;
+            case JsonValueKind.String:
+                var s = e.GetString()!;
+                w.WriteStringValue(SecretValue(s) ? Redacted : Clean(s));
+                break;
+            case JsonValueKind.Number:
+                w.WriteRawValue(e.GetRawText());
+                break;
+            case JsonValueKind.True:
+            case JsonValueKind.False:
+                w.WriteBooleanValue(e.GetBoolean());
+                break;
+            default:
+                w.WriteNullValue();
+                break;
+        }
+    }
+
+    // C0 and C1 controls, and the format characters (bidi overrides, zero-width), are dropped.
+    private static string Clean(string s)
+    {
+        var sb = new StringBuilder(s.Length);
+        foreach (var c in s)
+            if (!char.IsControl(c) && char.GetUnicodeCategory(c) != System.Globalization.UnicodeCategory.Format) sb.Append(c);
+        return sb.ToString();
     }
 }
 
 /// <summary>Strings that look like credentials, wherever they appear. One list for previews and screening.</summary>
 public static class CredentialShapes
 {
+    private static readonly TimeSpan Limit = TimeSpan.FromMilliseconds(100);
+
     private static readonly System.Text.RegularExpressions.Regex[] Patterns =
     [
-        new(@"AKIA[0-9A-Z]{16}"),
-        new(@"\bgh[pousr]_[A-Za-z0-9]{20,}"),
-        new(@"\bxox[abprs]-[A-Za-z0-9-]{10,}"),
-        new(@"-----BEGIN [A-Z ]*PRIVATE KEY-----"),
-        new(@"(?i)\bbearer\s+[A-Za-z0-9._~+/=-]{16,}"),
-        new(@"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}"),
-        new(@"\bsk-[A-Za-z0-9]{20,}"),
+        new(@"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b", System.Text.RegularExpressions.RegexOptions.None, Limit),
+        new(@"\bgh[pousr]_[A-Za-z0-9]{20,}", System.Text.RegularExpressions.RegexOptions.None, Limit),
+        new(@"\bxox[abprs]-[A-Za-z0-9-]{10,}", System.Text.RegularExpressions.RegexOptions.None, Limit),
+        new(@"-----BEGIN [A-Z ]*PRIVATE KEY-----", System.Text.RegularExpressions.RegexOptions.None, Limit),
+        new(@"(?i)\b(?:bearer|basic)\s+[A-Za-z0-9._~+/=-]{12,}", System.Text.RegularExpressions.RegexOptions.None, Limit),
+        new(@"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}", System.Text.RegularExpressions.RegexOptions.None, Limit),
+        new(@"\bsk-[A-Za-z0-9]{20,}", System.Text.RegularExpressions.RegexOptions.None, Limit),
+        // key=value secrets inside a connection string or query string (Password=...;  pwd=...&).
+        new(@"(?i)(?<![a-z])(?:password|passwd|pwd|pw|secret|token|api[_-]?key|access[_-]?key|client[_-]?secret|sharedaccesskey|accountkey)\s*[=:]\s*[^\s;&,]+",
+            System.Text.RegularExpressions.RegexOptions.None, Limit),
+        // user:password@ in a URL.
+        new(@"[a-z][a-z0-9+.-]*://[^/\s:@]+:[^/\s@]+@", System.Text.RegularExpressions.RegexOptions.IgnoreCase, Limit),
     ];
 
-    public static bool LooksLikeCredential(string s) => Patterns.Any(p => p.IsMatch(s));
+    /// <summary>True when the text matches a credential shape, or is too costly to check (fail closed).</summary>
+    public static bool LooksLikeCredential(string s)
+    {
+        try
+        {
+            return Patterns.Any(p => p.IsMatch(s));
+        }
+        catch (System.Text.RegularExpressions.RegexMatchTimeoutException)
+        {
+            return true;
+        }
+    }
 }

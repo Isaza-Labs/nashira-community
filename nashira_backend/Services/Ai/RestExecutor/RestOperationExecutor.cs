@@ -114,9 +114,7 @@ public sealed class RestOperationExecutor : IRestOperationExecutor
             // Naming both is the point: with a source given, "not found" means this source
             // does not define it, and falling back to another one would be the silent
             // mis-resolution the scope exists to prevent.
-            return Fail(string.IsNullOrWhiteSpace(source)
-                ? $"operation '{operationId}' not found"
-                : $"operation '{operationId}' not found in source '{source}'");
+            return OperationNotFound(operationId, source);
 
         var spec = await _db.AiApiSpecs.AsNoTracking()
             .FirstOrDefaultAsync(s => s.Api == op.Api && s.IsActive, cts.Token);
@@ -519,6 +517,11 @@ public sealed class RestOperationExecutor : IRestOperationExecutor
         try { return JsonDocument.Parse(raw).RootElement.Clone(); }
         catch { return JsonSerializer.SerializeToElement(new { raw }); }
     }
+
+    // An operation id that names nothing (in this source, when one is given).
+    internal static RestExecutionResult OperationNotFound(string operationId, string? source) => Fail(string.IsNullOrWhiteSpace(source)
+        ? $"operation '{operationId}' not found"
+        : $"operation '{operationId}' not found in source '{source}'");
 
     private static RestExecutionResult Fail(string error, string? code = null) => new()
     {

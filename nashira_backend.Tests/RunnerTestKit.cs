@@ -34,12 +34,15 @@ internal sealed class RunnerTestKit : IAsyncDisposable
     public RunnerTestKit(
         ScriptedHttp http, RecordingSink? sink = null, int deadlineSeconds = 240, string providerType = "custom",
         ICurrentUser? caller = null, string providerConfig = "{}",
-        Func<ICurrentUser, AppDbContext, (ToolRegistry Registry, ToolDispatcher Dispatcher)>? tools = null)
+        Func<ICurrentUser, AppDbContext, (ToolRegistry Registry, ToolDispatcher Dispatcher)>? tools = null,
+        string? databaseName = null)
     {
         Http = http;
         Sink = sink ?? new RecordingSink();
         Db = new AppDbContext(new DbContextOptionsBuilder<AppDbContext>()
-            .UseInMemoryDatabase($"runner-kit-{Guid.NewGuid()}").Options);
+            .UseInMemoryDatabase(databaseName ?? $"runner-kit-{Guid.NewGuid()}").Options);
+        // Kits that share a database (one per turn, as each request has its own scope) seed it once.
+        if (!Db.AIProviders.Any())
         Db.AIProviders.Add(new AIProvider
         {
             AIProviderId = Guid.NewGuid(),

@@ -32,6 +32,17 @@ public class AiChatController : ControllerBase
             await Response.WriteAsJsonAsync(new { error = "message is required" }, ct);
             return;
         }
+        // An all-zero id is no conversation; and a turn offers at most a handful of exact-call approvals.
+        if (request.ConversationId == Guid.Empty
+            || request.ApprovalIds is { Count: > Services.Ai.Enforcement.ToolCallGate.MaxOfferedApprovals })
+        {
+            Response.StatusCode = StatusCodes.Status400BadRequest;
+            await Response.WriteAsJsonAsync(new
+            {
+                error = $"conversation_id must not be all zeros, and approval_ids may hold at most {Services.Ai.Enforcement.ToolCallGate.MaxOfferedApprovals} ids",
+            }, ct);
+            return;
+        }
 
         Response.Headers.ContentType = "text/event-stream";
         Response.Headers.CacheControl = "no-cache";

@@ -39,7 +39,8 @@ public sealed class ToolDispatcher
     private int _mutationsUsed;
     private HashSet<string> _approved = new(StringComparer.OrdinalIgnoreCase);
     // Calls on hub connections go through the gate (per-tool grants, tiers, exact-call approvals);
-    // name approvals do not apply to them. Null only where no hub connection can exist (tests).
+    // name approvals do not apply to them. The constructor DI uses requires it; it is null only
+    // through the internal constructor, for tests where no hub connection exists.
     private readonly IToolCallGate? _gate;
     // Exact-call approvals the client offered for this turn (ids only; each is checked against the call).
     private IReadOnlyCollection<Guid> _approvalIds = [];
@@ -49,9 +50,19 @@ public sealed class ToolDispatcher
         PermissionClassifier permissions, IToolResourceGuard resources,
         IToolAutonomyResolver autonomy, IAuditLogger audit,
         SelfCorrectionEngine selfCorrection, ILogger<ToolDispatcher> logger,
-        ITraceLogger trace, IToolCallGate? gate = null)
+        ITraceLogger trace, IToolCallGate gate)
+        : this(registry, sp, user, permissions, resources, autonomy, audit, selfCorrection, logger, trace)
     {
-        _gate = gate;
+        _gate = gate ?? throw new ArgumentNullException(nameof(gate));
+    }
+
+    internal ToolDispatcher(
+        ToolRegistry registry, IServiceProvider sp, ICurrentUser user,
+        PermissionClassifier permissions, IToolResourceGuard resources,
+        IToolAutonomyResolver autonomy, IAuditLogger audit,
+        SelfCorrectionEngine selfCorrection, ILogger<ToolDispatcher> logger,
+        ITraceLogger trace)
+    {
         _trace = trace;
         _registry = registry;
         _sp = sp;
@@ -72,7 +83,18 @@ public sealed class ToolDispatcher
 
     // Approval ids the client sent back for this turn. Each is only ever consumed for the exact call
     // it was given for; an id never approves anything by itself.
-    public void OfferApprovals(IEnumerable<Guid> ids) => _approvalIds = ids.Distinct().ToList();
+    public void OfferApprovals(IEnumerable<Guid> ids) => _approvalIds = ids.Distinct().Take(ToolCallGate.MaxOfferedApprovals).ToList();
+
+    /// <summary>
+    /// What may be shown and recorded of a hub call's arguments (the redacted preview), or null for a
+    /// call that does not reach a hub connection (shown as before).
+    /// </summary>
+    public async Task<JsonElement?> HubDisplayArgsAsync(string toolName, JsonElement args, CancellationToken ct)
+    {
+        toolName = CanonicalName(toolName);
+        if (_gate is null || await _gate.ResolveChatCallAsync(toolName, args, ct) is not { } call) return null;
+        return JsonSerializer.SerializeToElement(new { args_preview = ArgsPreview.For(call.Args) });
+    }
 
     // Tools the user approved for this turn — checked by the runner before dispatch.
     public void ApproveTools(IEnumerable<string> names) =>
@@ -87,6 +109,7 @@ public sealed class ToolDispatcher
     public async Task<string?> RequiresConfirmationAsync(
         string toolName, JsonElement args, CancellationToken ct)
     {
+        toolName = CanonicalName(toolName);
         // A hub call is approved per exact call by the gate, never by name.
         if (_gate is not null && await _gate.ResolveChatCallAsync(toolName, args, ct) is not null) return null;
 
@@ -104,11 +127,15 @@ public sealed class ToolDispatcher
         return tier;
     }
 
-    public async Task<ToolCallOutput> DispatchAsync(string toolName, JsonElement args, CancellationToken ct)
+    public async Task<ToolCallOutput> DispatchAsync(
+        string toolName, JsonElement args, CancellationToken ct, Func<JsonElement, Task>? onHubStart = null)
     {
         var sw = System.Diagnostics.Stopwatch.StartNew();
 
         var entry = _registry.Get(toolName);
+        // The registry finds a tool whatever the case of its name; every later decision (the gate, the
+        // name approvals, the permission matrix) uses the registered name.
+        if (entry is not null) toolName = entry.Name;
         if (entry is null)
         {
             _logger.LogWarning("ai.tool.dispatch.unknown tool={Tool}", toolName);
@@ -116,6 +143,13 @@ public sealed class ToolDispatcher
                 new { tool = toolName }, error: "unknown tool");
             return ToolCallOutput.Error($"unknown tool: {toolName}");
         }
+
+        // A call that reaches a hub connection is the gate's from the first check to the last: role,
+        // access, manifest, grants, the legacy deny rows and the arguments, in that order, each outcome
+        // audited. It runs with the canonical arguments the gate checked, is never retried with other
+        // arguments, and its record is the gate's (which holds the arguments' hash, not their values).
+        if (_gate is not null && await _gate.ResolveChatCallAsync(toolName, args, ct) is { } hubCall)
+            return await DispatchHubAsync(entry, toolName, hubCall, sw, onHubStart, ct);
 
         var role = _user.Roles.FirstOrDefault() ?? "viewer";
         if (!_permissions.IsAllowed(toolName, role, _user))
@@ -155,26 +189,6 @@ public sealed class ToolDispatcher
                 $"mutation budget exceeded ({_mutationsUsed}/{MutationBudget}). Summarize what changed and ask the user to re-authorize before more mutations this turn.");
         }
 
-        if (_gate is not null && await _gate.ResolveChatCallAsync(toolName, args, ct) is { } hubCall)
-        {
-            var gate = await _gate.EvaluateAsync(hubCall, ToolCallSurface.Chat, ct);
-            if (gate.ApprovalPossible)
-            {
-                // Every gate passed and the tier needs this exact call approved: run only on a consumed
-                // approval; otherwise the user is asked (a new pending approval) and nothing runs.
-                var approval = await _gate.AuthorizeOrRequestAsync(hubCall, gate, _approvalIds, ConversationId, ct);
-                if (approval.Ticket is { } ticket) return ToolCallOutput.NeedsApproval(ticket);
-                if (!approval.Authorized)
-                    return ToolCallOutput.Refused(approval.RefusalCode!, ToolCallRefusal.Message(approval.RefusalCode!));
-            }
-            else if (!gate.Allowed)
-            {
-                _trace.Event(TraceEvent.CategoryTool, $"tool.{toolName}",
-                    new { tool = toolName, gate = "hub", code = gate.RefusalCode }, error: gate.RefusalCode);
-                return ToolCallOutput.Refused(gate.RefusalCode!, gate.Message);
-            }
-        }
-
         var handler = (IToolHandler)_sp.GetRequiredService(entry.HandlerType);
         // Reads are not audited — only mutations are — so for the majority of what the
         // agent does, this row is the only record that the call happened at all.
@@ -207,6 +221,10 @@ public sealed class ToolDispatcher
 
         if (correction.Strategy == SelfCorrectionEngine.StrategyParameterAdjust && correction.CorrectedArgs is { } corrected)
         {
+            // A corrected call is a new call. One that would reach a hub connection is not run here: it
+            // goes back to the model, and through the gate if it is proposed again.
+            if (_gate is not null && await _gate.ResolveChatCallAsync(toolName, corrected, ct) is not null)
+                return new ToolCallOutput { Success = false, Result = result };
             _logger.LogInformation("ai.tool.selfcorrect.retry tool={Tool} source={Source}", toolName, correction.Source);
             var (retryResult, retryError, _) = await RunAsync(handler, corrected, ct);
             if (counts) await AuditAsync(toolName, corrected, retryError is null, retryError, ct);
@@ -219,6 +237,66 @@ public sealed class ToolDispatcher
 
         return new ToolCallOutput { Success = false, Result = result };
     }
+
+    private async Task<ToolCallOutput> DispatchHubAsync(
+        ToolEntry entry, string toolName, HubToolCall hubCall, System.Diagnostics.Stopwatch sw,
+        Func<JsonElement, Task>? onHubStart, CancellationToken ct)
+    {
+        var gate = await _gate!.EvaluateAsync(hubCall, ToolCallSurface.Chat, ct);
+        if (gate.RefusalCode == ToolCallRefusal.NotFound)
+        {
+            // Someone else's owner-only connection answers exactly as one that does not exist.
+            _trace.Event(TraceEvent.CategoryTool, $"tool.{toolName}", new { tool = toolName, gate = "hub" }, error: "not found");
+            return new ToolCallOutput { Success = false, Result = HubNotFound(toolName, hubCall) };
+        }
+
+        var mutating = gate.Tier is ToolRiskTier.Write or ToolRiskTier.Destructive;
+        if (gate.ApprovalPossible)
+        {
+            if (_mutationsUsed >= MutationBudget)
+                return ToolCallOutput.Error(
+                    $"mutation budget exceeded ({_mutationsUsed}/{MutationBudget}). Summarize what changed and ask the user to re-authorize before more mutations this turn.");
+            // Every gate passed and the tier needs this exact call approved: run only on a consumed
+            // approval; otherwise the user is asked (a new pending approval) and nothing runs.
+            var approval = await _gate.AuthorizeOrRequestAsync(hubCall, gate, _approvalIds, ConversationId, ct);
+            if (approval.Ticket is { } ticket) return ToolCallOutput.NeedsApproval(ticket);
+            if (!approval.Authorized)
+                return ToolCallOutput.Refused(approval.RefusalCode!, ToolCallRefusal.Message(approval.RefusalCode!));
+            _approvalIds = _approvalIds.Where(id => id != approval.ApprovalId).ToList();
+        }
+        else if (!gate.Allowed)
+        {
+            _trace.Event(TraceEvent.CategoryTool, $"tool.{toolName}",
+                new { tool = toolName, gate = "hub", code = gate.RefusalCode }, error: gate.RefusalCode);
+            return ToolCallOutput.Refused(gate.RefusalCode!, gate.Message);
+        }
+
+        var canonical = gate.CanonicalArgs ?? throw new InvalidOperationException("an allowed hub call has canonical arguments");
+        if (onHubStart is not null)
+            await onHubStart(JsonSerializer.SerializeToElement(new { args_preview = ArgsPreview.For(canonical) }));
+
+        var handler = (IToolHandler)_sp.GetRequiredService(entry.HandlerType);
+        using var trace = _trace.Begin(TraceEvent.CategoryTool, $"tool.{toolName}", new { tool = toolName, mutating, hub = true });
+        var (result, error, _) = await RunAsync(handler, ToolCallGate.ExecutionArgs(hubCall, canonical), ct);
+        if (error is null) trace.Complete(new { tool = toolName, mutating });
+        else trace.Fail("the hub tool reported an error", new { tool = toolName, mutating });
+        if (mutating) _mutationsUsed++;
+        _logger.LogInformation(
+            "ai.tool.dispatch.end tool={Tool} hub=true elapsed_ms={Elapsed} mutations={Used}/{Budget} ok={Ok}",
+            toolName, sw.ElapsedMilliseconds, _mutationsUsed, MutationBudget, error is null);
+        return new ToolCallOutput { Success = error is null, Result = result };
+    }
+
+    // The registered spelling of a tool's name (the registry finds names whatever their case).
+    private string CanonicalName(string toolName) => _registry.Get(toolName)?.Name ?? toolName;
+
+    // What the handler itself answers for a connection that does not exist.
+    private static JsonElement HubNotFound(string toolName, HubToolCall call) => toolName switch
+    {
+        "mcp_call" => Handlers.McpCallHandler.UnknownServer(call.Connection.Name),
+        _ => Handlers.ExecuteOperationHandler.Output(
+            RestExecutor.RestOperationExecutor.OperationNotFound(call.ToolName["operation:".Length..], null)),
+    };
 
     private async Task<(JsonElement Result, string? Error, bool Denied)> RunAsync(
         IToolHandler handler, JsonElement args, CancellationToken ct)

@@ -348,7 +348,25 @@ public sealed class RestCallSnippetHandler : ISnippetHandler
     private readonly ISecretResolver _secrets;
     private readonly IHttpClientFactory _httpFactory;
 
+    // Catalogued operations on hub integrations go through the gate. The constructor DI uses requires
+    // it; it is null only through the internal constructor, for tests where no hub connection exists.
+    private readonly IToolCallGate? _gate;
+
+    // An absent part is JSON null to the gate, and absent again (default) to the executor.
+    private static readonly JsonElement JsonNull = JsonDocument.Parse("null").RootElement.Clone();
+    private static JsonElement OrNull(JsonElement e) => e.ValueKind == JsonValueKind.Undefined ? JsonNull : e;
+    private static JsonElement Given(JsonElement canonical, string key) =>
+        canonical.TryGetProperty(key, out var v) && v.ValueKind != JsonValueKind.Null ? v : default;
+
     public RestCallSnippetHandler(
+        IRestOperationExecutor executor, IUrlGuard urlGuard, ISecretResolver secrets, IHttpClientFactory httpFactory,
+        IToolCallGate gate)
+        : this(executor, urlGuard, secrets, httpFactory)
+    {
+        _gate = gate ?? throw new ArgumentNullException(nameof(gate));
+    }
+
+    internal RestCallSnippetHandler(
         IRestOperationExecutor executor, IUrlGuard urlGuard, ISecretResolver secrets, IHttpClientFactory httpFactory)
     {
         _executor = executor;
@@ -384,8 +402,33 @@ public sealed class RestCallSnippetHandler : ISnippetHandler
         // catalogued form). It SCOPES the lookup rather than merely annotating it: two
         // catalogued specs sharing an id otherwise resolve to whichever one the index kept,
         // with that upstream's credentials, and the step succeeds either way.
+        var source = Str(request.Input, "source");
+        if (_gate is not null)
+        {
+            var given = JsonSerializer.SerializeToElement(new Dictionary<string, JsonElement>
+            {
+                ["path_params"] = OrNull(pathParams), ["query_params"] = OrNull(queryParams), ["body"] = OrNull(body),
+            });
+            if (await _gate.ResolveOperationAsync(operationId, source, given, ct) is { } hubCall)
+            {
+                var gate = await _gate.EvaluateAsync(hubCall, ToolCallSurface.Workflow, ct);
+                if (gate.RefusalCode == ToolCallRefusal.NotFound)
+                {
+                    // Someone else's owner-only integration answers exactly as an operation that does not exist.
+                    var missing = RestOperationExecutor.OperationNotFound(operationId, source);
+                    return SnippetResult.Fail(missing.Error!, "rest_error", retryable: true);
+                }
+                if (!gate.Allowed) return SnippetResult.Fail(gate.Message, gate.RefusalCode, retryable: false);
+                // Runs exactly the canonical arguments the gate checked.
+                var canonical = gate.CanonicalArgs!.Value;
+                pathParams = Given(canonical, "path_params");
+                queryParams = Given(canonical, "query_params");
+                body = Given(canonical, "body");
+            }
+        }
+
         var result = await _executor.ExecuteAsync(
-            operationId, pathParams, queryParams, body, ct, source: Str(request.Input, "source"));
+            operationId, pathParams, queryParams, body, ct, source: source);
 
         // A coded failure (a refused redirect) is a configuration fault, so it is not retried;
         // the uncoded errors (timeouts, transport failures) still are.
@@ -578,14 +621,19 @@ public sealed class McpCallSnippetHandler : ISnippetHandler
     private readonly AppDbContext _db;
     private readonly IMcpServerService _mcp;
 
-    public McpCallSnippetHandler(AppDbContext db, IMcpServerService mcp, IToolCallGate? gate = null)
+    public McpCallSnippetHandler(AppDbContext db, IMcpServerService mcp, IToolCallGate gate) : this(db, mcp)
+    {
+        _gate = gate ?? throw new ArgumentNullException(nameof(gate));
+    }
+
+    // Without a gate: only for tests where no hub connection exists.
+    internal McpCallSnippetHandler(AppDbContext db, IMcpServerService mcp)
     {
         _db = db;
         _mcp = mcp;
-        _gate = gate;
     }
 
-    // Hub servers: grants, tiers and approvals (P1). A write step on a hub server is refused until
+    // Hub servers: grants, tiers and approvals. A write step on a hub server is refused until
     // workflow-held approvals exist (P6). Null only where no hub connection can exist (tests).
     private readonly IToolCallGate? _gate;
 
@@ -614,7 +662,12 @@ public sealed class McpCallSnippetHandler : ISnippetHandler
         if (_gate is not null && await _gate.ResolveMcpAsync(server, toolName!.Trim(), arguments, ct) is { } hubCall)
         {
             var gate = await _gate.EvaluateAsync(hubCall, ToolCallSurface.Workflow, ct);
+            // Someone else's owner-only server answers exactly as one that does not exist.
+            if (gate.RefusalCode == ToolCallRefusal.NotFound)
+                return SnippetResult.Fail($"no MCP server named '{serverName}' is registered", "not_found");
             if (!gate.Allowed) return SnippetResult.Fail(gate.Message, gate.RefusalCode, retryable: false);
+            // Runs exactly the canonical arguments the gate checked.
+            arguments = gate.CanonicalArgs!.Value;
         }
 
         try

@@ -17,6 +17,7 @@ public static class ToolCallRefusal
     public const string ScreenRefused = "screen_refused";
     public const string ApprovalRequired = "approval_required";
     public const string ApprovalRefused = "approval_refused";
+    public const string ApprovalRequiresAdmin = "approval_requires_admin";
     public const string ManualWriteRefused = "hub_write_not_available_here";
     public const string AuditFailed = "audit_failed";
 
@@ -35,6 +36,7 @@ public static class ToolCallRefusal
         ScreenRefused => "The call's arguments were refused by screening; no approval can be issued for them.",
         ApprovalRequired => "This call needs your approval of this exact call before it runs.",
         ApprovalRefused => "No valid approval matches this exact call; it was not run.",
+        ApprovalRequiresAdmin => "A destructive call on a shared connection can only be run by an administrator.",
         ManualWriteRefused => "Write and destructive tools of hub connections cannot be called from this endpoint.",
         AuditFailed => "The call could not be recorded, so it was not run.",
         _ => "The call was refused.",

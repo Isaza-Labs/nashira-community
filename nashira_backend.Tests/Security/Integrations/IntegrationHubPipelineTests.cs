@@ -12,6 +12,8 @@ using Microsoft.Extensions.Options;
 using nashira_backend.Configuration;
 using nashira_backend.Controllers;
 using nashira_backend.Data.Db;
+using nashira_backend.Data.Models;
+using nashira_backend.Exceptions;
 using nashira_backend.Services.Ai.Enforcement;
 using nashira_backend.Services.Audit;
 using nashira_backend.Services.Identity;
@@ -52,6 +54,8 @@ public sealed class IntegrationHubPipelineTests : IAsyncLifetime
         builder.Services.AddScoped<ICurrentUser>(_ => Kit.NewUser("admin"));
         builder.Services.AddScoped<IAuditLogger, Kit.FailingAudit>();
         builder.Services.AddScoped<ToolGrantService>();
+        builder.Services.AddSingleton(TimeProvider.System);
+        builder.Services.AddScoped<CallApprovalService>();
         builder.Services.AddAuthentication("Test").AddScheme<AuthenticationSchemeOptions, SignedIn>("Test", _ => { });
         builder.Services.AddAuthorization(o =>
         {
@@ -111,6 +115,48 @@ public sealed class IntegrationHubPipelineTests : IAsyncLifetime
 
         Assert.Equal(HttpStatusCode.RequestEntityTooLarge, oversize.StatusCode);
         Assert.Equal(HttpStatusCode.BadRequest, malformed.StatusCode);
+    }
+
+    [Fact]
+    public async Task With_the_flag_off_the_approval_decision_is_a_404_whatever_the_body()
+    {
+        var oversize = await _offClient!.PostAsync($"/api/approvals/{Id}/decide", Json(Oversize));
+        var malformed = await _offClient.PostAsync($"/api/approvals/{Id}/decide", Json("{not json"));
+        var valid = await _offClient.PostAsync($"/api/approvals/{Id}/decide", Json("""{"decision":"approve"}"""));
+
+        Assert.Equal(HttpStatusCode.NotFound, oversize.StatusCode);
+        Assert.Equal(HttpStatusCode.NotFound, malformed.StatusCode);
+        Assert.Equal(HttpStatusCode.NotFound, valid.StatusCode);
+    }
+
+    [Theory]
+    [InlineData("""{"decision":"approve","confirmText":"x"}""")]
+    [InlineData("""{"decision":"approve","extra":1}""")]
+    [InlineData("{not json")]
+    public async Task With_the_flag_on_the_approval_decision_reaches_the_limit_and_strict_binding(string body)
+    {
+        var oversize = await _onClient!.PostAsync($"/api/approvals/{Id}/decide", Json(Oversize));
+        var refused = await _onClient.PostAsync($"/api/approvals/{Id}/decide", Json(body));
+
+        Assert.Equal(HttpStatusCode.RequestEntityTooLarge, oversize.StatusCode);
+        Assert.Equal(HttpStatusCode.BadRequest, refused.StatusCode);
+    }
+
+    [Fact]
+    public async Task Without_its_filter_the_approval_decision_is_still_closed_with_the_flag_off()
+    {
+        await using var db = Kit.NewDb();
+        var user = Kit.NewUser();
+        var service = new CallApprovalService(db, user, Kit.Audit(db, user), TimeProvider.System);
+        var server = await Kit.McpServerAsync(db, user.UserId);
+        var ticket = await service.MintAsync(new ApprovalBinding(user.UserId, Guid.NewGuid(), null, null, ConnectionKind.Mcp,
+            server.McpServerId, "binding", "create_vm", new string('t', 64), new string('a', 64), ToolRiskTier.Write),
+            "srv", null, "{}", ApprovalTtl.Chat, default);
+        var controller = new ApprovalsController(service, new IntegrationsOptions { Hub = false });
+
+        await Assert.ThrowsAsync<NotFoundException>(() => controller.Decide(ticket.ApprovalId,
+            new ApprovalsController.DecideRequest { Decision = "approve" }, default));
+        Assert.Equal(CallApprovalStatus.Pending, (await db.CallApprovals.AsNoTracking().SingleAsync()).Status);
     }
 
     [Theory]

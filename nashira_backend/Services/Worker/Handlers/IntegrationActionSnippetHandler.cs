@@ -33,14 +33,22 @@ public sealed class IntegrationActionSnippetHandler : ISnippetHandler
     private readonly IUrlGuard _urlGuard;
     private readonly IHttpClientFactory _httpFactory;
     private readonly ILogger<IntegrationActionSnippetHandler> _logger;
-    // Hub integrations: grants, tiers and approvals (P1). Null only where no hub connection can exist (tests).
+    // Hub integrations: grants, tiers and approvals. Null only where no hub connection can exist (tests).
     private readonly IToolCallGate? _gate;
 
     public IntegrationActionSnippetHandler(
         AppDbContext db, IIntegrationAuthApplier auth, ISecretResolver secrets, IUrlGuard urlGuard,
-        IHttpClientFactory httpFactory, ILogger<IntegrationActionSnippetHandler> logger, IToolCallGate? gate = null)
+        IHttpClientFactory httpFactory, ILogger<IntegrationActionSnippetHandler> logger, IToolCallGate gate)
+        : this(db, auth, secrets, urlGuard, httpFactory, logger)
     {
-        _gate = gate;
+        _gate = gate ?? throw new ArgumentNullException(nameof(gate));
+    }
+
+    // Without a gate: only for tests where no hub connection exists.
+    internal IntegrationActionSnippetHandler(
+        AppDbContext db, IIntegrationAuthApplier auth, ISecretResolver secrets, IUrlGuard urlGuard,
+        IHttpClientFactory httpFactory, ILogger<IntegrationActionSnippetHandler> logger)
+    {
         _db = db;
         _auth = auth;
         _secrets = secrets;
@@ -70,6 +78,26 @@ public sealed class IntegrationActionSnippetHandler : ISnippetHandler
         var integration = await ResolveIntegrationAsync(integrationRef!, ct);
         if (integration is null)
             return SnippetResult.Fail($"no integration with the slug or name '{integrationRef}'", "not_found");
+
+        // Hub integrations: every gate, in order, before anything else about the integration or its
+        // actions is looked at or said, and before any secret is resolved.
+        JsonElement? canonicalArgs = null;
+        if (_gate is not null)
+        {
+            var named = await _db.IntegrationActions.AsNoTracking().FirstOrDefaultAsync(
+                a => a.IntegrationId == integration.IntegrationId && a.IsActive
+                     && (a.OperationId == actionRef || a.Name == actionRef), ct);
+            if (await _gate.ResolveActionAsync(integration, named?.Name ?? actionRef!, named?.OperationId, ActionArgs(request.Input), ct) is { } hubCall)
+            {
+                var gate = await _gate.EvaluateAsync(hubCall, ToolCallSurface.Workflow, ct);
+                // Someone else's owner-only integration answers exactly as one that does not exist.
+                if (gate.RefusalCode == ToolCallRefusal.NotFound)
+                    return SnippetResult.Fail($"no integration with the slug or name '{integrationRef}'", "not_found");
+                if (!gate.Allowed) return SnippetResult.Fail(gate.Message, gate.RefusalCode, retryable: false);
+                canonicalArgs = gate.CanonicalArgs;
+            }
+        }
+
         if (!integration.Enabled)
             return SnippetResult.Fail($"integration '{integration.Name}' is disabled", "disabled");
 
@@ -82,13 +110,6 @@ public sealed class IntegrationActionSnippetHandler : ISnippetHandler
         if (!action.Enabled)
             return SnippetResult.Fail($"action '{action.Name}' is disabled on '{integration.Name}'", "disabled");
 
-        // Hub integrations: grants, tiers and approvals (P1), before any secret is resolved.
-        if (_gate is not null && await _gate.ResolveActionAsync(integration, action, ActionArgs(request.Input), ct) is { } hubCall)
-        {
-            var gate = await _gate.EvaluateAsync(hubCall, ToolCallSurface.Workflow, ct);
-            if (!gate.Allowed) return SnippetResult.Fail(gate.Message, gate.RefusalCode, retryable: false);
-        }
-
         // Build the URL from the catalogued path.
         var baseUrl = (await _secrets.SubstituteAsync(integration.BaseUrl ?? string.Empty, ct)).TrimEnd('/');
         if (baseUrl.Length == 0)
@@ -97,10 +118,12 @@ public sealed class IntegrationActionSnippetHandler : ISnippetHandler
         // `params` / `query` are the contract's keys (workflow.v1 snippets/SPEC.md);
         // `path_params` / `query_params` are Nashira's, kept as aliases. Canonical
         // wins when both are present.
-        var pathParams = Obj(request.Input, "params") is { ValueKind: JsonValueKind.Object } p
-            ? p : Obj(request.Input, "path_params");
-        var queryParams = Obj(request.Input, "query") is { ValueKind: JsonValueKind.Object } q
-            ? q : Obj(request.Input, "query_params");
+        // A hub call runs exactly the canonical arguments the gate checked.
+        var input = canonicalArgs is { } c ? c : request.Input;
+        var pathParams = canonicalArgs is not null ? Obj(input, "path_params")
+            : Obj(request.Input, "params") is { ValueKind: JsonValueKind.Object } p ? p : Obj(request.Input, "path_params");
+        var queryParams = canonicalArgs is not null ? Obj(input, "query_params")
+            : Obj(request.Input, "query") is { ValueKind: JsonValueKind.Object } q ? q : Obj(request.Input, "query_params");
 
         var (path, unresolved) = Substitute(action.Path, pathParams);
         if (unresolved.Count > 0)
@@ -124,7 +147,7 @@ public sealed class IntegrationActionSnippetHandler : ISnippetHandler
         using var message = new HttpRequestMessage(new HttpMethod(action.Method), url);
         message.Headers.TryAddWithoutValidation("Accept", "application/json");
 
-        if (request.Input.TryGetProperty("body", out var body)
+        if (input.TryGetProperty("body", out var body)
             && body.ValueKind is JsonValueKind.Object or JsonValueKind.Array)
         {
             // Resolve refs in the body too: a payload may legitimately carry a

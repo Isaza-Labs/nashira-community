@@ -137,8 +137,8 @@ public static partial class TierHeuristic
     {
         if (string.IsNullOrEmpty(text)) return string.Empty;
         var sb = new System.Text.StringBuilder(text.Length);
-        foreach (var c in text)
-            if (char.GetUnicodeCategory(c) != System.Globalization.UnicodeCategory.Format) sb.Append(c);
+        foreach (var r in text.EnumerateRunes())
+            if (System.Text.Rune.GetUnicodeCategory(r) != System.Globalization.UnicodeCategory.Format) sb.Append(r.ToString());
         return sb.ToString();
     }
 
@@ -147,15 +147,15 @@ public static partial class TierHeuristic
     {
         var ascii = false;
         var other = false;
-        foreach (var c in text)
+        foreach (var r in text.EnumerateRunes())
         {
-            if (!char.IsLetter(c))
+            if (!System.Text.Rune.IsLetter(r))
             {
                 if (ascii && other) return true;
                 ascii = other = false;
                 continue;
             }
-            if (c < 128) ascii = true;
+            if (r.Value < 128) ascii = true;
             else other = true;
         }
         return ascii && other;

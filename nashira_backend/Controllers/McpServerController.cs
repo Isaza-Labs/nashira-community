@@ -339,11 +339,14 @@ public class McpServerController : ControllerBase
             if (!decision.Allowed)
                 throw decision.RefusalCode switch
                 {
-                    ToolCallRefusal.NotFound => new NotFoundException(decision.Message, decision.RefusalCode),
+                    // Someone else's owner-only server answers exactly as one that does not exist.
+                    ToolCallRefusal.NotFound => new NotFoundException("mcp server not found"),
                     ToolCallRefusal.RoleDenied or ToolCallRefusal.ResourceDenied or ToolCallRefusal.NotGranted
                         or ToolCallRefusal.ManualWriteRefused => new ForbiddenException(decision.Message, decision.RefusalCode!),
                     _ => new ValidationException(decision.Message, decision.RefusalCode!),
                 };
+            // Runs exactly the canonical arguments the gate checked.
+            args = decision.CanonicalArgs!.Value;
         }
 
         McpCallResult result;

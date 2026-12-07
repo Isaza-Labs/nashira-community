@@ -128,7 +128,7 @@ public class ToolCallGateTests
         registry.Register(handler);
         var services = new ServiceCollection().AddSingleton(handler).BuildServiceProvider();
         var dispatcher = new ToolDispatcher(registry, services, user, new PermissionClassifier(NullLogger<PermissionClassifier>.Instance),
-            new Guard(), new NoAutonomy(), rig.AuditOverride ?? Kit.Audit(rig.Db, user),
+            new Guard(rig.Denial), new NoAutonomy(), rig.AuditOverride ?? Kit.Audit(rig.Db, user),
             new SelfCorrectionEngine(new NoLearnings(), NullLogger<SelfCorrectionEngine>.Instance), NullLogger<ToolDispatcher>.Instance,
             new NoTrace(), rig.Gate(user));
         return (dispatcher, handler);
@@ -234,7 +234,10 @@ public class ToolCallGateTests
 
         var outsider = Kit.NewUser("admin");
         var (asOutsider, handler) = Dispatcher(rig, outsider);
-        Assert.Equal(ToolCallRefusal.NotFound, Code(await asOutsider.DispatchAsync("mcp_call", McpArgs("list_vms"), default)));
+        // Exactly what a server that does not exist answers.
+        var hidden = await asOutsider.DispatchAsync("mcp_call", McpArgs("list_vms"), default);
+        Assert.False(hidden.Success);
+        Assert.Equal("""{"error":"no MCP server named \u0027srv\u0027 is registered"}""", hidden.Result.GetRawText());
 
         var viewer = new Kit.User(rig.Owner.UserId, "viewer");
         var (asViewer, _) = Dispatcher(rig, viewer);
@@ -532,7 +535,7 @@ public class ToolCallGateTests
         var (db, integration, owner) = await HubApiWithActionAsync(ConnectionVisibility.Shared);
         await using var owned = db;
         var action = await db.IntegrationActions.AsNoTracking().SingleAsync();
-        var call = (await ApiGate(db, owner).ResolveActionAsync(integration, action, JsonSerializer.SerializeToElement(new { }), default))!;
+        var call = (await ApiGate(db, owner).ResolveActionAsync(integration, action.Name, action.OperationId, JsonSerializer.SerializeToElement(new { }), default))!;
         Assert.Equal(ToolCallRefusal.NotGranted, (await ApiGate(db, owner).EvaluateAsync(call, ToolCallSurface.Workflow, default)).RefusalCode);
         await new ToolGrantService(db, owner, Kit.Audit(db, owner)).SetGrantAsync(integration.IntegrationId, "action:get_device", owner.UserId, true, default);
         Assert.True((await ApiGate(db, owner).EvaluateAsync(call, ToolCallSurface.Workflow, default)).Allowed);
@@ -554,7 +557,7 @@ public class ToolCallGateTests
         await db.SaveChangesAsync();
         var outsider = Kit.NewUser("admin");
         var action = await db.IntegrationActions.AsNoTracking().FirstAsync();
-        var call = (await ApiGate(db, outsider).ResolveActionAsync(integration, action, JsonSerializer.SerializeToElement(new { }), default))!;
+        var call = (await ApiGate(db, outsider).ResolveActionAsync(integration, action.Name, action.OperationId, JsonSerializer.SerializeToElement(new { }), default))!;
 
         var refused = await ApiGate(db, outsider).EvaluateAsync(call, ToolCallSurface.Workflow, default);
 

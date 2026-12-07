@@ -379,10 +379,19 @@ public class CallApprovalTests
         await using var owned = rig.Db;
         var operatorUser = Kit.NewUser("operator");
         await rig.GrantAsync("wipe_disk", operatorUser.UserId);
-        var ticket = (await rig.Dispatcher(operatorUser, Guid.NewGuid()).Dispatcher.DispatchAsync("mcp_call", Call("wipe_disk"), default)).Approval!;
-        Assert.Equal("wipe_disk", ticket.ConfirmText);
+        // An operator is not even asked: nobody could approve it for them.
+        var (operatorDispatcher, operatorHandler) = rig.Dispatcher(operatorUser, Guid.NewGuid());
+        var asked = await operatorDispatcher.DispatchAsync("mcp_call", Call("wipe_disk"), default);
+        Assert.Null(asked.Approval);
+        Assert.Equal(ToolCallRefusal.ApprovalRequiresAdmin, asked.Result.GetProperty("error_code").GetString());
+        Assert.Equal(0, operatorHandler.Calls);
+        // And an approval minted for one some other way still cannot be approved by them.
+        var minted = await rig.Approvals(operatorUser).MintAsync(new ApprovalBinding(operatorUser.UserId, Guid.NewGuid(), null, null,
+            ConnectionKind.Mcp, rig.Server.McpServerId, "binding", "wipe_disk", new string('t', 64), new string('a', 64),
+            ToolRiskTier.Destructive), "srv", null, "{}", ApprovalTtl.Chat, default);
+        Assert.Equal("wipe_disk", minted.ConfirmText);
         var refused = await Assert.ThrowsAsync<ForbiddenException>(() =>
-            rig.Approvals(operatorUser).DecideAsync(ticket.ApprovalId, true, "wipe_disk", default));
+            rig.Approvals(operatorUser).DecideAsync(minted.ApprovalId, true, "wipe_disk", default));
         Assert.Equal(CallApprovalService.RequiresAdminCode, refused.Code);
 
         var admin = Kit.NewUser("admin");
@@ -490,7 +499,7 @@ public class CallApprovalTests
     {
         var rig = await HubAsync();
         await using var owned = rig.Db;
-        var controller = new ApprovalsController(rig.Approvals(Kit.NewUser()));
+        var controller = new ApprovalsController(rig.Approvals(Kit.NewUser()), new nashira_backend.Configuration.IntegrationsOptions { Hub = true });
         await Assert.ThrowsAsync<ValidationException>(() =>
             controller.Decide(Guid.NewGuid(), new ApprovalsController.DecideRequest { Decision = decision }, default));
     }
@@ -529,7 +538,6 @@ public class CallApprovalTests
     public async Task A_chat_turn_pauses_on_the_exact_call_and_the_next_turn_runs_it_once()
     {
         CountingHandler handler = new();
-        Rig? rig = null;
         await using var kit = new RunnerTestKit(new ScriptedHttp(CreateVmRound, CreateVmRound, DoneRound), tools: (user, db) =>
         {
             var registry = new ToolRegistry(NullLogger<ToolRegistry>.Instance);

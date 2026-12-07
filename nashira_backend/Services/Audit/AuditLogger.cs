@@ -101,6 +101,13 @@ public sealed class AuditLogger : IAuditLogger
         // Cancellation is excluded deliberately: a client disconnecting mid-request, or
         // the host shutting down, is not a hole in the trail and must not fire the alarm
         // that says one exists.
+        catch (OperationCanceledException)
+        {
+            // Cancelled mid-write: the row never reached the database, so it leaves the shared change
+            // tracker too, or a later save in the same scope would write it (with a stale sequence).
+            if (row is not null) _db.Entry(row).State = EntityState.Detached;
+            throw;
+        }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
             // Swallowed, matching AuditMutationFilter's policy — the two must agree,

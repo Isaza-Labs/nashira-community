@@ -106,7 +106,8 @@ public sealed class ToolResourceGuard : IToolResourceGuard
         {
             case "mcp_call":
             case "list_mcp_tools":
-                if (Str(args, "server") is { Length: > 0 } server)
+                // The same normalization every lookup by server name uses.
+                if (Enforcement.ToolCallGate.CanonicalServerName(Str(args, "server")) is { Length: > 0 } server)
                     keys.Add(PermissionCatalog.McpPrefix + server);
                 break;
 
@@ -119,6 +120,9 @@ public sealed class ToolResourceGuard : IToolResourceGuard
             // knows which API owns it — the same lookup the executor does.
             case "execute_operation":
             case "operation_detail":
+                // A workflow integration action names its integration directly.
+                if (Str(args, "integration") is { Length: > 0 } integrationSlug)
+                    keys.Add(PermissionCatalog.IntegrationPrefix + integrationSlug);
                 if (Str(args, "operation_id") is { Length: > 0 } operationId)
                 {
                     await _specs.EnsureLoadedAsync(ct);

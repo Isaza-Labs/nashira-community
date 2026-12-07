@@ -206,6 +206,10 @@ public static class ToolManifests
             else
             {
                 var previousHeuristic = policy.HeuristicTier;
+                // An admin override set before the baseline was recorded takes the heuristic it last
+                // saw as its baseline, once, so later syncs compare with a fixed point.
+                if (policy.TierSource == ToolTierSource.Admin && policy.AdminBaselineTier is null)
+                    policy.AdminBaselineTier = previousHeuristic;
                 policy.HeuristicTier = tool.HeuristicTier;
                 var raises = ToolRiskTier.Rank(tool.HeuristicTier) > ToolRiskTier.Rank(policy.RiskTier);
                 // An admin override covers every heuristic up to the one in force when the admin set

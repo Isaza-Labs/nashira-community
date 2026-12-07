@@ -60,7 +60,7 @@ public sealed class McpCallHandler : IToolHandler
 
         var server = await _db.McpServers.AsNoTracking()
             .FirstOrDefaultAsync(s => s.IsActive && s.Name == serverName, ct);
-        if (server is null) return Err($"no MCP server named '{serverName}' is registered");
+        if (server is null) return UnknownServer(serverName);
 
         try
         {
@@ -143,4 +143,7 @@ public sealed class McpCallHandler : IToolHandler
         a.TryGetProperty(k, out var v) && v.ValueKind == JsonValueKind.String ? v.GetString() : null;
 
     private static JsonElement Err(string message) => JsonSerializer.SerializeToElement(new { error = message });
+
+    // The answer for a server name that resolves to nothing (and for one the caller may not see).
+    internal static JsonElement UnknownServer(string serverName) => Err($"no MCP server named '{serverName}' is registered");
 }

@@ -11,7 +11,7 @@ using nashira_backend.Services.Security;
 
 namespace nashira_backend.Controllers;
 
-// Per-tool grants and tier overrides on hub connections (Hybrid P1). Every route answers 404 while
+// Per-tool grants and tier overrides on hub connections. Every route answers 404 while
 // Integrations:Hub is off, before the body is read (RequireIntegrationsHub). The service checks the
 // connection and the caller before it reads or writes anything else, and audits every change in the
 // same save (required audit). Request bodies are strict: an unknown field is a 400, and every field

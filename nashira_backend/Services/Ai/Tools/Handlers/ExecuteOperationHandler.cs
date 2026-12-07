@@ -39,7 +39,12 @@ public sealed class ExecuteOperationHandler : IToolHandler
         var body = args.TryGetProperty("body", out var b) ? b : JsonDocument.Parse("null").RootElement;
 
         var result = await _executor.ExecuteAsync(operationId, pathParams, queryParams, body, ct);
+        return Output(result);
+    }
 
+    // The tool's answer for an executor result (also what an operation that does not exist looks like).
+    internal static JsonElement Output(RestExecutionResult result)
+    {
         var output = new Dictionary<string, object?>
         {
             ["status_code"] = result.StatusCode,

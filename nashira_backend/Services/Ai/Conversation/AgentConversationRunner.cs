@@ -73,7 +73,7 @@ public sealed class AgentConversationRunner
 
     public async Task RunAsync(AgentTurnRequest request, IAgentEventSink sink, CancellationToken ct)
     {
-        var conversationId = request.ConversationId ?? Guid.NewGuid();
+        var conversationId = request.ConversationId is { } given && given != Guid.Empty ? given : Guid.NewGuid();
         var isNew = !request.ConversationId.HasValue;
         await sink.ConversationAsync(conversationId, isNew, ct);
 
@@ -370,9 +370,13 @@ public sealed class AgentConversationRunner
                         break;
                     }
 
-                    await sink.ToolStartAsync(tc.Name, tc.Arguments, ct);
+                    // A hub call's arguments are shown and recorded only as their redacted preview, and
+                    // its tool_start comes when it actually runs (not before a refusal or an approval).
+                    var hubDisplay = await _dispatcher.HubDisplayArgsAsync(tc.Name, tc.Arguments, streamCt);
+                    if (hubDisplay is null) await sink.ToolStartAsync(tc.Name, tc.Arguments, ct);
                     var callWatch = System.Diagnostics.Stopwatch.StartNew();
-                    var output = await _dispatcher.DispatchAsync(tc.Name, tc.Arguments, streamCt);
+                    var output = await _dispatcher.DispatchAsync(tc.Name, tc.Arguments, streamCt,
+                        hubDisplay is null ? null : shown => sink.ToolStartAsync(tc.Name, shown, ct));
                     if (output.Approval is { } approvalTicket)
                     {
                         // A hub tool needs this exact call approved: the turn pauses on it, as for a
@@ -389,7 +393,7 @@ public sealed class AgentConversationRunner
                     }
                     callWatch.Stop();
                     toolCalls.Add(new ToolTelemetryEntry(
-                        tc.Name, tc.Arguments, output.Success, output.Result, (int)callWatch.ElapsedMilliseconds));
+                        tc.Name, hubDisplay ?? tc.Arguments, output.Success, output.Result, (int)callWatch.ElapsedMilliseconds));
                     await sink.ToolResultAsync(tc.Name, output, ct);
                     roundResults.Add(new LlmMessage
                     {
@@ -535,8 +539,8 @@ public sealed class AgentConversationRunner
 
     private static string ConfirmationPrompt(string toolName, string tier)
     {
-        var elevated = string.Equals(tier, Permissions.PermissionClassifier.TierElevatedConfirm,
-            StringComparison.OrdinalIgnoreCase);
+        var elevated = string.Equals(tier, Permissions.PermissionClassifier.TierElevatedConfirm, StringComparison.OrdinalIgnoreCase)
+                       || string.Equals(tier, Data.Models.ToolRiskTier.Destructive, StringComparison.Ordinal);
         return elevated
             ? $"I need your explicit approval before running `{toolName}` — it makes changes that cannot be " +
               "undone from here. Re-send your message with this tool approved to go ahead."
