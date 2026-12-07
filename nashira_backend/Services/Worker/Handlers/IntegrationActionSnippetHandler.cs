@@ -82,6 +82,11 @@ public sealed class IntegrationActionSnippetHandler : ISnippetHandler
         // — so it is tried first; matching the name only afterwards means a rename
         // that happens to collide with another integration's slug cannot silently
         // redirect a workflow to the wrong system.
+        // Input that cannot be read is refused before any integration is looked up: the same answer
+        // whatever the reference reaches (a hub integration, hidden or not, a legacy one, or none).
+        if (_gate is not null && !ArgumentText.Readable(request.Input))
+            return SnippetResult.Fail(RestCallSnippetHandler.UnreadableInput, "bad_input");
+
         var integration = await ResolveIntegrationAsync(integrationRef!, ct);
         if (integration is null)
             return SnippetResult.Fail($"no integration with the slug or name '{integrationRef}'", "not_found");
@@ -101,12 +106,12 @@ public sealed class IntegrationActionSnippetHandler : ISnippetHandler
         {
             if (await _gate.ResolveActionAsync(integration, action?.Name ?? actionRef!, action?.OperationId, ActionArgs(request.Input), ct) is { } hubCall)
             {
-                hub.Set = true;
                 var gate = await _gate.EvaluateAsync(hubCall, ToolCallSurface.Workflow, ct);
                 // Someone else's owner-only integration answers exactly as one that does not exist, whatever
                 // the gate refused first (a viewer's role, say).
                 if (gate.RefusalCode == ToolCallRefusal.NotFound || await _gate.IsHiddenAsync(hubCall, ct))
                     return SnippetResult.Fail($"no integration with the slug or name '{integrationRef}'", "not_found");
+                hub.Set = true;
                 if (!gate.Allowed) return SnippetResult.Fail(gate.Message, gate.RefusalCode, retryable: false);
                 canonicalArgs = gate.CanonicalArgs;
             }
@@ -301,13 +306,28 @@ public sealed class IntegrationActionSnippetHandler : ISnippetHandler
 
     // Slug first, then exact name — both case-insensitively, because neither is
     // case-significant to an author writing `"integration": "NetBox"`.
+    // The slug first, then the name (both without regard to case, as before). Among the matches the ones
+    // the caller may see win, by slug, then name, then id (ordinal); someone else's owner-only hub
+    // integration is the answer only when nothing visible matches, so the gate records the refusal and the
+    // step answers as for a missing one. It never shadows an integration the caller can see.
     private async Task<Data.Models.Integration?> ResolveIntegrationAsync(string reference, CancellationToken ct)
     {
-        var live = _db.Integrations.AsNoTracking().Where(i => i.IsActive);
         var lowered = reference.ToLowerInvariant();
-        return await live.FirstOrDefaultAsync(i => i.Slug.ToLower() == lowered, ct)
-               ?? await live.FirstOrDefaultAsync(i => i.Name.ToLower() == lowered, ct);
+        var bySlug = await _db.Integrations.AsNoTracking().Where(i => i.IsActive && i.Slug.ToLower() == lowered).ToListAsync(ct);
+        var byName = await _db.Integrations.AsNoTracking().Where(i => i.IsActive && i.Name.ToLower() == lowered).ToListAsync(ct);
+        static IEnumerable<Data.Models.Integration> Ordered(IEnumerable<Data.Models.Integration> rows) =>
+            rows.OrderBy(i => i.Slug, StringComparer.Ordinal).ThenBy(i => i.Name, StringComparer.Ordinal).ThenBy(i => i.IntegrationId);
+        var candidates = Ordered(bySlug).Concat(Ordered(byName)).ToList();
+        foreach (var candidate in candidates)
+            if (!await HiddenAsync(candidate, ct)) return candidate;
+        return candidates.FirstOrDefault();
     }
+
+    // Asked of the gate, which knows the caller (no gate: tests where no hub connection exists).
+    private async Task<bool> HiddenAsync(Data.Models.Integration i, CancellationToken ct) =>
+        _gate is not null && i.Origin == Data.Models.ConnectionOrigin.Hub
+        && await _gate.IsHiddenAsync(new HubToolCall(new ConnectionRef(Data.Models.ConnectionKind.Api, i.IntegrationId, i.Name, i.OwnerUserId,
+            i.Visibility, i.TrustState, i.Origin, i.Enabled), string.Empty, default, string.Empty, default), ct);
 
     private static string Query(JsonElement queryParams)
     {

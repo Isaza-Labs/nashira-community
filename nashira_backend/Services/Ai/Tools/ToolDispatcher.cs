@@ -113,7 +113,10 @@ public sealed class ToolDispatcher
     /// </summary>
     private async Task<(HubToolCall? Visible, HubToolCall? Hidden)> HubTargetAsync(string toolName, JsonElement args, CancellationToken ct)
     {
-        if (_gate is null || await _gate.ResolveChatCallAsync(toolName, args, ct) is not { } call) return (null, null);
+        // Arguments that cannot be read are never resolved (resolving re-writes them): to every surface
+        // they reach no connection, and dispatch refuses them before anything else.
+        if (_gate is null || !ArgumentText.Readable(args) || await _gate.ResolveChatCallAsync(toolName, args, ct) is not { } call)
+            return (null, null);
         return await _gate.IsHiddenAsync(call, ct) ? (null, call) : (call, null);
     }
 
@@ -172,8 +175,14 @@ public sealed class ToolDispatcher
         // access, manifest, grants, the legacy deny rows and the arguments, in that order, each outcome
         // audited. It runs with the canonical arguments the gate checked, is never retried with other
         // arguments, and its record is the gate's (which holds the arguments' hash, not their values).
-        // Arguments that repeat a property name have no single meaning. They are refused the same way
-        // whatever the call would reach, before anything is resolved.
+        // Arguments that cannot be read (an unpaired surrogate, nesting past the serializer's limit) are
+        // refused the same way whatever the call would reach, before anything is resolved.
+        if (!ArgumentText.Readable(args))
+        {
+            _trace.Event(TraceEvent.CategoryTool, $"tool.{toolName}", new { tool = toolName, gate = "arguments" }, error: "unreadable arguments");
+            return ToolCallOutput.RefusedWith(UnreadableArgumentsMessage);
+        }
+        // Arguments that repeat a property name have no single meaning: the same, for the same reason.
         if (RepeatsAPropertyName(args))
         {
             // On the record as refused when it would have reached a hub connection (not evaluated: the
@@ -204,7 +213,8 @@ public sealed class ToolDispatcher
         // Resource grants are evaluated against the arguments, not just the tool name:
         // "this user may not touch the Splunk MCP server" is a statement about the
         // server, and the tool that reaches it is the same one that reaches every other.
-        if (await _resources.DenyReasonAsync(toolName, hidden is null ? args : AsUnresolved(toolName, args), ct) is { } denial)
+        if (await (hidden is null ? _resources.DenyReasonAsync(toolName, args, ct) : _resources.DenyReasonUnresolvedAsync(toolName, args, ct))
+            is { } denial)
         {
             _trace.Event(TraceEvent.CategoryTool, $"tool.{toolName}",
                 new { tool = toolName, gate = "resource_grant" }, error: denial);
@@ -361,6 +371,7 @@ public sealed class ToolDispatcher
         args.ValueKind == JsonValueKind.Object && args.TryGetProperty(key, out var v) && v.ValueKind == JsonValueKind.String ? v.GetString() : null;
 
     internal const string DuplicatePropertyMessage = "the arguments repeat a property name";
+    internal const string UnreadableArgumentsMessage = "the arguments contain text that cannot be read, or are nested too deeply";
 
     // A member name appearing twice in one object, at any depth (names compared as decoded, so escaped
     // spellings count). Its own scan, not the canonical form's: the canonical form stops at its first
@@ -382,18 +393,6 @@ public sealed class ToolDispatcher
             default:
                 return false;
         }
-    }
-
-    // The arguments as the deny rows see a call whose target does not exist: an operation id that resolves
-    // to nothing contributes no resource, so a hidden one contributes none either. A server is named, not
-    // resolved, so it stays.
-    private static JsonElement AsUnresolved(string toolName, JsonElement args)
-    {
-        if (toolName != "execute_operation" || args.ValueKind != JsonValueKind.Object) return args;
-        var kept = new Dictionary<string, JsonElement>(StringComparer.Ordinal);
-        foreach (var p in args.EnumerateObject())
-            if (p.Name is not ("operation_id" or "source")) kept[p.Name] = p.Value;
-        return JsonSerializer.SerializeToElement(kept);
     }
 
     // An answer already known (a hidden connection's "not found"), run like a handler's.

@@ -72,7 +72,6 @@ public class McpServerController : ControllerBase
     public async Task<ActionResult<McpServerResponse>> GetById(Guid id, CancellationToken ct)
     {
         var row = await Find(id, ct);
-        if (HiddenFromCaller(row)) throw new NotFoundException("mcp server not found");
         var credentials = await CredentialRefsAsync(row.AuthCredentialId is { } cid ? [cid] : [], ct);
         return ToResponse(row, row.AuthCredentialId is { } id2 ? credentials.GetValueOrDefault(id2) : null);
     }
@@ -267,8 +266,7 @@ public class McpServerController : ControllerBase
     public async Task<ActionResult<McpHealthResponse>> Check(Guid id, CancellationToken ct)
     {
         // Before any request goes out or any status changes.
-        var row = await Find(id, ct);
-        if (HiddenFromCaller(row)) throw new NotFoundException("mcp server not found");
+        await Find(id, ct);
         var r = await _service.CheckAsync(id, ct);
         return new McpHealthResponse
         {
@@ -281,7 +279,7 @@ public class McpServerController : ControllerBase
         Guid id, bool includeRetired = false, int limit = 200, int offset = 0, CancellationToken ct = default)
     {
         (limit, offset) = Pagination.Clamp(limit, offset);
-        if (HiddenFromCaller(await Find(id, ct))) throw new NotFoundException("mcp server not found");
+        await Find(id, ct);
 
         var q = _db.McpTools.AsNoTracking().Where(t => t.McpServerId == id && t.IsActive);
         if (!includeRetired) q = q.Where(t => t.DisappearedAt == null);
@@ -333,6 +331,8 @@ public class McpServerController : ControllerBase
         var args = req.Arguments ?? EmptyArgs;
         if (args.ValueKind != JsonValueKind.Object)
             throw new ValidationException("arguments must be a JSON object");
+        if (!ArgumentText.Readable(args))
+            throw new ValidationException("arguments contain text that cannot be read, or are nested too deeply");
 
         // A hub server's tools go through the gate first, before anything reads a secret. Only read
         // tools can be called here: this endpoint has no exact-call approval, so a write or
@@ -342,7 +342,7 @@ public class McpServerController : ControllerBase
         {
             // Someone else's owner-only server is a missing one, before the role or anything else is
             // looked at (the gate records the refusal).
-            if (HiddenFromCaller(server))
+            if (server.HiddenFrom(_user))
             {
                 await gate.EvaluateAsync(hubCall, ToolCallSurface.Manual, ct);
                 throw new NotFoundException("mcp server not found");
@@ -472,16 +472,12 @@ public class McpServerController : ControllerBase
         }
     }
 
-    // A hub server the caller may not see (legacy servers are seen as before).
-    private bool HiddenFromCaller(McpServerEntity s) =>
-        s.Origin == Data.Models.ConnectionOrigin.Hub
-        && !ConnectionAccess.CanSee(new ConnectionRef(Data.Models.ConnectionKind.Mcp, s.McpServerId, s.Name, s.OwnerUserId, s.Visibility,
-            s.TrustState, s.Origin, s.Enabled), _user);
-
+    // Every route by id: someone else's owner-only hub server is a missing one, before anything is read,
+    // changed or called.
     private async Task<McpServerEntity> Find(Guid id, CancellationToken ct)
     {
         var row = await _db.McpServers.FirstOrDefaultAsync(s => s.McpServerId == id && s.IsActive, ct);
-        if (row is null) throw new NotFoundException("mcp server not found");
+        if (row is null || row.HiddenFrom(_user)) throw new NotFoundException("mcp server not found");
         return row;
     }
 

@@ -597,9 +597,10 @@ public sealed class ToolCallGate : IToolCallGate
             credentialId = i?.AuthCredentialId;
             if (call.ToolName.StartsWith("operation:", StringComparison.Ordinal))
             {
-                await _specs.EnsureLoadedAsync(ct);
-                // The source the call resolved to, not whichever spec an unscoped lookup finds first.
-                var op = _specs.GetByOperationId(call.ToolName["operation:".Length..], call.Source);
+                // The operation the call resolved to (its source, exactly), through the shared resolution:
+                // never a hidden or stale spec, whatever the index still holds.
+                var op = await Specs.OperationResolution.ResolveAsync(_db, _specs, _user, call.ToolName["operation:".Length..], call.Source,
+                    includeHidden: false, ct);
                 var spec = op is null ? null : await _db.AiApiSpecs.AsNoTracking().Where(x => x.Api == op.Api && x.IsActive)
                     .Select(x => new { x.AuthType, x.AuthConfig }).FirstOrDefaultAsync(ct);
                 parts.Add(spec?.AuthType);

@@ -126,6 +126,8 @@ public class IntegrationActionController : ControllerBase
 
     private async Task<ActionEntity> Find(Guid integrationId, Guid id, CancellationToken ct)
     {
+        // Every route: the integration must be one the caller may see.
+        await EnsureIntegrationAsync(integrationId, ct);
         var row = await _db.IntegrationActions.FirstOrDefaultAsync(
             a => a.IntegrationActionId == id && a.IntegrationId == integrationId, ct);
         if (row is null) throw new NotFoundException("integration action not found");

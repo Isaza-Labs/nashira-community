@@ -531,10 +531,12 @@ public class IntegrationController : ControllerBase
         return row;
     }
 
+    // Every route by id: someone else's owner-only hub integration is a missing one, before anything is
+    // read, changed or called.
     private async Task<IntegrationEntity> Find(Guid id, CancellationToken ct)
     {
         var row = await _db.Integrations.FirstOrDefaultAsync(i => i.IntegrationId == id && i.IsActive, ct);
-        if (row is null) throw new NotFoundException("integration not found");
+        if (row is null || row.HiddenFrom(_user)) throw new NotFoundException("integration not found");
         return row;
     }
 

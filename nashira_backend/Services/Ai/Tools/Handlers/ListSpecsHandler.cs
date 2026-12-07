@@ -38,15 +38,22 @@ public sealed class ListSpecsHandler : IToolHandler
     public async Task<JsonElement> ExecuteAsync(JsonElement args, CancellationToken ct)
     {
         await _index.EnsureLoadedAsync(ct);
+        // An API is its exact name: two names that differ only by case are counted apart.
         var operationCounts = _index.All()
-            .GroupBy(operation => operation.Api, StringComparer.OrdinalIgnoreCase)
-            .ToDictionary(group => group.Key, group => group.Count(), StringComparer.OrdinalIgnoreCase);
+            .GroupBy(operation => operation.Api, StringComparer.Ordinal)
+            .ToDictionary(group => group.Key, group => group.Count(), StringComparer.Ordinal);
 
-        var stored = await _db.AiApiSpecs.AsNoTracking()
+        var stored = (await _db.AiApiSpecs.AsNoTracking()
             .Where(spec => spec.IsActive)
-            .OrderBy(spec => spec.Api)
-            .ToListAsync(ct);
+            .ToListAsync(ct))
+            .OrderBy(spec => spec.Api, StringComparer.Ordinal)
+            .ToList();
+        // Someone else's owner-only hub spec, or one whose integration is gone, is not listed: the
+        // listing is the one without it.
+        var notShown = await OperationResolution.HiddenApisAsync(_db, _user,
+            stored.Select(spec => spec.Api).Distinct(StringComparer.Ordinal).ToList(), ct);
         var rows = stored
+            .Where(spec => !notShown.Contains(spec.Api))
             .Where(spec => ModuleContentCatalog.IsSpecAvailable(spec.Api, _modules))
             .Select(spec => new
             {

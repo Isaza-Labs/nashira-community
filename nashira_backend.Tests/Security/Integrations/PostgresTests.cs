@@ -346,13 +346,22 @@ public sealed class PostgresTests(PostgresDatabase pg) : IClassFixture<PostgresD
         public TaskCompletionSource AuditSaved { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public TaskCompletionSource OtherWriterStarted { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public TaskCompletionSource OtherWriterReadSequence { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public bool ObservedWaiting { get; private set; }
         public override async ValueTask<Microsoft.EntityFrameworkCore.Diagnostics.InterceptionResult> TransactionCommittingAsync(
             System.Data.Common.DbTransaction transaction, Microsoft.EntityFrameworkCore.Diagnostics.TransactionEventData eventData,
             Microsoft.EntityFrameworkCore.Diagnostics.InterceptionResult result, CancellationToken cancellationToken = default)
         {
             AuditSaved.TrySetResult();
             await OtherWriterStarted.Task.WaitAsync(TimeSpan.FromSeconds(10), cancellationToken);
-            await Task.WhenAny(OtherWriterReadSequence.Task, Task.Delay(TimeSpan.FromMilliseconds(500), cancellationToken));
+            // Released only once the other writer is observed waiting for the chain's lock, or has read the
+            // chain's last sequence (which it can only do when the lock is not held through this commit).
+            var deadline = DateTime.UtcNow.AddSeconds(10);
+            while (AuditLogger.WaitingForChain == 0 && !OtherWriterReadSequence.Task.IsCompleted)
+            {
+                if (DateTime.UtcNow > deadline) throw new TimeoutException("the other writer neither waited for the lock nor read the sequence");
+                await Task.Delay(5, cancellationToken);
+            }
+            ObservedWaiting = AuditLogger.WaitingForChain > 0;
             return result;
         }
     }
@@ -383,6 +392,7 @@ public sealed class PostgresTests(PostgresDatabase pg) : IClassFixture<PostgresD
             AuditLogger.ChainSequenceRead = null;
         }
         Assert.True(held.OtherWriterStarted.Task.IsCompleted);
+        Assert.True(held.ObservedWaiting);
         Assert.Equal(CallApprovalStatus.Approved, (await deciding).Status);
 
         await using var check = pg.NewContext();

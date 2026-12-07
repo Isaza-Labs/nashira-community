@@ -384,7 +384,7 @@ public class HubResolutionParityTests
                     Kit.Audit(db, user), index, NullLogger<ToolCallGate>.Instance,
                     new CallApprovalService(db, user, Kit.Audit(db, user), TimeProvider.System));
                 var dispatcher = ChatDispatcher(user, db, handler, gate, guard,
-                    new ToolAutonomyResolver(db, index, NullLogger<ToolAutonomyResolver>.Instance));
+                    new ToolAutonomyResolver(db, index, NullLogger<ToolAutonomyResolver>.Instance, user));
                 var registry = new ToolRegistry(NullLogger<ToolRegistry>.Instance);
                 registry.Register(handler);
                 return (registry, dispatcher);
@@ -569,6 +569,67 @@ public class HubResolutionParityTests
         Assert.False(await RunsAsync(second));
     }
 
+    // The credential an approval binds is the visible spec's, whatever case-variant spec sits next to it:
+    // rotating the visible one's credentials voids a pending approval, rotating the other one's does not.
+    [Theory]
+    [InlineData("public-api", "Public-Api", true)]
+    [InlineData("public-api", "Public-Api", false)]
+    [InlineData("Public-Api", "public-api", true)]
+    [InlineData("Public-Api", "public-api", false)]
+    public async Task An_approval_binds_the_visible_specs_credential_not_a_case_variant_ones(string visibleApi, string hiddenApi, bool hiddenFirst)
+    {
+        await using var store = new Store();
+        var owner = Kit.NewUser();
+        async Task<IntegrationEntity> Hidden()
+        {
+            var hidden = await store.IntegrationAsync("hidden-slug", ConnectionOrigin.Hub, ConnectionVisibility.OwnerOnly, Guid.NewGuid());
+            await store.SpecAsync(hiddenApi, hidden.IntegrationId, "get_status");
+            return hidden;
+        }
+        if (hiddenFirst) await Hidden();
+        var visible = await store.IntegrationAsync("visible-slug", ConnectionOrigin.Hub, owner: owner.UserId);
+        await store.SpecAsync(visibleApi, visible.IntegrationId, "get_status");
+        if (!hiddenFirst) await Hidden();
+        var user = Kit.NewUser();
+        var conversation = Guid.NewGuid();
+        var args = JsonSerializer.SerializeToElement(new { });
+        var call = (await store.Gate(user).ResolveOperationAsync("get_status", visibleApi, args, default))!;
+        Assert.Equal(visibleApi, call.Source);
+        await store.Gate(user).EvaluateAsync(call, ToolCallSurface.Chat, default); // pins the manifest
+        await new ToolGrantService(store.Db, owner, Kit.Audit(store.Db, owner)).SetGrantAsync(visible.IntegrationId, "operation:get_status", user.UserId, true, default);
+        await new ToolGrantService(store.Db, Kit.NewUser("admin"), Kit.Audit(store.Db, owner)).SetTierAsync(visible.IntegrationId, "operation:get_status", ToolRiskTier.Write, default);
+        var approvals = new CallApprovalService(store.Db, user, Kit.Audit(store.Db, user), TimeProvider.System);
+        async Task<Guid> ApprovedAsync()
+        {
+            var evaluated = await store.Gate(user).EvaluateAsync(call, ToolCallSurface.Chat, default);
+            var ticket = (await store.Gate(user).AuthorizeOrRequestAsync(call, evaluated, [], conversation, default)).Ticket!;
+            await approvals.DecideAsync(ticket.ApprovalId, true, null, default);
+            return ticket.ApprovalId;
+        }
+        async Task<bool> RunsAsync(Guid id)
+        {
+            var evaluated = await store.Gate(user).EvaluateAsync(call, ToolCallSurface.Chat, default);
+            return (await store.Gate(user).AuthorizeOrRequestAsync(call, evaluated, [id], conversation, default)).Authorized;
+        }
+        async Task RotateAsync(string api)
+        {
+            var spec = await store.Db.AiApiSpecs.SingleAsync(x => x.Api == api);
+            spec.AuthType = "bearer";
+            spec.AuthConfig = "{\"token\":\"" + Guid.NewGuid() + "\"}";
+            await store.Db.SaveChangesAsync();
+        }
+
+        var first = await ApprovedAsync();
+        var binding = (await store.Db.CallApprovals.AsNoTracking().SingleAsync(a => a.ApprovalId == first)).CredentialBindingId;
+        await RotateAsync(hiddenApi);
+        Assert.Equal(binding, (await store.Db.CallApprovals.AsNoTracking().SingleAsync(a => a.ApprovalId == first)).CredentialBindingId);
+        Assert.True(await RunsAsync(first));
+
+        var second = await ApprovedAsync();
+        await RotateAsync(visibleApi);
+        Assert.False(await RunsAsync(second));
+    }
+
     // ── the action catalog leaves out a spec whose ids collide ─────────────
 
     [Fact]
@@ -626,6 +687,98 @@ public class HubResolutionParityTests
             JsonSerializer.SerializeToElement(new { operation_id = "get_status" }), default);
 
         Assert.Equal(resolves ? integration.IntegrationId : null, found);
+    }
+
+    // An API named directly (discover_operations): the integration resolves only while the caller may see
+    // it and it is active.
+    [Theory]
+    [InlineData(ConnectionVisibility.Shared, true, true)]
+    [InlineData(ConnectionVisibility.OwnerOnly, true, false)]
+    [InlineData(ConnectionVisibility.Shared, false, false)]
+    public async Task An_api_named_directly_resolves_its_integration_only_when_the_caller_may_see_it(string visibility, bool active, bool resolves)
+    {
+        await using var db = new AppDbContext(new DbContextOptionsBuilder<AppDbContext>().UseInMemoryDatabase($"skill-api-{Guid.NewGuid()}").Options);
+        var integration = new IntegrationEntity
+        {
+            IntegrationId = Guid.NewGuid(), Name = "example-api", Slug = "example-api", Type = "generic", BaseUrl = "https://api.example.test",
+            IsActive = active, Enabled = true, Origin = ConnectionOrigin.Hub, OwnerUserId = Guid.NewGuid(), Visibility = visibility,
+        };
+        db.Integrations.Add(integration);
+        db.AiApiSpecs.Add(new AiApiSpec
+        {
+            AiApiSpecId = Guid.NewGuid(), Api = "example-api", Content = "openapi: 3.0.0", OperationCount = 1,
+            IntegrationId = integration.IntegrationId, AuthType = "none", IsActive = true,
+        });
+        await db.SaveChangesAsync();
+        var catalog = new nashira_backend.Services.Ai.Skills.ScopedSkillCatalog(db, new EmptyIndex(), Kit.NewUser());
+
+        var found = await catalog.IntegrationForToolCallAsync("discover_operations",
+            JsonSerializer.SerializeToElement(new { api = "example-api" }), default);
+
+        Assert.Equal(resolves ? integration.IntegrationId : null, found);
+    }
+
+    // Runs the real discover tool, after its integration's owner made it owner-only (the turn's skill list
+    // was read before that).
+    private sealed class RestrictedWhileRunning(AppDbContext db, Guid integrationId, IToolHandler inner) : IToolHandler
+    {
+        public string Name => inner.Name;
+        public string Description => inner.Description;
+        public JsonElement ParametersSchema => inner.ParametersSchema;
+        public async Task<JsonElement> ExecuteAsync(JsonElement args, CancellationToken ct)
+        {
+            var row = await db.Integrations.SingleAsync(i => i.IntegrationId == integrationId, ct);
+            row.Visibility = ConnectionVisibility.OwnerOnly;
+            await db.SaveChangesAsync(ct);
+            return await inner.ExecuteAsync(args, ct);
+        }
+    }
+
+    // A skill still in the turn's list does not load for an integration the caller can no longer see.
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task A_skill_still_listed_does_not_load_once_its_integration_is_hidden(bool restrict)
+    {
+        var caller = new Kit.User(Guid.NewGuid(), "operator");
+        var integrationId = Guid.NewGuid();
+        var arguments = "{\"api\":\"example-api\"}";
+        await using var kit = new RunnerTestKit(new ScriptedHttp(ToolRound("discover_operations", arguments), DoneRound), caller: caller,
+            databaseName: $"listed-skill-{Guid.NewGuid()}", skillSpecs: new EmptyIndex(),
+            tools: (user, db) =>
+            {
+                IToolHandler handler = new DiscoverOperationsHandler(new EmptyIndex(), db, user);
+                if (restrict) handler = new RestrictedWhileRunning(db, integrationId, handler);
+                var registry = new ToolRegistry(NullLogger<ToolRegistry>.Instance);
+                registry.Register(handler);
+                var gate = new ToolCallGate(db, user, new PermissionClassifier(NullLogger<PermissionClassifier>.Instance), new AllowAll(),
+                    Kit.Audit(db, user), new EmptyIndex(), NullLogger<ToolCallGate>.Instance,
+                    new CallApprovalService(db, user, Kit.Audit(db, user), TimeProvider.System));
+                return (registry, ChatDispatcher(user, db, handler, gate));
+            });
+        kit.Db.Integrations.Add(new IntegrationEntity
+        {
+            IntegrationId = integrationId, Name = "example-api", Slug = "example-api", Type = "generic", BaseUrl = "https://api.example.test",
+            IsActive = true, Enabled = true, Origin = ConnectionOrigin.Hub, OwnerUserId = Guid.NewGuid(), Visibility = ConnectionVisibility.Shared,
+        });
+        kit.Db.AiApiSpecs.Add(new AiApiSpec
+        {
+            AiApiSpecId = Guid.NewGuid(), Api = "example-api", Content = "openapi: 3.0.0", OperationCount = 1,
+            IntegrationId = integrationId, AuthType = "none", IsActive = true,
+        });
+        kit.Db.AiPromptSkills.Add(new AiPromptSkill
+        {
+            AiPromptSkillId = Guid.NewGuid(), Name = "example-guide", IntegrationId = integrationId, IsActive = true,
+            Content = "# Example guide\nSKILL-MARKER-BODY: how the example API pages.",
+        });
+        await kit.Db.SaveChangesAsync();
+
+        await kit.Runner.RunAsync(new AgentTurnRequest(null, "look", Approvals: ["discover_operations"]), new SseAgentEventSink(new MemoryStream()), default);
+
+        Assert.Equal(2, kit.Http.Requests.Count);
+        Assert.DoesNotContain("SKILL-MARKER-BODY", kit.Http.Requests[0]);
+        // Shared throughout: the call loads the skill. Hidden by the time the call returns: it does not.
+        Assert.Equal(!restrict, kit.Http.Requests[1].Contains("SKILL-MARKER-BODY", StringComparison.Ordinal));
     }
 
     // A call the gate refused (here: no grant) brings nothing of its integration's skill into the turn.

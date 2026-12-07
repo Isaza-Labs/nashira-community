@@ -37,14 +37,14 @@ public sealed class ListApisHandler : IToolHandler
         var all = _index.All();
         var notShown = await Specs.OperationResolution.HiddenApisAsync(_db, _user, all.Select(o => o.Api).Distinct(StringComparer.Ordinal).ToList(), ct);
         var grouped = all.Where(o => !notShown.Contains(o.Api))
-            .GroupBy(o => o.Api, StringComparer.OrdinalIgnoreCase)
+            .GroupBy(o => o.Api, StringComparer.Ordinal)
             .Select(g => new
             {
                 api = g.Key,
                 operation_count = g.Count(),
                 tags = g.SelectMany(o => o.Tags).Distinct(StringComparer.OrdinalIgnoreCase).Take(25).ToList(),
             })
-            .OrderBy(x => x.api)
+            .OrderBy(x => x.api, StringComparer.Ordinal)
             .ToList();
         return JsonSerializer.SerializeToElement(new { apis = grouped });
     }

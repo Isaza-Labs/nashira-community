@@ -3,6 +3,7 @@ using Microsoft.EntityFrameworkCore;
 using nashira_backend.Data.Db;
 using nashira_backend.Services.Ai.Specs;
 using nashira_backend.Services.Identity;
+using nashira_backend.Services.Ai.Enforcement;
 
 namespace nashira_backend.Services.Ai.Permissions;
 
@@ -10,6 +11,11 @@ public interface IToolResourceGuard
 {
     // Null when the call may proceed; otherwise the reason to report to the agent.
     Task<string?> DenyReasonAsync(string toolName, JsonElement args, CancellationToken ct);
+
+    // The same, for a call whose target does not exist for the caller: nothing named in the arguments is
+    // resolved (an operation id contributes no resource), and the arguments are read, never re-written.
+    Task<string?> DenyReasonUnresolvedAsync(string toolName, JsonElement args, CancellationToken ct) =>
+        DenyReasonAsync(toolName, args, ct);
 }
 
 // Enforces the per-user permission rows.
@@ -47,7 +53,13 @@ public sealed class ToolResourceGuard : IToolResourceGuard
         _logger = logger;
     }
 
-    public async Task<string?> DenyReasonAsync(string toolName, JsonElement args, CancellationToken ct)
+    public Task<string?> DenyReasonAsync(string toolName, JsonElement args, CancellationToken ct) =>
+        DenyReasonAsync(toolName, args, resolve: true, ct);
+
+    public Task<string?> DenyReasonUnresolvedAsync(string toolName, JsonElement args, CancellationToken ct) =>
+        DenyReasonAsync(toolName, args, resolve: false, ct);
+
+    private async Task<string?> DenyReasonAsync(string toolName, JsonElement args, bool resolve, CancellationToken ct)
     {
         if (!_user.IsAuthenticated) return null;
 
@@ -61,7 +73,7 @@ public sealed class ToolResourceGuard : IToolResourceGuard
         var permission = _classifier.GetPermission(toolName);
         var needed = CapabilityFor(permission.Level);
 
-        foreach (var key in await KeysForAsync(toolName, permission.Domain, args, ct))
+        foreach (var key in await KeysForAsync(toolName, permission.Domain, args, resolve, ct))
         {
             var row = grants.FirstOrDefault(g =>
                 string.Equals(g.ToolDomain, key, StringComparison.OrdinalIgnoreCase));
@@ -98,7 +110,7 @@ public sealed class ToolResourceGuard : IToolResourceGuard
     // system when the arguments name one. A tool that names no system is domain-scoped
     // and nothing more — list_integrations reads metadata about all of them.
     private async Task<List<string>> KeysForAsync(
-        string toolName, string domain, JsonElement args, CancellationToken ct)
+        string toolName, string domain, JsonElement args, bool resolve, CancellationToken ct)
     {
         var keys = new List<string> { domain };
 
@@ -123,7 +135,7 @@ public sealed class ToolResourceGuard : IToolResourceGuard
                 // A workflow integration action names its integration directly.
                 if (Str(args, "integration") is { Length: > 0 } integrationSlug)
                     keys.Add(PermissionCatalog.IntegrationPrefix + integrationSlug);
-                if (Str(args, "operation_id") is { Length: > 0 } operationId)
+                if (resolve && Str(args, "operation_id") is { Length: > 0 } operationId)
                 {
                     await _specs.EnsureLoadedAsync(ct);
                     // The unscoped lookup (what an unscoped call runs) and, when a source is named, that
@@ -134,7 +146,7 @@ public sealed class ToolResourceGuard : IToolResourceGuard
                     if (Str(args, "source") is { Length: > 0 } source
                         && await Specs.OperationResolution.ResolveAsync(_db, _specs, _user, operationId, source, includeHidden: false, ct) is { } scoped)
                         found.Add(scoped);
-                    foreach (var op in found.DistinctBy(o => o.Api, StringComparer.OrdinalIgnoreCase))
+                    foreach (var op in found.DistinctBy(o => o.Api, StringComparer.Ordinal))
                     {
                         keys.Add(PermissionCatalog.ApiPrefix + op.Api);
                         // A spec bound to an integration inherits its restriction: denying
@@ -151,10 +163,13 @@ public sealed class ToolResourceGuard : IToolResourceGuard
                 break;
 
             case "list_integrations":
-                if (Str(args, "name") is { Length: > 0 } name)
+                // Only an integration the caller may see is a resource here: someone else's owner-only one
+                // contributes nothing, as one that does not exist.
+                if (resolve && Str(args, "name") is { Length: > 0 } name)
                 {
                     var slug = await _db.Integrations.AsNoTracking()
-                        .Where(i => i.IsActive && i.Name == name)
+                        .Where(i => i.IsActive && i.Name == name).VisibleTo(_user)
+                        .OrderBy(i => i.IntegrationId)
                         .Select(i => i.Slug)
                         .FirstOrDefaultAsync(ct);
                     if (!string.IsNullOrWhiteSpace(slug))

@@ -129,6 +129,9 @@ public sealed class RestOperationExecutor : IRestOperationExecutor
         {
             integration = await _db.Integrations.AsNoTracking()
                 .FirstOrDefaultAsync(i => i.IntegrationId == integrationId && i.IsActive, cts.Token);
+            // Gone since the operation was resolved: the spec goes with it. Never another base URL or the
+            // self base URL in its place.
+            if (integration is null) return OperationNotFound(operationId, source);
             if (integration is { Enabled: false })
                 return Fail($"integration '{integration.Name}' is disabled");
         }

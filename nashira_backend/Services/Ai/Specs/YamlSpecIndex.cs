@@ -108,7 +108,8 @@ public sealed class YamlSpecIndex : IApiSpecIndex
     public IReadOnlyList<ApiOperation> Search(string keyword, string? api = null, string? method = null)
     {
         IEnumerable<ApiOperation> query = _index.Operations;
-        if (!string.IsNullOrWhiteSpace(api)) query = query.Where(o => o.Api.Equals(api, StringComparison.OrdinalIgnoreCase));
+        // An API is named exactly (ordinal): two names that differ only by case are two APIs.
+        if (!string.IsNullOrWhiteSpace(api)) query = query.Where(o => o.Api.Equals(api, StringComparison.Ordinal));
         if (!string.IsNullOrWhiteSpace(method)) query = query.Where(o => o.Method.Equals(method, StringComparison.OrdinalIgnoreCase));
         if (!string.IsNullOrWhiteSpace(keyword))
             query = query.Where(o =>
@@ -131,7 +132,7 @@ public sealed class YamlSpecIndex : IApiSpecIndex
             ? GetByOperationId(operationId)
             : _index.Operations.FirstOrDefault(o =>
                 string.Equals(o.OperationId, operationId, StringComparison.Ordinal)
-                && string.Equals(o.Api, api, StringComparison.OrdinalIgnoreCase));
+                && string.Equals(o.Api, api, StringComparison.Ordinal));
 
     // Returns the same OpenAPI document with disabled operations removed. The api id,
     // metadata and component schemas stay intact, so callers of get_spec cannot bypass

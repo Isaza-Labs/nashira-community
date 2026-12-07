@@ -746,7 +746,7 @@ public class HiddenTargetSharedIdTests
         var executor = new CountingExecutor();
         var guard = new ToolResourceGuard(db, user, host.Index, new PermissionClassifier(NullLogger<PermissionClassifier>.Instance),
             NullLogger<ToolResourceGuard>.Instance);
-        var autonomy = new ToolAutonomyResolver(db, host.Index, NullLogger<ToolAutonomyResolver>.Instance);
+        var autonomy = new ToolAutonomyResolver(db, host.Index, NullLogger<ToolAutonomyResolver>.Instance, user);
         ToolCallGate Gate() => new(db, user, new PermissionClassifier(NullLogger<PermissionClassifier>.Instance), guard,
             Kit.Audit(db, user), host.Index, NullLogger<ToolCallGate>.Instance,
             new CallApprovalService(db, user, Kit.Audit(db, user), TimeProvider.System));
@@ -1018,7 +1018,7 @@ public class HiddenTargetSharedIdTests
         var dispatcher = new ToolDispatcher(registry, services, user, new PermissionClassifier(NullLogger<PermissionClassifier>.Instance),
             new ToolResourceGuard(cancelDb, user, index.Index, new PermissionClassifier(NullLogger<PermissionClassifier>.Instance),
                 NullLogger<ToolResourceGuard>.Instance),
-            new ToolAutonomyResolver(cancelDb, index.Index, NullLogger<ToolAutonomyResolver>.Instance),
+            new ToolAutonomyResolver(cancelDb, index.Index, NullLogger<ToolAutonomyResolver>.Instance, user),
             Kit.Audit(cancelDb, user), new SelfCorrectionEngine(new NoLearnings(), NullLogger<SelfCorrectionEngine>.Instance),
             NullLogger<ToolDispatcher>.Instance, new NoTrace(), CancelGate())
         { ConversationId = cancelConversation };
@@ -1262,7 +1262,7 @@ public class HiddenTargetSharedIdTests
     }
 
     [Fact]
-    public async Task A_source_that_differs_only_by_case_stays_on_the_visible_spec()
+    public async Task A_source_that_differs_only_by_case_selects_nothing_in_either_world()
     {
         var user = Kit.NewUser();
         var absent = await WorldAsync(false, true, withPublic: true);
@@ -1279,7 +1279,9 @@ public class HiddenTargetSharedIdTests
         Note($"source Public-Api absent ok={pubAbsent.Step.Success} urls={string.Join(",", pubAbsent.Urls)} present ok={pubPresent.Step.Success} urls={string.Join(",", pubPresent.Urls)} err={pubPresent.Step.Error}");
         Note($"source Hidden-Api absent ok={hidAbsent.Step.Success} err={hidAbsent.Step.Error} urls={string.Join(",", hidAbsent.Urls)} present ok={hidPresent.Step.Success} err={hidPresent.Step.Error} urls={string.Join(",", hidPresent.Urls)}");
         MatchPublic(pubAbsent, pubPresent, "source Public-Api");
-        Assert.Contains(PublicUrl, string.Join(",", pubPresent.Urls));
+        // A source names its API exactly: "Public-Api" is not "public-api", with or without the hidden spec.
+        Assert.Empty(pubPresent.Urls);
+        Assert.False(pubPresent.Step.Success);
         Assert.Equal(hidAbsent.Step.Success, hidPresent.Step.Success);
         Assert.Equal(hidAbsent.Step.Error, hidPresent.Step.Error);
         Assert.Equal(hidAbsent.Urls, hidPresent.Urls);
@@ -1288,15 +1290,18 @@ public class HiddenTargetSharedIdTests
         Assert.DoesNotContain(CanaryName, hidPresent.Step.Error);
     }
 
-    [Fact]
-    public async Task Two_visible_specs_whose_apis_differ_only_by_case_are_recorded()
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task Two_visible_specs_whose_apis_differ_only_by_case_are_two_apis(bool upperFirst)
     {
         var user = Kit.NewUser();
         var name = $"shared-id-twovis-{Guid.NewGuid()}";
         await using var host = new IndexHost(name);
         await using var db = new AppDbContext(new DbContextOptionsBuilder<AppDbContext>().UseInMemoryDatabase(name).Options);
-        await SpecAsync(db, "Public-Api", Yaml("Public-Api", "get_status"), AaaUrl, null);
+        if (upperFirst) await SpecAsync(db, "Public-Api", Yaml("Public-Api", "get_status"), AaaUrl, null);
         await SpecAsync(db, "public-api", Yaml("public-api", "get_status"), PublicUrl, null);
+        if (!upperFirst) await SpecAsync(db, "Public-Api", Yaml("Public-Api", "get_status"), AaaUrl, null);
         await host.Index.ReloadAsync();
         var unscoped = await ReadAsync(db, host.Index, user);
         var sourced = await ReadAsync(db, host.Index, user, "public-api");
@@ -1304,8 +1309,237 @@ public class HiddenTargetSharedIdTests
         Assert.True(unscoped.Step.Success);
         Assert.True(sourced.Step.Success);
         Assert.NotEmpty(unscoped.Urls);
-        Assert.True(unscoped.Urls[0].StartsWith(AaaUrl) || unscoped.Urls[0].StartsWith(PublicUrl));
-        Assert.True(sourced.Urls[0].StartsWith(AaaUrl) || sourced.Urls[0].StartsWith(PublicUrl));
+        // Unscoped: the first API by name, ordinally ("Public-Api" before "public-api"). Sourced: exactly that one.
+        Assert.StartsWith(AaaUrl, Assert.Single(unscoped.Urls));
+        Assert.StartsWith(PublicUrl, Assert.Single(sourced.Urls));
+        var upper = await ReadAsync(db, host.Index, user, "Public-Api");
+        Assert.StartsWith(AaaUrl, Assert.Single(upper.Urls));
+    }
+
+    // With the hub on, a call to someone else's owner-only operation: the turn (the stream and every
+    // request to the model, read as the model reads it) is the one for an operation that does not exist,
+    // and the fence instruction is in both.
+    private static async Task<(string Stream, List<string> Decoded, int Http)> ScreenTurnAsync(bool hidden)
+    {
+        var caller = new Kit.User(Guid.NewGuid(), "operator");
+        var database = $"shared-id-screen-{Guid.NewGuid()}";
+        await using var host = new IndexHost(database);
+        var http = new CapturingHttp();
+        await using var kit = new RunnerTestKit(new ScriptedHttp(ToolRound("execute_operation", "{\"operation_id\":\"get_status\"}"), DoneRound, DoneRound),
+            caller: caller, databaseName: database, skillSpecs: host.Index,
+            tools: (user, db) => Wire(user, db, host.Index, http, null, remote: false),
+            integrations: new nashira_backend.Configuration.IntegrationsOptions { Hub = true });
+        if (hidden)
+        {
+            var hub = await HubAsync(kit.Db, HiddenSlug, CanaryName, Guid.NewGuid());
+            await SpecAsync(kit.Db, HiddenApi, Yaml(HiddenApi, "get_status"), HiddenUrl, hub.IntegrationId);
+        }
+        await host.Index.ReloadAsync();
+        var stream = new MemoryStream();
+        await kit.Runner.RunAsync(new AgentTurnRequest(null, "look", Approvals: ["execute_operation"]), new SseAgentEventSink(stream), default);
+        // Decoded: the request bodies escape "<" and ">", so the fence text is only found once read as JSON.
+        var decoded = kit.Http.Requests
+            .SelectMany(r => JsonDocument.Parse(r).RootElement.GetProperty("messages").EnumerateArray())
+            .Where(m => m.TryGetProperty("content", out var c) && c.ValueKind == JsonValueKind.String)
+            .Select(m => m.GetProperty("role").GetString() + ": " + m.GetProperty("content").GetString())
+            .ToList();
+        return (Encoding.UTF8.GetString(stream.ToArray()), decoded, http.Urls.Count);
+    }
+
+    [Fact]
+    public async Task A_screened_hidden_call_matches_a_missing_call()
+    {
+        var absent = await ScreenTurnAsync(false);
+        var present = await ScreenTurnAsync(true);
+        var presentText = present.Stream + "\n" + string.Join("\n", present.Decoded);
+
+        Assert.Equal(Normalized(absent.Stream), Normalized(present.Stream));
+        Assert.Equal(absent.Decoded.Select(Normalized), present.Decoded.Select(Normalized));
+        Assert.Equal(0, present.Http);
+        Assert.DoesNotContain(HiddenUrl, presentText);
+        Assert.DoesNotContain(CanaryName, presentText);
+        Assert.DoesNotContain(HiddenApi, presentText);
+        Assert.Contains(absent.Decoded, m => m.StartsWith("system: ") && m.Contains(ResultScreening.FenceInstruction, StringComparison.Ordinal));
+        Assert.Contains(present.Decoded, m => m.StartsWith("system: ") && m.Contains(ResultScreening.FenceInstruction, StringComparison.Ordinal));
+        Assert.StartsWith("Text between <<untrusted:", ResultScreening.FenceInstruction);
+    }
+
+    // Arguments that cannot be re-written (an unpaired surrogate in a value or a name, nesting past the
+    // limit) or are very large: a chat turn and a messaging turn (which collects the reply) end the same for
+    // someone else's owner-only operation as for one that does not exist, and nothing goes out.
+    private static string ArgumentsOf(string kind) => kind switch
+    {
+        "surrogate-value" => "{\"operation_id\":\"get_status\",\"a\":\"@U@D800\"}",
+        "surrogate-name" => "{\"operation_id\":\"get_status\",\"@U@DC00\":1}",
+        "deep" => "{\"operation_id\":\"get_status\",\"body\":" + new string('[', 70) + new string(']', 70) + "}",
+        _ => "{\"operation_id\":\"get_status\",\"body\":{\"x\":\"" + new string('a', 200_000) + "\"}}",
+    };
+
+    private static async Task<(string Out, string Requests, int Http)> ArgTurnAsync(string kind, bool hidden, bool messaging)
+    {
+        var caller = new Kit.User(Guid.NewGuid(), "operator");
+        var database = $"shared-id-args-{Guid.NewGuid()}";
+        await using var host = new IndexHost(database);
+        var http = new CapturingHttp();
+        var arguments = ArgumentsOf(kind).Replace("@U@", "\\u");
+        await using var kit = new RunnerTestKit(new ScriptedHttp(ToolRound("execute_operation", arguments), DoneRound, DoneRound),
+            caller: caller, databaseName: database, skillSpecs: host.Index,
+            tools: (user, db) => Wire(user, db, host.Index, http, null, remote: false),
+            integrations: new nashira_backend.Configuration.IntegrationsOptions { Hub = true });
+        if (hidden)
+        {
+            var hub = await HubAsync(kit.Db, HiddenSlug, CanaryName, Guid.NewGuid());
+            await SpecAsync(kit.Db, HiddenApi, Yaml(HiddenApi, "get_status"), HiddenUrl, hub.IntegrationId);
+        }
+        await host.Index.ReloadAsync();
+        string output;
+        if (messaging)
+        {
+            var sink = new nashira_backend.Services.Messaging.CollectingAgentEventSink();
+            await kit.Runner.RunAsync(new AgentTurnRequest(null, "look"), sink, default);
+            output = sink.ReplyText() + "|" + sink.Error;
+        }
+        else
+        {
+            var stream = new MemoryStream();
+            await kit.Runner.RunAsync(new AgentTurnRequest(null, "look", Approvals: ["execute_operation"]), new SseAgentEventSink(stream), default);
+            output = Encoding.UTF8.GetString(stream.ToArray());
+        }
+        return (output, string.Join("\n", kit.Http.Requests), http.Urls.Count);
+    }
+
+    [Theory]
+    [InlineData("surrogate-value", false)]
+    [InlineData("surrogate-value", true)]
+    [InlineData("surrogate-name", false)]
+    [InlineData("surrogate-name", true)]
+    [InlineData("deep", false)]
+    [InlineData("deep", true)]
+    [InlineData("large", false)]
+    [InlineData("large", true)]
+    public async Task Unreadable_or_large_arguments_end_a_turn_the_same_for_a_hidden_and_a_missing_target(string kind, bool messaging)
+    {
+        var absent = await ArgTurnAsync(kind, hidden: false, messaging);
+        var present = await ArgTurnAsync(kind, hidden: true, messaging);
+        Note($"args kind={kind} messaging={messaging} http={absent.Http}/{present.Http} out={(present.Out.Length > 200 ? present.Out[..200] : present.Out)}");
+
+        Assert.Equal(Normalized(absent.Out), Normalized(present.Out));
+        Assert.Equal(Normalized(absent.Requests), Normalized(present.Requests));
+        Assert.Equal(0, present.Http);
+        Assert.DoesNotContain(HiddenUrl, present.Out + present.Requests);
+        Assert.DoesNotContain(CanaryName, present.Out + present.Requests);
+        Assert.DoesNotContain(HiddenApi, present.Out + present.Requests);
+    }
+
+    // Two APIs whose names differ only by case are two APIs in the listing and in discovery: each is
+    // listed with its own operations, and naming one finds only its operations.
+    [Fact]
+    public async Task Apis_that_differ_only_by_case_are_listed_and_discovered_apart()
+    {
+        var user = Kit.NewUser();
+        var name = $"shared-id-listcase-{Guid.NewGuid()}";
+        await using var host = new IndexHost(name);
+        await using var db = new AppDbContext(new DbContextOptionsBuilder<AppDbContext>().UseInMemoryDatabase(name).Options);
+        await SpecAsync(db, "public-api", Yaml("public-api", "get_lower"), PublicUrl, null);
+        await SpecAsync(db, "Public-Api", Yaml("Public-Api", "get_upper"), AaaUrl, null);
+        await host.Index.ReloadAsync();
+
+        var listed = (await new ListApisHandler(host.Index, user, db).ExecuteAsync(JsonSerializer.SerializeToElement(new { }), default))
+            .GetProperty("apis").EnumerateArray().Select(a => (a.GetProperty("api").GetString(), a.GetProperty("operation_count").GetInt32())).ToList();
+        Assert.Equal([("Public-Api", 1), ("public-api", 1)], listed);
+
+        var discover = new DiscoverOperationsHandler(host.Index, db, user);
+        var lower = (await discover.ExecuteAsync(JsonSerializer.SerializeToElement(new { api = "public-api" }), default)).GetRawText();
+        var upper = (await discover.ExecuteAsync(JsonSerializer.SerializeToElement(new { api = "Public-Api" }), default)).GetRawText();
+        Assert.Contains("get_lower", lower);
+        Assert.DoesNotContain("get_upper", lower);
+        Assert.Contains("get_upper", upper);
+        Assert.DoesNotContain("get_lower", upper);
+    }
+
+    // list_specs: someone else's owner-only spec (here also a case variant of a visible one) is not
+    // listed, and the visible spec's operation count is its own; the listing is the one without it.
+    [Fact]
+    public async Task The_spec_listing_is_the_one_without_a_hidden_spec()
+    {
+        var admin = Kit.NewUser("admin");
+        async Task<string> List(bool withHidden)
+        {
+            var name = $"shared-id-specs-{Guid.NewGuid()}";
+            await using var host = new IndexHost(name);
+            await using var db = new AppDbContext(new DbContextOptionsBuilder<AppDbContext>().UseInMemoryDatabase(name).Options);
+            if (withHidden)
+            {
+                var hub = await HubAsync(db, HiddenSlug, CanaryName, Guid.NewGuid());
+                await SpecAsync(db, "Public-Api", Yaml("Public-Api", "get_status"), HiddenUrl, hub.IntegrationId);
+            }
+            await SpecAsync(db, "public-api", Yaml("public-api", "get_status"), PublicUrl, null);
+            await host.Index.ReloadAsync();
+            var handler = new ListSpecsHandler(db, admin, nashira_backend.Configuration.Modules.ModuleSelection.Parse(null), host.Index);
+            var listed = await handler.ExecuteAsync(JsonSerializer.SerializeToElement(new { }), default);
+            return Regex.Replace(listed.GetRawText(), "\"(ai_api_spec_id|created_at|updated_at)\":\"[^\"]*\"", "\"$1\":\"<x>\"");
+        }
+
+        var without = await List(false);
+        var with = await List(true);
+
+        Assert.Equal(without, with);
+        Assert.DoesNotContain(HiddenUrl, with);
+        Assert.Contains("\"operation_count\":1", with);
+    }
+
+    // A hidden or stale spec whose API name differs from a visible one's only by case: the visible call is
+    // the one it would be without it, unscoped and named exactly, in both storage orders and both spellings;
+    // naming the other spelling reaches nothing, as it does without it.
+    [Theory]
+    [InlineData("hidden", "Public-Api", "public-api", true)]
+    [InlineData("hidden", "Public-Api", "public-api", false)]
+    [InlineData("hidden", "public-api", "Public-Api", true)]
+    [InlineData("hidden", "public-api", "Public-Api", false)]
+    [InlineData("stale", "Public-Api", "public-api", true)]
+    [InlineData("stale", "public-api", "Public-Api", false)]
+    public async Task A_case_variant_hidden_or_stale_spec_changes_nothing_for_the_visible_one(string kind, string otherApi, string visibleApi,
+        bool otherFirst)
+    {
+        var user = Kit.NewUser();
+        async Task<(AppDbContext Db, IndexHost Host)> World(bool withOther)
+        {
+            var name = $"shared-id-casevar-{Guid.NewGuid()}";
+            var host = new IndexHost(name);
+            var db = new AppDbContext(new DbContextOptionsBuilder<AppDbContext>().UseInMemoryDatabase(name).Options);
+            async Task Other()
+            {
+                if (!withOther) return;
+                var hub = await HubAsync(db, "other-slug", CanaryName, Guid.NewGuid());
+                if (kind == "stale") hub.Visibility = ConnectionVisibility.Shared;
+                await db.SaveChangesAsync();
+                await SpecAsync(db, otherApi, Yaml(otherApi, "get_status"), HiddenUrl, hub.IntegrationId);
+            }
+            if (otherFirst) await Other();
+            await SpecAsync(db, visibleApi, Yaml(visibleApi, "get_status"), PublicUrl, null);
+            if (!otherFirst) await Other();
+            await host.Index.ReloadAsync();
+            if (withOther && kind == "stale")
+            {
+                // Deactivated after the index was loaded: the index still holds it.
+                (await db.AiApiSpecs.SingleAsync(s => s.Api == otherApi)).IsActive = false;
+                await db.SaveChangesAsync();
+            }
+            return (db, host);
+        }
+        var (bdb, bhost) = await World(false);
+        var (pdb, phost) = await World(true);
+        await using (bdb) await using (bhost) await using (pdb) await using (phost)
+        {
+            foreach (var source in new string?[] { null, visibleApi, otherApi })
+            {
+                var baseline = await ReadAsync(bdb, bhost.Index, user, source);
+                var present = await ReadAsync(pdb, phost.Index, user, source);
+                MatchPublic(baseline, present, $"case-variant {kind} source={source}");
+                if (source == otherApi) Assert.Empty(present.Urls);
+                else Assert.StartsWith(PublicUrl, Assert.Single(present.Urls));
+            }
+        }
     }
 
     private static async Task<TurnObs> DupChatAsync(bool hidden, bool withPublic)

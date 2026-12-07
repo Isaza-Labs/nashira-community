@@ -19,8 +19,9 @@ namespace nashira_backend.Services.Ai.Specs;
 ///
 /// The index can be stale; the database decides. A spec whose row is gone or inactive, or whose
 /// integration row is gone or inactive, is absent for everyone, whatever the index still holds. API
-/// names are compared exactly (ordinal) here and in every set below: two specs whose names differ only
-/// by case are two APIs, ordered deterministically.
+/// names are compared exactly (ordinal) here, in every set below and wherever an API is selected (a
+/// source, the index, the deny rows, the listings): two specs whose names differ only by case are two
+/// APIs, ordered deterministically.
 /// </summary>
 public static class OperationResolution
 {
@@ -41,7 +42,7 @@ public static class OperationResolution
     {
         await specs.EnsureLoadedAsync(ct);
         var candidates = specs.All()
-            .Where(o => matches(o) && (string.IsNullOrWhiteSpace(source) || string.Equals(o.Api, source, StringComparison.OrdinalIgnoreCase)))
+            .Where(o => matches(o) && (string.IsNullOrWhiteSpace(source) || string.Equals(o.Api, source, StringComparison.Ordinal)))
             .OrderBy(o => o.Api, StringComparer.Ordinal)
             .ToList();
         if (candidates.Count == 0) return null;

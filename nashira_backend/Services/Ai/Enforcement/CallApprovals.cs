@@ -310,8 +310,6 @@ public sealed class CallApprovalService
         }
 
         var current = await _db.CallApprovals.AsNoTracking().FirstOrDefaultAsync(a => a.ApprovalId == approvalId, ct);
-        // Expiry is checked again now that the statement has returned: time spent waiting on the
-        // database must not stretch an approval. Too late means spent and refused.
         // Expiry was checked by every clock before the spend was committed: a consume is either refused
         // and unspent, or spent and allowed, never spent and refused.
         if (expiredWhileWaiting)

@@ -352,6 +352,8 @@ public sealed class RestCallSnippetHandler : ISnippetHandler
     // it; it is null only through the internal constructor, for tests where no hub connection exists.
     private readonly IToolCallGate? _gate;
 
+    internal const string UnreadableInput = "the step input contains text that cannot be read, or is nested too deeply";
+
     // An absent part is JSON null to the gate, and absent again (default) to the executor.
     private static readonly JsonElement JsonNull = JsonDocument.Parse("null").RootElement.Clone();
     private static JsonElement OrNull(JsonElement e) => e.ValueKind == JsonValueKind.Undefined ? JsonNull : e;
@@ -411,6 +413,8 @@ public sealed class RestCallSnippetHandler : ISnippetHandler
         // with that upstream's credentials, and the step succeeds either way.
         var source = Str(request.Input, "source");
         var runId = operationId;
+        if (_gate is not null && !ArgumentText.Readable(request.Input))
+            return SnippetResult.Fail(UnreadableInput, "bad_input");
         if (_gate is not null)
         {
             var given = JsonSerializer.SerializeToElement(new Dictionary<string, JsonElement>
@@ -419,14 +423,15 @@ public sealed class RestCallSnippetHandler : ISnippetHandler
             });
             if (await _gate.ResolveOperationAsync(operationId, source, given, ct) is { } hubCall)
             {
-                hub.Set = true;
                 var gate = await _gate.EvaluateAsync(hubCall, ToolCallSurface.Workflow, ct);
                 if (gate.RefusalCode == ToolCallRefusal.NotFound || await _gate.IsHiddenAsync(hubCall, ct))
                 {
-                    // Someone else's owner-only integration answers exactly as an operation that does not exist.
+                    // Someone else's owner-only integration answers exactly as an operation that does not exist
+                    // (and its answer is not screened, as a missing one's is not).
                     var missing = RestOperationExecutor.OperationNotFound(operationId, source);
                     return SnippetResult.Fail(missing.Error!, "rest_error", retryable: true);
                 }
+                hub.Set = true;
                 if (!gate.Allowed) return SnippetResult.Fail(gate.Message, gate.RefusalCode, retryable: false);
                 // Runs exactly the canonical arguments the gate checked.
                 var canonical = gate.CanonicalArgs!.Value;
@@ -674,6 +679,11 @@ public sealed class McpCallSnippetHandler : ISnippetHandler
         if (string.IsNullOrWhiteSpace(serverName)) return SnippetResult.Fail("mcp_call needs a `server`", "bad_input");
         if (string.IsNullOrWhiteSpace(toolName)) return SnippetResult.Fail("mcp_call needs a `tool`", "bad_input");
 
+        // Input that cannot be read is refused before any server is looked up: the same answer whatever
+        // the name reaches (a hub server, hidden or not, a legacy one, or none).
+        if (_gate is not null && !ArgumentText.Readable(request.Input))
+            return SnippetResult.Fail(RestCallSnippetHandler.UnreadableInput, "bad_input");
+
         var server = await _db.McpServers.AsNoTracking()
             .FirstOrDefaultAsync(s => s.IsActive && s.Name == serverName, ct);
         if (server is null)
@@ -681,15 +691,14 @@ public sealed class McpCallSnippetHandler : ISnippetHandler
 
         var arguments = request.Input.TryGetProperty("arguments", out var a) && a.ValueKind == JsonValueKind.Object
             ? a : EmptyArgs;
-
         if (_gate is not null && await _gate.ResolveMcpAsync(server, toolName!.Trim(), arguments, ct) is { } hubCall)
         {
-            hub.Set = true;
             var gate = await _gate.EvaluateAsync(hubCall, ToolCallSurface.Workflow, ct);
             // Someone else's owner-only server answers exactly as one that does not exist, whatever the
             // gate refused first (a viewer's role, say).
             if (gate.RefusalCode == ToolCallRefusal.NotFound || await _gate.IsHiddenAsync(hubCall, ct))
                 return SnippetResult.Fail(UnknownServer, "not_found");
+            hub.Set = true;
             if (!gate.Allowed) return SnippetResult.Fail(gate.Message, gate.RefusalCode, retryable: false);
             // Runs exactly the canonical arguments the gate checked.
             arguments = gate.CanonicalArgs!.Value;

@@ -37,6 +37,9 @@ public sealed class AuditLogger : ITransactionalAuditLogger
     // chain's last sequence (holding the lock), so a test can order another writer's commit against them.
     internal static Action? BeforeChainLock;
     internal static Action? ChainSequenceRead;
+    // How many writers are waiting for the chain's lock right now (tests read it).
+    internal static int WaitingForChain => Volatile.Read(ref _waitingForChain);
+    private static int _waitingForChain;
 
     private readonly AppDbContext _db;
     private readonly ICurrentUser _user;
@@ -157,7 +160,15 @@ public sealed class AuditLogger : ITransactionalAuditLogger
         var at = AuditChain.ToStorageResolution(DateTime.UtcNow);
 
         BeforeChainLock?.Invoke();
-        await Gate.WaitAsync(ct);
+        Interlocked.Increment(ref _waitingForChain);
+        try
+        {
+            await Gate.WaitAsync(ct);
+        }
+        finally
+        {
+            Interlocked.Decrement(ref _waitingForChain);
+        }
         // Declared outside the try so the catch can detach it. Null until it is built,
         // which is also how the catch knows whether anything reached the tracker.
         AuditEvent? row = null;
