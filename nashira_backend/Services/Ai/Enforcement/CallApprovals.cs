@@ -552,6 +552,23 @@ public static class CredentialShapes
         new(@"[a-z][a-z0-9+.-]*://[^/\s:@]+:[^/\s@]+@", System.Text.RegularExpressions.RegexOptions.IgnoreCase, Limit),
     ];
 
+    /// <summary>
+    /// The text with every credential-shaped span replaced by "[redacted]"; all of it when the patterns
+    /// run out of time (fail closed).
+    /// </summary>
+    public static string Redact(string s)
+    {
+        try
+        {
+            foreach (var p in Patterns) s = p.Replace(s, "[redacted]");
+            return s;
+        }
+        catch (System.Text.RegularExpressions.RegexMatchTimeoutException)
+        {
+            return "[redacted]";
+        }
+    }
+
     /// <summary>True when the text matches a credential shape, or is too costly to check (fail closed).</summary>
     public static bool LooksLikeCredential(string s)
     {

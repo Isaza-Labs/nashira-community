@@ -478,7 +478,7 @@ public class HubCallHardeningTests
     }
 
     private const string CreateVmRound =
-        "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"function\":{\"name\":\"mcp_call\",\"arguments\":\"{\\\"server\\\":\\\"srv\\\",\\\"tool\\\":\\\"create_vm\\\",\\\"arguments\\\":{\\\"name\\\":\\\"VALUE-NAME-2\\\",\\\"password\\\":\\\"SECRET-PW-2\\\",\\\"comment\\\":\\\"AKIAIOSFODNN7EXAMPLE\\\"}}\"}}]}}]}\n\n"
+        "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"function\":{\"name\":\"mcp_call\",\"arguments\":\"{\\\"server\\\":\\\"srv\\\",\\\"tool\\\":\\\"create_vm\\\",\\\"arguments\\\":{\\\"name\\\":\\\"VALUE-NAME-2\\\",\\\"password\\\":\\\"SECRET-PW-2\\\",\\\"comment\\\":\\\"the token is VALUE-TOKEN-2\\\"}}\"}}]}}]}\n\n"
         + "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n"
         + "data: [DONE]\n\n";
 
@@ -560,13 +560,13 @@ public class HubCallHardeningTests
         var ranText = Encoding.UTF8.GetString(ran.ToArray());
         Assert.Contains("args_preview", ranText);
         Assert.DoesNotContain("SECRET-PW-2", ranText);
-        Assert.DoesNotContain("AKIAIOSFODNN7EXAMPLE", ranText);
+        Assert.DoesNotContain("VALUE-TOKEN-2", ranText);
         var turns = await kit.Db.AgentTurns.AsNoTracking().ToListAsync();
         Assert.Contains(turns, t => t.ToolCallsJson.Contains("args_preview"));
         foreach (var turn in turns)
         {
             Assert.DoesNotContain("SECRET-PW-2", turn.ToolCallsJson);
-            Assert.DoesNotContain("AKIAIOSFODNN7EXAMPLE", turn.ToolCallsJson);
+            Assert.DoesNotContain("VALUE-TOKEN-2", turn.ToolCallsJson);
         }
     }
 
@@ -1249,6 +1249,8 @@ public class HubCallHardeningTests
             inner.ResolveOperationAsync(operationId, source, args, ct);
         public Task<GateResult> EvaluateAsync(HubToolCall call, string surface, CancellationToken ct) => inner.EvaluateAsync(call, surface, ct);
         public Task<bool> IsHiddenAsync(HubToolCall call, CancellationToken ct) => inner.IsHiddenAsync(call, ct);
+        public Task<ScreenedResult> ScreenResultAsync(HubToolCall call, JsonElement result, CancellationToken ct) =>
+            inner.ScreenResultAsync(call, result, ct);
         public Task<ApprovalOutcome> AuthorizeOrRequestAsync(HubToolCall call, GateResult evaluated, IReadOnlyCollection<Guid> offered,
             Guid? conversationId, CancellationToken ct)
         {

@@ -62,6 +62,13 @@ public sealed class IntegrationActionSnippetHandler : ISnippetHandler
 
     public async Task<SnippetResult> ExecuteAsync(SnippetRequest request, CancellationToken ct)
     {
+        var hub = new HubMark();
+        var result = await RunAsync(request, hub, ct);
+        return hub.Set ? ResultScreening.Sanitize(result) : result;
+    }
+
+    private async Task<SnippetResult> RunAsync(SnippetRequest request, HubMark hub, CancellationToken ct)
+    {
         var integrationRef = Str(request.Input, "integration")?.Trim();
         var actionRef = Str(request.Input, "action") ?? Str(request.Input, "operation_id");
         if (string.IsNullOrWhiteSpace(integrationRef))
@@ -94,6 +101,7 @@ public sealed class IntegrationActionSnippetHandler : ISnippetHandler
         {
             if (await _gate.ResolveActionAsync(integration, action?.Name ?? actionRef!, action?.OperationId, ActionArgs(request.Input), ct) is { } hubCall)
             {
+                hub.Set = true;
                 var gate = await _gate.EvaluateAsync(hubCall, ToolCallSurface.Workflow, ct);
                 // Someone else's owner-only integration answers exactly as one that does not exist.
                 if (gate.RefusalCode == ToolCallRefusal.NotFound)

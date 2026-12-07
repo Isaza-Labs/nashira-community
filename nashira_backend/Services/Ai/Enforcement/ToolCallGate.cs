@@ -87,6 +87,13 @@ public interface IToolCallGate
     Task<bool> IsHiddenAsync(HubToolCall call, CancellationToken ct);
 
     /// <summary>
+    /// Screens what a hub call returned (deterministic: stripped, redacted, Location and Set-Cookie dropped)
+    /// and decides whether it is delivered. Without a classifier (P1) it always is; when one cannot answer
+    /// (D10), the result is withheld unless the connection is Verified · Pinned.
+    /// </summary>
+    Task<ScreenedResult> ScreenResultAsync(HubToolCall call, JsonElement result, CancellationToken ct);
+
+    /// <summary>
     /// For a call that passed every gate and needs an approval: consume an offered approval that
     /// matches this exact call, or mint a new pending one for it. Nothing else authorizes it.
     /// </summary>
@@ -116,6 +123,9 @@ public sealed class ToolCallGate : IToolCallGate
     // Null only through the internal constructor (tests that issue no approvals): a call that needs
     // one is then refused.
     private readonly CallApprovalService? _approvals;
+
+    /// <summary>The model stage of result screening (P6). None in P1.</summary>
+    internal IResultClassifier? Classifier { get; init; }
 
     public ToolCallGate(
         AppDbContext db, ICurrentUser user, PermissionClassifier permissions, IToolResourceGuard resources,
@@ -240,6 +250,51 @@ public sealed class ToolCallGate : IToolCallGate
 
     // ── evaluation ─────────────────────────────────────────────────────────
 
+    public async Task<ScreenedResult> ScreenResultAsync(HubToolCall call, JsonElement result, CancellationToken ct)
+    {
+        var screened = ResultScreening.Sanitize(result);
+        if (Classifier is null) return new ScreenedResult(ScreenOutcome.Delivered, screened);
+
+        ResultClassification classification;
+        try
+        {
+            classification = await Classifier.ClassifyAsync(call, screened.GetRawText(), ct);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            classification = ResultClassification.Unavailable;
+        }
+        if (classification != ResultClassification.Unavailable) return new ScreenedResult(ScreenOutcome.Delivered, screened);
+
+        // D10: no answer from the classifier. Delivered (fenced, with a warning) only from a connection an
+        // admin verified and pinned; withheld from every other.
+        var fresh = await ConnectionAccess.FindAsync(_db, call.Connection.Id, ct);
+        if (fresh?.TrustState == ConnectionTrustState.VerifiedPinned) return new ScreenedResult(ScreenOutcome.DeliveredWithWarning, screened);
+        try
+        {
+            await _audit.LogRequiredAsync(HybridAuditEvents.Screen.EntityType, call.Connection.Id, HybridAuditEvents.Screen.Verdict, new
+            {
+                stage = "result", connection_kind = call.Connection.Kind, connection_id = call.Connection.Id, tool = call.ToolName,
+                outcome = "withheld", label = "classifier", category = "unavailable",
+            }, ct);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            // Withheld either way.
+            _logger.LogWarning("tool.gate.audit_failed connection={Connection} tool={Tool}", call.Connection.Id, call.ToolName);
+        }
+        return new ScreenedResult(ScreenOutcome.Withheld, ResultScreening.WithheldResult);
+    }
+
+    // The connection's own host: arguments may name it, and only it, in a URL.
+    private async Task<string?> ConnectionHostAsync(ConnectionRef c, CancellationToken ct)
+    {
+        var url = c.Kind == ConnectionKind.Mcp
+            ? await _db.McpServers.AsNoTracking().Where(s => s.McpServerId == c.Id).Select(s => s.Url).FirstOrDefaultAsync(ct)
+            : await _db.Integrations.AsNoTracking().Where(i => i.IntegrationId == c.Id).Select(i => i.BaseUrl).FirstOrDefaultAsync(ct);
+        return Uri.TryCreate(url, UriKind.Absolute, out var u) ? u.IdnHost : null;
+    }
+
     public async Task<bool> IsHiddenAsync(HubToolCall call, CancellationToken ct)
     {
         var fresh = await ConnectionAccess.FindAsync(_db, call.Connection.Id, ct);
@@ -311,6 +366,30 @@ public sealed class ToolCallGate : IToolCallGate
         catch (CanonicalJsonException)
         {
             return await RefuseAsync(call, surface, ToolCallRefusal.ScreenRefused, decision.Tier, entry!.ToolSha256, null, ct);
+        }
+
+        // Gate 9, continued: credential-shaped values, the pinned schema (MCP tools; an API operation's
+        // manifest pins its method and path, not a schema) and URLs off the connection's own host. A
+        // verdict is recorded by check and category only; a refusal means no approval can be minted.
+        var verdict = ArgScreening.Check(canonical, c.Kind == ConnectionKind.Mcp ? entry!.InputSchemaJson : null, decision.Tier!,
+            await ConnectionHostAsync(c, ct));
+        if (verdict.Label is not null)
+        {
+            try
+            {
+                await _audit.LogRequiredAsync(HybridAuditEvents.Screen.EntityType, c.Id, HybridAuditEvents.Screen.Verdict, new
+                {
+                    stage = "args", surface, connection_kind = c.Kind, connection_id = c.Id, tool = call.ToolName,
+                    outcome = verdict.Refuse ? "refused" : "flagged", label = verdict.Label, category = verdict.Category, args_sha256 = argsSha,
+                }, ct);
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                _logger.LogWarning("tool.gate.audit_failed connection={Connection} tool={Tool}", c.Id, call.ToolName);
+                return await RefuseAsync(call, surface, ToolCallRefusal.AuditFailed, decision.Tier, entry!.ToolSha256, argsSha, ct);
+            }
+            if (verdict.Refuse)
+                return await RefuseAsync(call, surface, ToolCallRefusal.ScreenRefused, decision.Tier, entry!.ToolSha256, argsSha, ct);
         }
 
         // Chat can ask for an exact-call approval; the caller does that next (AuthorizeOrRequestAsync).

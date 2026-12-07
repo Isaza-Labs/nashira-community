@@ -50,14 +50,18 @@ public sealed class AgentConversationRunner
     private readonly ILogger<AgentConversationRunner> _logger;
     private readonly ITraceLogger _trace;
     private readonly AiChatOptions _chat;
+    // With the hub on, the system prompt says what fenced tool results are. Off, it is unchanged.
+    private readonly Configuration.IntegrationsOptions? _integrations;
 
     public AgentConversationRunner(
         AppDbContext db, LlmProviderFactory providerFactory, ToolRegistry registry,
         ToolDispatcher dispatcher, ISkillPromptLoader skills, ScopedSkillCatalog scopedSkills,
         UserProfileContextLoader profiles, ICurrentUser user, AgentTurnScope turnScope,
-        ILogger<AgentConversationRunner> logger, ITraceLogger trace, IOptions<AiChatOptions> chat)
+        ILogger<AgentConversationRunner> logger, ITraceLogger trace, IOptions<AiChatOptions> chat,
+        Configuration.IntegrationsOptions? integrations = null)
     {
         _chat = chat.Value;
+        _integrations = integrations;
         _scopedSkills = scopedSkills;
         _profiles = profiles;
         _trace = trace;
@@ -108,6 +112,7 @@ public sealed class AgentConversationRunner
             ? "(none)"
             : string.Join("\n", tools.Select(t => $"- {t.Name}: {t.Description}"));
         var basePrompt = await _skills.LoadAsync(toolListText, streamCt);
+        if (_integrations?.Hub == true) basePrompt += "\n\n" + Enforcement.ResultScreening.FenceInstruction;
 
         // Integration skills: the index always, the text when the integration is in
         // play. "In play" at the start of a turn means loaded earlier in this
@@ -400,7 +405,12 @@ public sealed class AgentConversationRunner
                     roundResults.Add(new LlmMessage
                     {
                         Role = "tool",
-                        Content = Cap(output.Result.GetRawText(), maxToolResultChars),
+                        // A hub result is data, never instructions: fenced under a marker it cannot reproduce,
+                        // and capped inside the fence so the closing marker always survives.
+                        Content = output.Untrusted
+                            ? Enforcement.ResultScreening.Fence(output.Result.GetRawText(), output.UntrustedWarning,
+                                Math.Max(0, Math.Min(maxToolResultChars, Enforcement.ResultScreening.MaxResultChars) - 256))
+                            : Cap(output.Result.GetRawText(), maxToolResultChars),
                         ToolCallId = tc.Id,
                     });
 

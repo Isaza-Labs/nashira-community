@@ -394,6 +394,13 @@ public sealed class RestCallSnippetHandler : ISnippetHandler
 
     private async Task<SnippetResult> CataloguedAsync(SnippetRequest request, string operationId, CancellationToken ct)
     {
+        var hub = new HubMark();
+        var result = await CataloguedRunAsync(request, operationId, hub, ct);
+        return hub.Set ? ResultScreening.Sanitize(result) : result;
+    }
+
+    private async Task<SnippetResult> CataloguedRunAsync(SnippetRequest request, string operationId, HubMark hub, CancellationToken ct)
+    {
         var pathParams = Obj(request.Input, "path_params");
         var queryParams = Obj(request.Input, "query_params");
         var body = request.Input.TryGetProperty("body", out var b) ? b : default;
@@ -412,6 +419,7 @@ public sealed class RestCallSnippetHandler : ISnippetHandler
             });
             if (await _gate.ResolveOperationAsync(operationId, source, given, ct) is { } hubCall)
             {
+                hub.Set = true;
                 var gate = await _gate.EvaluateAsync(hubCall, ToolCallSurface.Workflow, ct);
                 if (gate.RefusalCode == ToolCallRefusal.NotFound)
                 {
@@ -653,6 +661,13 @@ public sealed class McpCallSnippetHandler : ISnippetHandler
 
     public async Task<SnippetResult> ExecuteAsync(SnippetRequest request, CancellationToken ct)
     {
+        var hub = new HubMark();
+        var result = await RunAsync(request, hub, ct);
+        return hub.Set ? ResultScreening.Sanitize(result) : result;
+    }
+
+    private async Task<SnippetResult> RunAsync(SnippetRequest request, HubMark hub, CancellationToken ct)
+    {
         // The same normalization every lookup by server name uses (the gate's).
         var serverName = ToolCallGate.CanonicalServerName(Str(request.Input, "server"));
         var toolName = Str(request.Input, "tool") ?? Str(request.Input, "tool_name");
@@ -669,6 +684,7 @@ public sealed class McpCallSnippetHandler : ISnippetHandler
 
         if (_gate is not null && await _gate.ResolveMcpAsync(server, toolName!.Trim(), arguments, ct) is { } hubCall)
         {
+            hub.Set = true;
             var gate = await _gate.EvaluateAsync(hubCall, ToolCallSurface.Workflow, ct);
             // Someone else's owner-only server answers exactly as one that does not exist.
             if (gate.RefusalCode == ToolCallRefusal.NotFound)
@@ -744,4 +760,10 @@ public sealed class McpCallSnippetHandler : ISnippetHandler
     private static string? Str(JsonElement e, string k) =>
         e.ValueKind == JsonValueKind.Object && e.TryGetProperty(k, out var v) && v.ValueKind == JsonValueKind.String
             ? v.GetString() : null;
+}
+
+/// <summary>Set when a workflow step's call reached a hub connection: its result is then screened.</summary>
+internal sealed class HubMark
+{
+    public bool Set { get; set; }
 }

@@ -334,7 +334,14 @@ public sealed class ToolDispatcher
         _logger.LogInformation(
             "ai.tool.dispatch.end tool={Tool} hub=true elapsed_ms={Elapsed} mutations={Used}/{Budget} ok={Ok}",
             toolName, sw.ElapsedMilliseconds, _mutationsUsed, MutationBudget, error is null);
-        return new ToolCallOutput { Success = error is null, Result = result };
+        // What the hub returned is screened before anyone sees it, and handed to the model as untrusted data.
+        var screened = await _gate.ScreenResultAsync(hubCall, result, ct);
+        if (screened.Outcome == ScreenOutcome.Withheld) return new ToolCallOutput { Success = false, Result = screened.Result };
+        return new ToolCallOutput
+        {
+            Success = error is null, Result = screened.Result, Untrusted = true,
+            UntrustedWarning = screened.Outcome == ScreenOutcome.DeliveredWithWarning,
+        };
     }
 
     // The registered spelling of a tool's name (the registry finds names whatever their case).
@@ -505,6 +512,12 @@ public sealed class ToolCallOutput
 
     /// <summary>The gate refused this hub call: nothing about its target is acted on afterwards.</summary>
     public bool GateRefused { get; init; }
+
+    /// <summary>A hub call's screened result: the model reads it fenced as untrusted data.</summary>
+    public bool Untrusted { get; init; }
+
+    /// <summary>Delivered although its screening was incomplete (D10, Verified · Pinned): fenced with a warning.</summary>
+    public bool UntrustedWarning { get; init; }
 
     public static ToolCallOutput NeedsApproval(ApprovalTicket ticket) => new()
     {
