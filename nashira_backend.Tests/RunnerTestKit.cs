@@ -35,7 +35,7 @@ internal sealed class RunnerTestKit : IAsyncDisposable
         ScriptedHttp http, RecordingSink? sink = null, int deadlineSeconds = 240, string providerType = "custom",
         ICurrentUser? caller = null, string providerConfig = "{}",
         Func<ICurrentUser, AppDbContext, (ToolRegistry Registry, ToolDispatcher Dispatcher)>? tools = null,
-        string? databaseName = null)
+        string? databaseName = null, nashira_backend.Services.Ai.Specs.IApiSpecIndex? skillSpecs = null)
     {
         Http = http;
         Sink = sink ?? new RecordingSink();
@@ -75,7 +75,7 @@ internal sealed class RunnerTestKit : IAsyncDisposable
             registry,
             dispatcher,
             new Prompt(),
-            new ScopedSkillCatalog(Db, null!),
+            new ScopedSkillCatalog(Db, skillSpecs!, user),
             new UserProfileContextLoader(Db, user),
             user,
             new AgentTurnScope(),

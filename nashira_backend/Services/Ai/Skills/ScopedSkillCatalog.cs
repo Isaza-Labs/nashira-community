@@ -2,7 +2,10 @@ using System.Text;
 using System.Text.Json;
 using Microsoft.EntityFrameworkCore;
 using nashira_backend.Data.Db;
+using nashira_backend.Data.Models;
+using nashira_backend.Services.Ai.Enforcement;
 using nashira_backend.Services.Ai.Specs;
+using nashira_backend.Services.Identity;
 
 namespace nashira_backend.Services.Ai.Skills;
 
@@ -47,12 +50,23 @@ public sealed class ScopedSkillCatalog
 {
     private readonly AppDbContext _db;
     private readonly IApiSpecIndex _specs;
+    // Whose prompt this is: a hub integration the caller may not see contributes nothing. Null (tests
+    // that pass none) sees no hub integration at all.
+    private readonly ICurrentUser? _user;
 
-    public ScopedSkillCatalog(AppDbContext db, IApiSpecIndex specs)
+    public ScopedSkillCatalog(AppDbContext db, IApiSpecIndex specs, ICurrentUser? user = null)
     {
         _db = db;
         _specs = specs;
+        _user = user;
     }
+
+    // A hub integration the caller may not see does not exist for this prompt. Legacy integrations are
+    // seen as before.
+    private bool Hidden(string origin, Guid? owner, string visibility) =>
+        origin == ConnectionOrigin.Hub
+        && (_user is null || !ConnectionAccess.CanSee(
+            new ConnectionRef(ConnectionKind.Api, Guid.Empty, string.Empty, owner, visibility, string.Empty, origin, true), _user));
 
     // Active skills with an IntegrationId, joined to their integration. Ordered as
     // the loader orders global rows (priority, then name) so a loaded skill lands in
@@ -67,12 +81,15 @@ public sealed class ScopedSkillCatalog
         if (rows.Count == 0) return [];
 
         var ids = rows.Select(r => r.IntegrationId).Distinct().ToList();
-        var integrations = await _db.Integrations.AsNoTracking()
+        var found = await _db.Integrations.AsNoTracking()
             .Where(i => ids.Contains(i.IntegrationId) && i.IsActive)
-            .Select(i => new { i.IntegrationId, i.Name, i.Slug })
-            .ToDictionaryAsync(i => i.IntegrationId, ct);
+            .Select(i => new { i.IntegrationId, i.Name, i.Slug, i.Origin, i.OwnerUserId, i.Visibility })
+            .ToListAsync(ct);
+        // A hidden integration's skills are left out altogether (not treated as orphans, which load always).
+        var hidden = found.Where(i => Hidden(i.Origin, i.OwnerUserId, i.Visibility)).Select(i => i.IntegrationId).ToHashSet();
+        var integrations = found.Where(i => !hidden.Contains(i.IntegrationId)).ToDictionary(i => i.IntegrationId);
 
-        return rows.Select(r => integrations.TryGetValue(r.IntegrationId, out var i)
+        return rows.Where(r => !hidden.Contains(r.IntegrationId)).Select(r => integrations.TryGetValue(r.IntegrationId, out var i)
                 ? new ScopedSkill(r.AiPromptSkillId, r.Name, TitleOf(r.Content, r.Name), r.IntegrationId,
                     i.Name, i.Slug, r.Content, r.Priority, AlwaysLoaded: false)
                 : new ScopedSkill(r.AiPromptSkillId, r.Name, TitleOf(r.Content, r.Name), r.IntegrationId,
@@ -103,10 +120,16 @@ public sealed class ScopedSkillCatalog
         }
         if (string.IsNullOrWhiteSpace(api)) return null;
 
-        return await _db.AiApiSpecs.AsNoTracking()
+        var integrationId = await _db.AiApiSpecs.AsNoTracking()
             .Where(s => s.Api == api && s.IsActive && s.IntegrationId != null)
             .Select(s => s.IntegrationId)
             .FirstOrDefaultAsync(ct);
+        if (integrationId is not { } id) return null;
+        var integration = await _db.Integrations.AsNoTracking()
+            .Where(i => i.IntegrationId == id)
+            .Select(i => new { i.Origin, i.OwnerUserId, i.Visibility })
+            .FirstOrDefaultAsync(ct);
+        return integration is not null && Hidden(integration.Origin, integration.OwnerUserId, integration.Visibility) ? null : id;
     }
 
     // Integrations whose skill, integration name or slug appears in the text. A

@@ -436,6 +436,32 @@ public sealed class PostgresTests(PostgresDatabase pg) : IClassFixture<PostgresD
                 : base.SavingChangesAsync(eventData, result, cancellationToken);
     }
 
+    private sealed class CancelledAuditInsert : Microsoft.EntityFrameworkCore.Diagnostics.SaveChangesInterceptor
+    {
+        public override ValueTask<Microsoft.EntityFrameworkCore.Diagnostics.InterceptionResult<int>> SavingChangesAsync(
+            Microsoft.EntityFrameworkCore.Diagnostics.DbContextEventData eventData,
+            Microsoft.EntityFrameworkCore.Diagnostics.InterceptionResult<int> result, CancellationToken cancellationToken = default) =>
+            eventData.Context!.ChangeTracker.Entries<AuditEvent>().Any(e => e.State == EntityState.Added)
+                ? throw new OperationCanceledException("cancelled while recording")
+                : base.SavingChangesAsync(eventData, result, cancellationToken);
+    }
+
+    [PostgresFact]
+    public async Task A_decision_cancelled_while_recorded_stays_pending_and_frees_the_chain()
+    {
+        var (id, requester) = await PendingOnHubAsync();
+        await using (var db = pg.NewContext(new CancelledAuditInsert()))
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => Service(db, requester).DecideAsync(id, true, null, default));
+
+        await using var check = pg.NewContext();
+        var row = await check.CallApprovals.AsNoTracking().SingleAsync(a => a.ApprovalId == id);
+        Assert.Equal(CallApprovalStatus.Pending, row.Status);
+        Assert.Null(row.ApproverUserId);
+        var next = Kit.Audit(check, new Kit.User(Guid.NewGuid())).LogRequiredAsync("probe", Guid.NewGuid(), "after_cancel", new { });
+        Assert.Same(next, await Task.WhenAny(next, Task.Delay(TimeSpan.FromSeconds(5))));
+        await next;
+    }
+
     [PostgresFact]
     public async Task A_decision_whose_audit_row_fails_to_save_leaves_the_approval_pending()
     {

@@ -44,6 +44,9 @@ public static class CanonicalJson
 {
     public const int MaxDepth = 64;
 
+    /// <summary>The message for a member name that appears twice in one object.</summary>
+    public const string DuplicateMemberMessage = "duplicate member name";
+
     /// <summary>The default size limit, in UTF-8 bytes, of the input (string overloads) and of the canonical output (all overloads): 1 MiB.</summary>
     public const int DefaultMaxBytes = 1024 * 1024;
 
@@ -122,7 +125,7 @@ public static class CanonicalJson
                 {
                     var name = p.Name;
                     CheckWellFormed(name);
-                    if (!seen.Add(name)) throw new CanonicalJsonException("duplicate member name");
+                    if (!seen.Add(name)) throw new CanonicalJsonException(DuplicateMemberMessage);
                     members.Add((name, p.Value));
                     names += name.Length;
                     if (names > maxBytes) throw new CanonicalJsonException("canonical form exceeds the size limit");

@@ -407,7 +407,8 @@ public sealed class AgentConversationRunner
                     // A call against an integration's API is the strongest signal that
                     // its skill is needed; the text goes in right behind the round's results
                     // so the model reads the rules before it interprets the data.
-                    if (scopedSkills.Count > 0
+                    // A call the gate refused brings nothing of its target in.
+                    if (scopedSkills.Count > 0 && !output.GateRefused
                         && await AutoLoadSkillAsync(tc.Name, tc.Arguments, scopedSkills, streamCt) is { } skillMessage)
                         loadedSkills.Add(skillMessage);
                     // Same for a topic: the first call to one of its tools brings its

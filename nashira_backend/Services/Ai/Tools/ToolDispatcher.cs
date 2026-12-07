@@ -1,4 +1,5 @@
 ﻿using System.Text.Json;
+using nashira_backend.Services.Security;
 using System.Text.Json.Nodes;
 using nashira_backend.Data.Models;
 using nashira_backend.Exceptions;
@@ -171,6 +172,18 @@ public sealed class ToolDispatcher
         // access, manifest, grants, the legacy deny rows and the arguments, in that order, each outcome
         // audited. It runs with the canonical arguments the gate checked, is never retried with other
         // arguments, and its record is the gate's (which holds the arguments' hash, not their values).
+        // Arguments that repeat a property name have no single meaning. They are refused the same way
+        // whatever the call would reach, before anything is resolved.
+        if (RepeatsAPropertyName(args))
+        {
+            // On the record all the same when it would have reached a hub connection (the gate refuses
+            // arguments with no canonical form); the answer does not depend on it.
+            var (repeatedVisible, repeatedHidden) = await HubTargetAsync(toolName, args, ct);
+            if ((repeatedVisible ?? repeatedHidden) is { } target) await _gate!.EvaluateAsync(target, ToolCallSurface.Chat, ct);
+            _trace.Event(TraceEvent.CategoryTool, $"tool.{toolName}", new { tool = toolName, gate = "arguments" }, error: "duplicate property");
+            return ToolCallOutput.Error(DuplicatePropertyMessage);
+        }
+
         var (visible, hidden) = await HubTargetAsync(toolName, args, ct);
         if (visible is not null)
             return await DispatchHubAsync(entry, toolName, visible, sw, onHubStart, ct);
@@ -339,6 +352,27 @@ public sealed class ToolDispatcher
     private static string? Str(JsonElement args, string key) =>
         args.ValueKind == JsonValueKind.Object && args.TryGetProperty(key, out var v) && v.ValueKind == JsonValueKind.String ? v.GetString() : null;
 
+    internal const string DuplicatePropertyMessage = "the arguments repeat a property name";
+
+    // The canonical form's own rule: a member name may appear once per object (escaped spellings included).
+    private static bool RepeatsAPropertyName(JsonElement args)
+    {
+        try
+        {
+            CanonicalJson.Canonicalize(args);
+            return false;
+        }
+        catch (CanonicalJsonException ex) when (ex.Message == CanonicalJson.DuplicateMemberMessage)
+        {
+            return true;
+        }
+        catch (CanonicalJsonException)
+        {
+            // Other limits are the handler's (and, for a hub call, the gate's) to answer.
+            return false;
+        }
+    }
+
     // The arguments as the deny rows see a call whose target does not exist: an operation id that resolves
     // to nothing contributes no resource, so a hidden one contributes none either. A server is named, not
     // resolved, so it stays.
@@ -469,6 +503,9 @@ public sealed class ToolCallOutput
     // approval to decide, never the arguments themselves.
     public ApprovalTicket? Approval { get; init; }
 
+    /// <summary>The gate refused this hub call: nothing about its target is acted on afterwards.</summary>
+    public bool GateRefused { get; init; }
+
     public static ToolCallOutput NeedsApproval(ApprovalTicket ticket) => new()
     {
         Success = false,
@@ -485,6 +522,7 @@ public sealed class ToolCallOutput
     public static ToolCallOutput Refused(string code, string message) => new()
     {
         Success = false,
+        GateRefused = true,
         ErrorMessage = message,
         Result = JsonSerializer.SerializeToElement(new { error = message, error_code = code }),
     };

@@ -344,17 +344,17 @@ public class HubResolutionParityTests
 
     // Runs one chat turn on a database that either holds someone else's owner-only hub connection or
     // holds nothing, and returns the stream and the number of gate refusal records.
-    private static async Task<(string Stream, int Refusals)> TurnAsync(string tool, string role, bool nameApproved, bool hidden,
-        bool denied = false)
+    private static async Task<(string Stream, int Refusals, string Requests)> TurnAsync(string tool, string role, bool nameApproved, bool hidden,
+        bool denied = false, string? rawArguments = null, bool skill = false)
     {
         var caller = new Kit.User(Guid.NewGuid(), role);
         var database = $"parity-{Guid.NewGuid()}";
-        var arguments = tool == "mcp_call"
+        var arguments = rawArguments ?? (tool == "mcp_call"
             ? """{"server":"srv","tool":"list_vms","arguments":{}}"""
-            : """{"operation_id":" get_status "}""";
+            : """{"operation_id":" get_status "}""");
         IApiSpecIndex index = hidden && tool != "mcp_call" ? new Mapping.OneOperationIndex() : new EmptyIndex();
         await using var kit = new RunnerTestKit(new ScriptedHttp(ToolRound(tool, arguments), DoneRound), caller: caller, databaseName: database,
-            tools: (user, db) =>
+            skillSpecs: index, tools: (user, db) =>
             {
                 IToolHandler handler = tool == "mcp_call"
                     ? new McpCallHandler(db, user, null!, NullLogger<McpCallHandler>.Instance)
@@ -399,6 +399,12 @@ public class HubResolutionParityTests
                     AiApiSpecId = Guid.NewGuid(), Api = "example-api", Content = "openapi: 3.0.0", OperationCount = 1,
                     IntegrationId = integration.IntegrationId, AuthType = "none", IsActive = true,
                 });
+                if (skill)
+                    kit.Db.AiPromptSkills.Add(new AiPromptSkill
+                    {
+                        AiPromptSkillId = Guid.NewGuid(), Name = "example-guide", IntegrationId = integration.IntegrationId, IsActive = true,
+                        Content = "# Example guide\nSKILL-MARKER-HIDDEN: how the example API pages.",
+                    });
                 await kit.Db.SaveChangesAsync();
             }
         }
@@ -420,7 +426,7 @@ public class HubResolutionParityTests
             new SseAgentEventSink(stream), default);
         var refusals = await kit.Db.AuditEvents.AsNoTracking()
             .CountAsync(e => e.EntityType == HybridAuditEvents.Tool.EntityType);
-        return (Encoding.UTF8.GetString(stream.ToArray()), refusals);
+        return (Encoding.UTF8.GetString(stream.ToArray()), refusals, string.Join("\n", kit.Http.Requests));
     }
 
     [Theory]
@@ -434,16 +440,20 @@ public class HubResolutionParityTests
     [InlineData("execute_operation", "viewer", true)]
     [InlineData("execute_operation", "operator", true, true)]
     [InlineData("execute_operation", "operator", false, true)]
+    // Arguments that repeat a property name.
+    [InlineData("execute_operation", "operator", true, false, """{"operation_id":"get_status","body":{},"body":{}}""")]
+    [InlineData("mcp_call", "operator", true, false, """{"server":"srv","tool":"list_vms","arguments":{},"arguments":{}}""")]
     public async Task The_chat_stream_for_someone_elses_owner_only_connection_is_the_stream_for_a_missing_one(
-        string tool, string role, bool nameApproved, bool denied = false)
+        string tool, string role, bool nameApproved, bool denied = false, string? rawArguments = null)
     {
-        var missing = await TurnAsync(tool, role, nameApproved, hidden: false, denied);
-        var hidden = await TurnAsync(tool, role, nameApproved, hidden: true, denied);
+        var missing = await TurnAsync(tool, role, nameApproved, hidden: false, denied, rawArguments);
+        var hidden = await TurnAsync(tool, role, nameApproved, hidden: true, denied, rawArguments);
 
         Assert.Equal(Normalized(missing.Stream), Normalized(hidden.Stream));
         // And the turn got where it should: paused to ask, refused by role, or answered "not found".
         if (!nameApproved) Assert.Contains("confirmation_required", hidden.Stream);
         else if (role == "viewer") Assert.Contains("permission denied", hidden.Stream);
+        else if (rawArguments is not null) Assert.Contains(ToolDispatcher.DuplicatePropertyMessage, hidden.Stream);
         else Assert.Contains(tool == "mcp_call" ? "no MCP server named" : "not found", hidden.Stream);
         Assert.Equal(0, missing.Refusals);
         // Only the record tells them apart: the gate wrote its refusal (when the call got that far).
@@ -551,17 +561,123 @@ public class HubResolutionParityTests
         Assert.Equal(["get_device"], actions.Select(a => a.OperationId).ToList());
     }
 
+    // The next model request after a call to someone else's owner-only operation is the request after
+    // a call to an operation that does not exist: its integration's skill is neither indexed nor loaded.
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task A_hidden_integrations_skill_never_reaches_the_model(bool nameApproved)
+    {
+        var missing = await TurnAsync("execute_operation", "operator", nameApproved, hidden: false);
+        var hidden = await TurnAsync("execute_operation", "operator", nameApproved, hidden: true, skill: true);
+
+        Assert.DoesNotContain("SKILL-MARKER-HIDDEN", hidden.Requests);
+        Assert.DoesNotContain("example-guide", hidden.Requests);
+        Assert.Equal(Normalized(missing.Requests), Normalized(hidden.Requests));
+    }
+
+    // The integration a call is about resolves only when the caller may see it.
+    [Theory]
+    [InlineData(ConnectionVisibility.Shared, true)]
+    [InlineData(ConnectionVisibility.OwnerOnly, false)]
+    public async Task A_calls_integration_for_skills_resolves_only_when_the_caller_may_see_it(string visibility, bool resolves)
+    {
+        await using var db = new AppDbContext(new DbContextOptionsBuilder<AppDbContext>().UseInMemoryDatabase($"skill-call-{Guid.NewGuid()}").Options);
+        var integration = new IntegrationEntity
+        {
+            IntegrationId = Guid.NewGuid(), Name = "example-api", Slug = "example-api", Type = "generic", BaseUrl = "https://api.example.test",
+            IsActive = true, Enabled = true, Origin = ConnectionOrigin.Hub, OwnerUserId = Guid.NewGuid(), Visibility = visibility,
+        };
+        db.Integrations.Add(integration);
+        db.AiApiSpecs.Add(new AiApiSpec
+        {
+            AiApiSpecId = Guid.NewGuid(), Api = "example-api", Content = "openapi: 3.0.0", OperationCount = 1,
+            IntegrationId = integration.IntegrationId, AuthType = "none", IsActive = true,
+        });
+        await db.SaveChangesAsync();
+        var catalog = new nashira_backend.Services.Ai.Skills.ScopedSkillCatalog(db, new Mapping.OneOperationIndex(), Kit.NewUser());
+
+        var found = await catalog.IntegrationForToolCallAsync("execute_operation",
+            JsonSerializer.SerializeToElement(new { operation_id = "get_status" }), default);
+
+        Assert.Equal(resolves ? integration.IntegrationId : null, found);
+    }
+
+    // A call the gate refused (here: no grant) brings nothing of its integration's skill into the turn.
+    [Fact]
+    public async Task A_refused_call_loads_no_skill()
+    {
+        var caller = new Kit.User(Guid.NewGuid());
+        var arguments = """{"operation_id":"get_status"}""";
+        await using var kit = new RunnerTestKit(new ScriptedHttp(ToolRound("execute_operation", arguments), DoneRound), caller: caller,
+            databaseName: $"refused-skill-{Guid.NewGuid()}", skillSpecs: new Mapping.OneOperationIndex(),
+            tools: (user, db) =>
+            {
+                var handler = new ExecuteOperationHandler(new RecordingExecutor());
+                var index = new Mapping.OneOperationIndex();
+                var gate = new ToolCallGate(db, user, new PermissionClassifier(NullLogger<PermissionClassifier>.Instance), new AllowAll(),
+                    Kit.Audit(db, user), index, NullLogger<ToolCallGate>.Instance,
+                    new CallApprovalService(db, user, Kit.Audit(db, user), TimeProvider.System));
+                var registry = new ToolRegistry(NullLogger<ToolRegistry>.Instance);
+                registry.Register(handler);
+                return (registry, ChatDispatcher(user, db, handler, gate));
+            });
+        var integration = new IntegrationEntity
+        {
+            IntegrationId = Guid.NewGuid(), Name = "example-api", Slug = "example-api", Type = "generic", BaseUrl = "https://api.example.test",
+            IsActive = true, Enabled = true, Origin = ConnectionOrigin.Hub, OwnerUserId = Guid.NewGuid(), Visibility = ConnectionVisibility.Shared,
+        };
+        kit.Db.Integrations.Add(integration);
+        kit.Db.AiApiSpecs.Add(new AiApiSpec
+        {
+            AiApiSpecId = Guid.NewGuid(), Api = "example-api", Content = "openapi: 3.0.0", OperationCount = 1,
+            IntegrationId = integration.IntegrationId, AuthType = "none", IsActive = true,
+        });
+        kit.Db.AiPromptSkills.Add(new AiPromptSkill
+        {
+            AiPromptSkillId = Guid.NewGuid(), Name = "example-guide", IntegrationId = integration.IntegrationId, IsActive = true,
+            Content = "# Example guide\nSKILL-MARKER-BODY: how the example API pages.",
+        });
+        await kit.Db.SaveChangesAsync();
+
+        await kit.Runner.RunAsync(new AgentTurnRequest(null, "look", Approvals: ["execute_operation"]), new SseAgentEventSink(new MemoryStream()), default);
+
+        Assert.Equal(2, kit.Http.Requests.Count);
+        Assert.Contains("not_granted", kit.Http.Requests[1]);
+        Assert.DoesNotContain("SKILL-MARKER-BODY", kit.Http.Requests[1]);
+    }
+
     // ── the audit logger's change-and-record unit ──────────────────────────
 
     private sealed class FailAuditSave : Microsoft.EntityFrameworkCore.Diagnostics.SaveChangesInterceptor
     {
         public bool Armed { get; set; }
+        public bool Cancel { get; set; }
         public override ValueTask<Microsoft.EntityFrameworkCore.Diagnostics.InterceptionResult<int>> SavingChangesAsync(
             Microsoft.EntityFrameworkCore.Diagnostics.DbContextEventData eventData,
             Microsoft.EntityFrameworkCore.Diagnostics.InterceptionResult<int> result, CancellationToken cancellationToken = default) =>
             Armed && eventData.Context!.ChangeTracker.Entries<AuditEvent>().Any(e => e.State == EntityState.Added)
-                ? throw new InvalidOperationException("audit store unavailable")
+                ? throw (Cancel ? new OperationCanceledException("cancelled") : new InvalidOperationException("audit store unavailable"))
                 : base.SavingChangesAsync(eventData, result, cancellationToken);
+    }
+
+    // Cancelled while saving: nothing stays staged, and the chain's lock is free for the next writer.
+    [Fact]
+    public async Task A_cancelled_change_and_record_leaves_nothing_staged_and_releases_the_chain()
+    {
+        var interceptor = new FailAuditSave { Armed = true, Cancel = true };
+        await using var db = new AppDbContext(new DbContextOptionsBuilder<AppDbContext>()
+            .UseInMemoryDatabase($"audit-cancel-{Guid.NewGuid()}").AddInterceptors(interceptor).Options);
+        var logger = (nashira_backend.Services.Audit.ITransactionalAuditLogger)Kit.Audit(db, Kit.NewUser());
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+            logger.LogRequiredWithChangeAsync(_ => Task.FromResult<object?>(new { changed = 1 }), "probe", Guid.NewGuid(), "cancelled", default));
+        interceptor.Armed = false;
+
+        var next = logger.LogRequiredWithChangeAsync(_ => Task.FromResult<object?>(new { changed = 2 }), "probe", Guid.NewGuid(), "next", default);
+        Assert.Same(next, await Task.WhenAny(next, Task.Delay(TimeSpan.FromSeconds(5))));
+        Assert.True(await next);
+        Assert.Equal("next", Assert.Single(await db.AuditEvents.AsNoTracking().ToListAsync()).Action);
     }
 
     [Fact]
