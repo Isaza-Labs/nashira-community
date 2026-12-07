@@ -119,14 +119,7 @@ public sealed class CallApprovalService
             await RefusalAuditAsync(row, HybridAuditEvents.Approval.Mismatch, NotPendingCode, ct);
             throw new ValidationException("this approval was already decided", NotPendingCode);
         }
-        var now = Now;
-        if (row.ExpiresAt <= now)
-        {
-            if (await TransitionAsync(row, CallApprovalStatus.Expired, null, null, now, HybridAuditEvents.Approval.Expired, ct))
-                throw new ValidationException("this approval has expired; ask again", ExpiredCode);
-            await RefusalAuditAsync(row, HybridAuditEvents.Approval.Mismatch, NotPendingCode, ct);
-            throw new ValidationException("this approval was already decided", NotPendingCode);
-        }
+        if (row.ExpiresAt <= Now) await ExpireAsync(row, ct);
 
         string? confirmSha = null;
         if (approve && row.Tier == ToolRiskTier.Destructive)
@@ -145,15 +138,31 @@ public sealed class CallApprovalService
         }
 
         var status = approve ? CallApprovalStatus.Approved : CallApprovalStatus.Denied;
-        if (!await TransitionAsync(row, status, _user.UserId, confirmSha, now,
-                approve ? HybridAuditEvents.Approval.Approved : HybridAuditEvents.Approval.Denied, ct))
+        switch (await TransitionAsync(row, status, _user.UserId, confirmSha,
+                    approve ? HybridAuditEvents.Approval.Approved : HybridAuditEvents.Approval.Denied, ct))
         {
-            // Someone else's decision (or the expiry) got there first.
-            await RefusalAuditAsync(row, HybridAuditEvents.Approval.Mismatch, NotPendingCode, ct);
-            throw new ValidationException("this approval was already decided", NotPendingCode);
+            case Transition.Done:
+                return await _db.CallApprovals.AsNoTracking().SingleAsync(a => a.ApprovalId == approvalId, ct);
+            case Transition.Expired:
+                // It expired while the decision waited (by either clock): it is expired, not decided.
+                await ExpireAsync(row, ct);
+                break;
         }
-        return await _db.CallApprovals.AsNoTracking().SingleAsync(a => a.ApprovalId == approvalId, ct);
+        // Someone else's decision got there first.
+        await RefusalAuditAsync(row, HybridAuditEvents.Approval.Mismatch, NotPendingCode, ct);
+        throw new ValidationException("this approval was already decided", NotPendingCode);
     }
+
+    // Records the expiry (once) and refuses; if it was decided first, says so instead.
+    private async Task ExpireAsync(CallApproval row, CancellationToken ct)
+    {
+        if (await TransitionAsync(row, CallApprovalStatus.Expired, null, null, HybridAuditEvents.Approval.Expired, ct) == Transition.Done)
+            throw new ValidationException("this approval has expired; ask again", ExpiredCode);
+        await RefusalAuditAsync(row, HybridAuditEvents.Approval.Mismatch, NotPendingCode, ct);
+        throw new ValidationException("this approval was already decided", NotPendingCode);
+    }
+
+    private enum Transition { Done, NotPending, Expired }
 
     /// <summary>
     /// Moves a pending, unconsumed, unexpired (unless expiring) approval to a new status together with
@@ -161,39 +170,76 @@ public sealed class CallApprovalService
     /// that the audit write joins, so either both happen or neither. False when the row was no longer
     /// pending.
     /// </summary>
-    private async Task<bool> TransitionAsync(CallApproval seen, string status, Guid? approver, string? confirmSha, DateTime now,
+    private async Task<Transition> TransitionAsync(CallApproval seen, string status, Guid? approver, string? confirmSha,
         string auditAction, CancellationToken ct)
     {
         var expiring = status == CallApprovalStatus.Expired;
         if (_db.Database.IsRelational())
         {
-            await using var tx = await _db.Database.BeginTransactionAsync(ct);
-            var changed = await _db.Database.ExecuteSqlInterpolatedAsync($"""
-                UPDATE call_approvals
-                   SET "Status" = {status}, "ApproverUserId" = {Typed("approver", approver, NpgsqlDbType.Uuid)},
-                       "ConfirmTextSha256" = {Typed("confirm", confirmSha, NpgsqlDbType.Text)}, "DecidedAt" = {now}
-                 WHERE "ApprovalId" = {seen.ApprovalId} AND "RequesterUserId" = {seen.RequesterUserId}
-                   AND "Status" = 'pending' AND "ConsumedAt" IS NULL
-                   AND ({expiring} OR "ExpiresAt" > {now})
-                """, ct);
-            if (changed != 1) return false;
-            var after = await _db.CallApprovals.AsNoTracking().SingleAsync(a => a.ApprovalId == seen.ApprovalId, ct);
-            await _audit.LogRequiredAsync(HybridAuditEvents.Approval.EntityType, seen.ApprovalId, auditAction, AuditBody(after), ct);
-            await tx.CommitAsync(ct);
-            return true;
+            var outcome = Transition.NotPending;
+            async Task<object?> Change(CancellationToken token)
+            {
+                // Unexpired by our clock and by the database's, at the moment the row is changed.
+                var changed = await _db.Database.ExecuteSqlInterpolatedAsync($"""
+                    UPDATE call_approvals
+                       SET "Status" = {status}, "ApproverUserId" = {Typed("approver", approver, NpgsqlDbType.Uuid)},
+                           "ConfirmTextSha256" = {Typed("confirm", confirmSha, NpgsqlDbType.Text)}, "DecidedAt" = clock_timestamp()
+                     WHERE "ApprovalId" = {seen.ApprovalId} AND "RequesterUserId" = {seen.RequesterUserId}
+                       AND "Status" = 'pending' AND "ConsumedAt" IS NULL
+                       AND ({expiring} OR ("ExpiresAt" > {Now} AND "ExpiresAt" > clock_timestamp()))
+                    """, token);
+                var current = await _db.CallApprovals.AsNoTracking().SingleAsync(a => a.ApprovalId == seen.ApprovalId, token);
+                if (changed != 1)
+                {
+                    outcome = !expiring && current.Status == CallApprovalStatus.Pending && current.ConsumedAt is null
+                        ? Transition.Expired : Transition.NotPending;
+                    return null;
+                }
+                // Checked again after the statement returned, by both clocks: a decision that lands after
+                // the expiry does not stand (nothing is committed). Postgres does not re-check the WHERE
+                // clause of a statement that waited on a lock released without a change.
+                if (!expiring && (current.ExpiresAt <= Now || await ExpiredByDatabaseClockAsync(seen.ApprovalId, token)))
+                {
+                    outcome = Transition.Expired;
+                    return null;
+                }
+                outcome = Transition.Done;
+                return AuditBody(current);
+            }
+            return await CommitWithAuditAsync(Change, seen.ApprovalId, auditAction, ct) ? Transition.Done : outcome;
         }
 
-        // The in-memory provider (tests) has no transactions; the same condition, on the tracked row.
+        // The in-memory provider (tests) has no transactions; the same conditions, on the tracked row.
         var row = await _db.CallApprovals.FirstAsync(a => a.ApprovalId == seen.ApprovalId, ct);
-        if (row.Status != CallApprovalStatus.Pending || row.ConsumedAt is not null || (!expiring && row.ExpiresAt <= now))
-            return false;
+        if (row.Status != CallApprovalStatus.Pending || row.ConsumedAt is not null) return Transition.NotPending;
+        if (!expiring && row.ExpiresAt <= Now) return Transition.Expired;
         row.Status = status;
         row.ApproverUserId = approver;
         row.ConfirmTextSha256 = confirmSha;
-        row.DecidedAt = now;
+        row.DecidedAt = Now;
         await AuditOrDetachAsync(row, auditAction, ct);
+        return Transition.Done;
+    }
+
+    // The change and its required record commit together, or neither does. The audit chain's own
+    // logger holds its lock through the commit; any other logger (tests) gets a plain transaction.
+    private async Task<bool> CommitWithAuditAsync(Func<CancellationToken, Task<object?>> change, Guid approvalId, string action,
+        CancellationToken ct)
+    {
+        if (_audit is ITransactionalAuditLogger atomic)
+            return await atomic.LogRequiredWithChangeAsync(change, HybridAuditEvents.Approval.EntityType, approvalId, action, ct);
+        await using var tx = await _db.Database.BeginTransactionAsync(ct);
+        if (await change(ct) is not { } after) return false;
+        await _audit.LogRequiredAsync(HybridAuditEvents.Approval.EntityType, approvalId, action, after, ct);
+        await tx.CommitAsync(ct);
         return true;
     }
+
+    // The approval's expiry against the database's clock as of now (within the caller's transaction).
+    private async Task<bool> ExpiredByDatabaseClockAsync(Guid approvalId, CancellationToken ct) =>
+        await _db.Database.SqlQuery<bool>($"""
+            SELECT "ExpiresAt" <= clock_timestamp() AS "Value" FROM call_approvals WHERE "ApprovalId" = {approvalId}
+            """).SingleAsync(ct);
 
     private static NpgsqlParameter Typed(string name, object? value, NpgsqlDbType type) =>
         new(name, type) { Value = value ?? DBNull.Value };
@@ -208,8 +254,10 @@ public sealed class CallApprovalService
     {
         var now = Now;
         bool consumed;
+        var expiredWhileWaiting = false;
         if (_db.Database.IsRelational())
         {
+            await using var tx = await _db.Database.BeginTransactionAsync(ct);
             // Nullable fields compare with IS NOT DISTINCT FROM against typed parameters: no sentinel can
             // stand in for "none".
             var ids = await _db.Database.SqlQuery<Guid>($"""
@@ -230,6 +278,14 @@ public sealed class CallApprovalService
                 RETURNING "ApprovalId" AS "Value"
                 """).ToListAsync(ct);
             consumed = ids.Count == 1;
+            // Postgres does not re-check the WHERE clause of a statement that waited on a lock the holder
+            // released without changing the row; the database clock is read again now that it holds it.
+            if (consumed && await ExpiredByDatabaseClockAsync(approvalId, ct))
+            {
+                consumed = false;
+                expiredWhileWaiting = true;
+            }
+            if (consumed) await tx.CommitAsync(ct);
         }
         else
         {
@@ -247,7 +303,7 @@ public sealed class CallApprovalService
         var current = await _db.CallApprovals.AsNoTracking().FirstOrDefaultAsync(a => a.ApprovalId == approvalId, ct);
         // Expiry is checked again now that the statement has returned: time spent waiting on the
         // database must not stretch an approval. Too late means spent and refused.
-        if (consumed && current!.ExpiresAt <= Now)
+        if (expiredWhileWaiting || (consumed && current!.ExpiresAt <= Now))
         {
             await AuditMismatchAsync(approvalId, "expired", b, ct);
             return false;
@@ -259,7 +315,7 @@ public sealed class CallApprovalService
             return true;
         }
 
-        await AuditMismatchAsync(approvalId, current is null ? "unknown" : WhyNot(current, b, now), b, ct);
+        await AuditMismatchAsync(approvalId, current is null ? "unknown" : WhyNot(current, b, Now), b, ct);
         return false;
     }
 
@@ -364,26 +420,39 @@ public static class ArgsPreview
         @"(?i)(?<![a-z])(?:pass(?:word|wd|phrase)?|pwd|secret|token|api[ _-]?key|access[ _-]?key|private[ _-]?key|credential|bearer)s?(?![a-z])",
         System.Text.RegularExpressions.RegexOptions.None, TimeSpan.FromMilliseconds(100));
 
-    private static bool SecretKey(string key)
-    {
-        if (SecretKeyParts.Any(p => key.Contains(p, StringComparison.OrdinalIgnoreCase))) return true;
-        // camelCase and separators split the key into words: userPw, pw, db-pin.
-        var words = System.Text.RegularExpressions.Regex.Split(
-            System.Text.RegularExpressions.Regex.Replace(key, "([a-z0-9])([A-Z])", "$1 $2"), "[^A-Za-z0-9]+");
-        return words.Any(SecretKeyWords.Contains);
-    }
+    private static readonly TimeSpan RegexLimit = TimeSpan.FromMilliseconds(100);
+    private static readonly System.Text.RegularExpressions.Regex CamelBoundary =
+        new("([a-z0-9])([A-Z])", System.Text.RegularExpressions.RegexOptions.None, RegexLimit);
+    private static readonly System.Text.RegularExpressions.Regex WordSeparators =
+        new("[^A-Za-z0-9]+", System.Text.RegularExpressions.RegexOptions.None, RegexLimit);
 
-    private static bool SecretValue(string s)
+    // Every check runs on the text as written and as it would be shown (invisible characters removed),
+    // so a zero-width character cannot split a word past the check and vanish from the preview. A check
+    // that runs out of time counts as a match.
+    private static bool Either(string text, Func<string, bool> check)
     {
         try
         {
-            return CredentialShapes.LooksLikeCredential(s) || SecretWords.IsMatch(s);
+            return check(text) || check(Clean(text));
         }
         catch (System.Text.RegularExpressions.RegexMatchTimeoutException)
         {
             return true;
         }
     }
+
+    private static bool SecretKey(string key) => Either(key, k =>
+    {
+        if (SecretKeyParts.Any(p => k.Contains(p, StringComparison.OrdinalIgnoreCase))) return true;
+        // camelCase and separators split the key into words: userPw, pw, db-pin.
+        return WordSeparators.Split(CamelBoundary.Replace(k, "$1 $2")).Any(SecretKeyWords.Contains);
+    });
+
+    private static bool SecretValue(string s) => Either(s, v => CredentialShapes.LooksLikeCredential(v) || SecretWords.IsMatch(v));
+
+    // A key that is itself a secret, or a sentence about one.
+    private static bool SecretName(string name) =>
+        Either(name, n => CredentialShapes.LooksLikeCredential(n) || (SecretWords.IsMatch(n) && n.Any(char.IsWhiteSpace)));
 
     public static string For(JsonElement args)
     {
@@ -418,8 +487,7 @@ public static class ArgsPreview
                 var hidden = 0;
                 foreach (var p in e.EnumerateObject())
                 {
-                    var name = CredentialShapes.LooksLikeCredential(p.Name) || (SecretWords.IsMatch(p.Name) && p.Name.Any(char.IsWhiteSpace))
-                        ? $"{Redacted}#{++hidden}" : Clean(p.Name);
+                    var name = SecretName(p.Name) ? $"{Redacted}#{++hidden}" : Clean(p.Name);
                     w.WritePropertyName(name);
                     Write(w, p.Value, p.Name);
                 }
@@ -451,8 +519,8 @@ public static class ArgsPreview
     private static string Clean(string s)
     {
         var sb = new StringBuilder(s.Length);
-        foreach (var c in s)
-            if (!char.IsControl(c) && char.GetUnicodeCategory(c) != System.Globalization.UnicodeCategory.Format) sb.Append(c);
+        foreach (var r in s.EnumerateRunes())
+            if (!Rune.IsControl(r) && Rune.GetUnicodeCategory(r) != System.Globalization.UnicodeCategory.Format) sb.Append(r.ToString());
         return sb.ToString();
     }
 }

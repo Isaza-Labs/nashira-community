@@ -66,7 +66,7 @@ public sealed record GateFacts(
     bool ResourceDenied);
 
 /// <summary>
-/// The AND of the per-call gates (PLAN 3.5), in order; the first that fails decides the refusal.
+/// The AND of the per-call gates, in order; the first that fails decides the refusal.
 /// A pure function, so its whole truth table is tested.
 /// </summary>
 public static class GrantEvaluation

@@ -1,0 +1,502 @@
+using System.Net;
+using System.Text;
+using System.Text.Json;
+using System.Text.RegularExpressions;
+using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging.Abstractions;
+using nashira_backend.Configuration.Modules;
+using nashira_backend.Data.Db;
+using nashira_backend.Data.Models;
+using nashira_backend.Services.Ai.Conversation;
+using nashira_backend.Services.Ai.Enforcement;
+using nashira_backend.Services.Ai.Permissions;
+using nashira_backend.Services.Ai.RestExecutor;
+using nashira_backend.Services.Ai.SelfCorrection;
+using nashira_backend.Services.Ai.Specs;
+using nashira_backend.Services.Ai.Tools;
+using nashira_backend.Services.Ai.Tools.Handlers;
+using nashira_backend.Services.Audit;
+using nashira_backend.Services.Identity;
+using nashira_backend.Services.Mcp;
+using nashira_backend.Services.Trace;
+using nashira_backend.Services.Worker;
+using nashira_backend.Services.Worker.Handlers;
+using IntegrationEntity = nashira_backend.Data.Models.Integration;
+using Kit = nashira_backend.Tests.Security.Integrations.EnforcementTestKit;
+using Mapping = nashira_backend.Tests.RedirectRefusalMappingTests;
+
+namespace nashira_backend.Tests.Security.Integrations;
+
+// One operation identity from the spec to the executor: ids are normalized when indexed (a spec whose
+// ids collide once normalized is left out), the gate resolves the operation, and the executor runs
+// that operation by its exact id and source, in chat and in a workflow step, with the deny rows of
+// the source the workflow chose. Someone else's owner-only hub connection is, to the chat, exactly a
+// connection that does not exist: the same stream, with or without a name approval, for an operator
+// and for a viewer. A workflow action is looked up once, and that row is the one that runs.
+public class HubResolutionParityTests
+{
+    // ── doubles ────────────────────────────────────────────────────────────
+
+    private sealed class RecordingExecutor : IRestOperationExecutor
+    {
+        public List<(string OperationId, string? Source)> Calls { get; } = [];
+        public Task<RestExecutionResult> ExecuteAsync(string operationId, JsonElement pathParams, JsonElement queryParams, JsonElement body,
+            CancellationToken ct, string? source = null)
+        {
+            Calls.Add((operationId, source));
+            return Task.FromResult(new RestExecutionResult { StatusCode = 200, Body = JsonDocument.Parse("{}").RootElement.Clone() });
+        }
+    }
+
+    // What the real executor says for an id the index does not hold.
+    private sealed class NotFoundExecutor : IRestOperationExecutor
+    {
+        public Task<RestExecutionResult> ExecuteAsync(string operationId, JsonElement pathParams, JsonElement queryParams, JsonElement body,
+            CancellationToken ct, string? source = null) =>
+            Task.FromResult(RestOperationExecutor.OperationNotFound(operationId, source));
+    }
+
+    private sealed class EmptyIndex : IApiSpecIndex
+    {
+        public Task EnsureLoadedAsync(CancellationToken ct = default) => Task.CompletedTask;
+        public Task ReloadAsync(CancellationToken ct = default) => Task.CompletedTask;
+        public IReadOnlyList<ApiOperation> All() => [];
+        public IReadOnlyList<ApiOperation> Search(string keyword, string? api = null, string? method = null) => [];
+        public ApiOperation? GetByOperationId(string operationId) => null;
+    }
+
+    private sealed class AllowAll : IToolResourceGuard
+    {
+        public Task<string?> DenyReasonAsync(string toolName, JsonElement args, CancellationToken ct) => Task.FromResult<string?>(null);
+    }
+
+    private sealed class NoAutonomy : IToolAutonomyResolver
+    {
+        public Task<bool> IsReadOnlyCallAsync(string toolName, JsonElement args, CancellationToken ct) => Task.FromResult(false);
+    }
+
+    private sealed class NoLearnings : ILearningsStore
+    {
+        public Task<AgentLearning?> FindBestFixAsync(string toolName, string serviceType, string errorMessage, CancellationToken ct) =>
+            Task.FromResult<AgentLearning?>(null);
+        public Task RecordOutcomeAsync(Guid learningId, bool success, CancellationToken ct) => Task.CompletedTask;
+        public Task RecordDiscoveredAsync(string errorPattern, string errorCategory, string serviceType,
+            string toolName, string fixStrategy, string? fixParamsJson, CancellationToken ct) => Task.CompletedTask;
+    }
+
+    private sealed class NoTrace : ITraceLogger
+    {
+        public void Event(string category, string action, object? metadata = null, string? error = null, int? durationMs = null) { }
+        public ITraceScope Begin(string category, string action, object? metadata = null) => new Scope();
+        private sealed class Scope : ITraceScope
+        {
+            public void Complete(object? metadata = null) { }
+            public void Fail(string error, object? metadata = null) { }
+            public void Dispose() { }
+        }
+    }
+
+    private sealed class CapturingFactory : IHttpClientFactory
+    {
+        public List<string> Urls { get; } = [];
+        public HttpClient CreateClient(string name) => new(new Handler(this));
+        private sealed class Handler(CapturingFactory owner) : HttpMessageHandler
+        {
+            protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
+            {
+                owner.Urls.Add(request.RequestUri!.ToString());
+                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("{}", Encoding.UTF8, "application/json") });
+            }
+        }
+    }
+
+    // ── a real index over a real database ──────────────────────────────────
+
+    private sealed class Store : IAsyncDisposable
+    {
+        private readonly ServiceProvider _provider;
+        public string Name { get; } = $"hub-resolution-{Guid.NewGuid()}";
+        public AppDbContext Db { get; }
+        public YamlSpecIndex Index { get; }
+
+        public Store()
+        {
+            var services = new ServiceCollection();
+            services.AddDbContext<AppDbContext>(o => o.UseInMemoryDatabase(Name));
+            _provider = services.BuildServiceProvider();
+            Db = new AppDbContext(new DbContextOptionsBuilder<AppDbContext>().UseInMemoryDatabase(Name).Options);
+            Index = new YamlSpecIndex(_provider.GetRequiredService<IServiceScopeFactory>(), ModuleSelection.Parse("core"),
+                NullLogger<YamlSpecIndex>.Instance);
+        }
+
+        public async Task<IntegrationEntity> IntegrationAsync(string slug, string origin, string visibility = ConnectionVisibility.Shared,
+            Guid? owner = null)
+        {
+            var integration = new IntegrationEntity
+            {
+                IntegrationId = Guid.NewGuid(), Name = slug, Slug = slug, Type = "generic", BaseUrl = "https://api.example.test",
+                IsActive = true, Enabled = true, Origin = origin, OwnerUserId = owner ?? Guid.NewGuid(), Visibility = visibility,
+            };
+            Db.Integrations.Add(integration);
+            await Db.SaveChangesAsync();
+            return integration;
+        }
+
+        public async Task SpecAsync(string api, Guid? integrationId, params string[] operationIds)
+        {
+            var paths = string.Concat(operationIds.Select((id, i) => $"""
+                  /p{i}:
+                    get:
+                      operationId: "{id}"
+                      summary: read {i}
+
+                """));
+            Db.AiApiSpecs.Add(new AiApiSpec
+            {
+                AiApiSpecId = Guid.NewGuid(), Api = api, IntegrationId = integrationId, AuthType = "none", IsActive = true,
+                OperationCount = operationIds.Length, CreatedAt = DateTime.UtcNow, UpdatedAt = DateTime.UtcNow,
+                Content = "openapi: 3.1.0\ninfo:\n  title: " + api + "\n  version: \"1.0\"\npaths:\n" + paths,
+            });
+            await Db.SaveChangesAsync();
+            await Index.ReloadAsync();
+        }
+
+        public ToolCallGate Gate(ICurrentUser user, IToolResourceGuard? guard = null) =>
+            new(Db, user, new PermissionClassifier(NullLogger<PermissionClassifier>.Instance), guard ?? new AllowAll(), Kit.Audit(Db, user),
+                Index, NullLogger<ToolCallGate>.Instance, new CallApprovalService(Db, user, Kit.Audit(Db, user), TimeProvider.System));
+
+        public ToolResourceGuard Guard(ICurrentUser user) =>
+            new(Db, user, Index, new PermissionClassifier(NullLogger<PermissionClassifier>.Instance), NullLogger<ToolResourceGuard>.Instance);
+
+        public async ValueTask DisposeAsync()
+        {
+            await Db.DisposeAsync();
+            await _provider.DisposeAsync();
+        }
+    }
+
+    private static ToolDispatcher ChatDispatcher(ICurrentUser user, AppDbContext db, IToolHandler handler, IToolCallGate gate,
+        IToolResourceGuard? guard = null)
+    {
+        var registry = new ToolRegistry(NullLogger<ToolRegistry>.Instance);
+        registry.Register(handler);
+        var services = new ServiceCollection();
+        services.AddSingleton(handler.GetType(), handler);
+        return new ToolDispatcher(registry, services.BuildServiceProvider(), user, new PermissionClassifier(NullLogger<PermissionClassifier>.Instance),
+            guard ?? new AllowAll(), new NoAutonomy(), Kit.Audit(db, user),
+            new SelfCorrectionEngine(new NoLearnings(), NullLogger<SelfCorrectionEngine>.Instance), NullLogger<ToolDispatcher>.Instance,
+            new NoTrace(), gate);
+    }
+
+    private static string? Code(ToolCallOutput o) => o.Result.TryGetProperty("error_code", out var c) ? c.GetString() : null;
+
+    private static SnippetRequest Step(string type, object input) => new()
+    {
+        NodeId = "step", WorkflowId = Guid.NewGuid(), SnippetId = Guid.NewGuid(), SnippetType = type,
+        Input = JsonSerializer.SerializeToElement(input), TimeoutSeconds = 10,
+    };
+
+    private static RestCallSnippetHandler RestStep(IRestOperationExecutor executor, IToolCallGate gate) =>
+        new(executor, new Mapping.AllowAllGuard(), new Mapping.PassthroughSecrets(), new Mapping.RedirectingFactory(), gate);
+
+    // ── one operation identity ─────────────────────────────────────────────
+
+    [Fact]
+    public async Task The_index_stores_trimmed_ids_and_leaves_out_a_spec_whose_ids_collide_once_trimmed()
+    {
+        await using var store = new Store();
+        await store.SpecAsync("padded-api", null, " get_status ");
+        await store.SpecAsync("colliding-api", null, "list_items", " list_items", "other_op");
+
+        Assert.Equal("get_status", store.Index.GetByOperationId("get_status")?.OperationId);
+        Assert.Null(store.Index.GetByOperationId(" get_status "));
+        Assert.Null(store.Index.GetByOperationId("list_items"));
+        Assert.Null(store.Index.GetByOperationId("other_op"));
+        Assert.True(YamlSpecIndex.OperationIdsCollide("x", (await store.Db.AiApiSpecs.AsNoTracking().SingleAsync(s => s.Api == "colliding-api")).Content));
+        Assert.Equal("get_status", Assert.Single(YamlSpecIndex.ParseOperations("x",
+            (await store.Db.AiApiSpecs.AsNoTracking().SingleAsync(s => s.Api == "padded-api")).Content)).OperationId);
+    }
+
+    [Theory]
+    [InlineData(" get_status ")]
+    [InlineData("get_status")]
+    public async Task A_padded_id_stored_in_a_hub_spec_is_gated_in_chat_and_runs_by_its_exact_id_and_source(string called)
+    {
+        await using var store = new Store();
+        var owner = Kit.NewUser();
+        var integration = await store.IntegrationAsync("hub-api", ConnectionOrigin.Hub, owner: owner.UserId);
+        await store.SpecAsync("hub-api", integration.IntegrationId, " get_status ");
+        var user = Kit.NewUser();
+        var executor = new RecordingExecutor();
+        var args = JsonSerializer.SerializeToElement(new { operation_id = called });
+
+        var refused = await ChatDispatcher(user, store.Db, new ExecuteOperationHandler(executor), store.Gate(user))
+            .DispatchAsync("execute_operation", args, default);
+        Assert.Equal(ToolCallRefusal.NotGranted, Code(refused));
+        Assert.Empty(executor.Calls);
+
+        await new ToolGrantService(store.Db, owner, Kit.Audit(store.Db, owner))
+            .SetGrantAsync(integration.IntegrationId, "operation:get_status", user.UserId, true, default);
+        var ran = await ChatDispatcher(user, store.Db, new ExecuteOperationHandler(executor), store.Gate(user))
+            .DispatchAsync("execute_operation", args, default);
+        Assert.True(ran.Success);
+        Assert.Equal(("get_status", (string?)"hub-api"), Assert.Single(executor.Calls));
+    }
+
+    [Theory]
+    [InlineData(" get_status ")]
+    [InlineData("get_status")]
+    public async Task A_padded_id_stored_in_a_hub_spec_is_gated_in_a_workflow_and_runs_by_its_exact_id_and_source(string called)
+    {
+        await using var store = new Store();
+        var owner = Kit.NewUser();
+        var integration = await store.IntegrationAsync("hub-api", ConnectionOrigin.Hub, owner: owner.UserId);
+        await store.SpecAsync("hub-api", integration.IntegrationId, " get_status ");
+        var user = Kit.NewUser();
+        var executor = new RecordingExecutor();
+
+        var refused = await RestStep(executor, store.Gate(user)).ExecuteAsync(Step("rest_call", new { operation_id = called }), default);
+        Assert.Equal(ToolCallRefusal.NotGranted, refused.ErrorCode);
+        Assert.Empty(executor.Calls);
+
+        await new ToolGrantService(store.Db, owner, Kit.Audit(store.Db, owner))
+            .SetGrantAsync(integration.IntegrationId, "operation:get_status", user.UserId, true, default);
+        var ran = await RestStep(executor, store.Gate(user)).ExecuteAsync(Step("rest_call", new { operation_id = called }), default);
+        Assert.True(ran.Success);
+        Assert.Equal(("get_status", (string?)"hub-api"), Assert.Single(executor.Calls));
+    }
+
+    [Theory]
+    [InlineData("integration:b-slug")]
+    [InlineData("api:api-b")]
+    public async Task A_workflow_that_chooses_a_source_gets_that_sources_deny_rows(string denied)
+    {
+        await using var store = new Store();
+        var owner = Kit.NewUser();
+        await store.SpecAsync("api-a", null, "get_status");
+        var hub = await store.IntegrationAsync("b-slug", ConnectionOrigin.Hub, owner: owner.UserId);
+        await store.SpecAsync("api-b", hub.IntegrationId, "get_status");
+        Assert.Equal("api-a", store.Index.GetByOperationId("get_status")!.Api);
+        var user = Kit.NewUser();
+        var executor = new RecordingExecutor();
+        var step = Step("rest_call", new { operation_id = "get_status", source = "api-b" });
+
+        // Pins the manifest; then the grant.
+        await RestStep(executor, store.Gate(user, store.Guard(user))).ExecuteAsync(step, default);
+        await new ToolGrantService(store.Db, owner, Kit.Audit(store.Db, owner))
+            .SetGrantAsync(hub.IntegrationId, "operation:get_status", user.UserId, true, default);
+        var allowed = await RestStep(executor, store.Gate(user, store.Guard(user))).ExecuteAsync(step, default);
+        Assert.True(allowed.Success);
+        Assert.Equal(("get_status", (string?)"api-b"), Assert.Single(executor.Calls));
+
+        store.Db.UserToolPermissions.Add(new UserToolPermission
+        {
+            UserToolPermissionId = Guid.NewGuid(), UserId = user.UserId, ToolDomain = denied,
+            CanRead = false, CanWrite = false, CanExecute = false, IsActive = true,
+        });
+        await store.Db.SaveChangesAsync();
+        var refused = await RestStep(executor, store.Gate(user, store.Guard(user))).ExecuteAsync(step, default);
+
+        Assert.Equal(ToolCallRefusal.ResourceDenied, refused.ErrorCode);
+        Assert.Single(executor.Calls);
+    }
+
+    [Theory]
+    [InlineData("mcp_call")]
+    [InlineData("MCP_CALL")]
+    [InlineData("Execute_Operation")]
+    public async Task The_gate_resolves_dispatcher_tool_names_whatever_their_case(string tool)
+    {
+        await using var store = new Store();
+        var integration = await store.IntegrationAsync("hub-api", ConnectionOrigin.Hub);
+        await store.SpecAsync("hub-api", integration.IntegrationId, "get_status");
+        await Kit.McpServerAsync(store.Db, Guid.NewGuid());
+        var args = tool.Equals("mcp_call", StringComparison.OrdinalIgnoreCase)
+            ? JsonSerializer.SerializeToElement(new { server = "srv", tool = "t", arguments = new { } })
+            : JsonSerializer.SerializeToElement(new { operation_id = "get_status" });
+
+        Assert.NotNull(await store.Gate(Kit.NewUser()).ResolveChatCallAsync(tool, args, default));
+    }
+
+    // ── someone else's owner-only connection is a missing one ──────────────
+
+    private static string ToolRound(string tool, string argumentsJson) =>
+        "data: " + JsonSerializer.Serialize(new
+        {
+            choices = new[]
+            {
+                new { delta = new { tool_calls = new[] { new { index = 0, id = "call_1", function = new { name = tool, arguments = argumentsJson } } } } },
+            },
+        }) + "\n\n"
+        + "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n"
+        + "data: [DONE]\n\n";
+
+    private const string DoneRound =
+        "data: {\"choices\":[{\"delta\":{\"content\":\"Done.\"}}]}\n\n"
+        + "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n"
+        + "data: [DONE]\n\n";
+
+    private static readonly Regex Guids = new(@"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}");
+    private static readonly Regex Timings = new("\"(\\w*(?:_ms|_at|elapsed|duration)\\w*)\":\\s*(\"[^\"]*\"|[0-9.]+)");
+
+    private static string Normalized(string sse) => Timings.Replace(Guids.Replace(sse, "<id>"), "\"$1\":<t>");
+
+    // Runs one chat turn on a database that either holds someone else's owner-only hub connection or
+    // holds nothing, and returns the stream and the number of gate refusal records.
+    private static async Task<(string Stream, int Refusals)> TurnAsync(string tool, string role, bool nameApproved, bool hidden)
+    {
+        var caller = new Kit.User(Guid.NewGuid(), role);
+        var database = $"parity-{Guid.NewGuid()}";
+        var arguments = tool == "mcp_call"
+            ? """{"server":"srv","tool":"list_vms","arguments":{}}"""
+            : """{"operation_id":" get_status "}""";
+        IApiSpecIndex index = hidden && tool != "mcp_call" ? new Mapping.OneOperationIndex() : new EmptyIndex();
+        await using var kit = new RunnerTestKit(new ScriptedHttp(ToolRound(tool, arguments), DoneRound), caller: caller, databaseName: database,
+            tools: (user, db) =>
+            {
+                IToolHandler handler = tool == "mcp_call"
+                    ? new McpCallHandler(db, user, null!, NullLogger<McpCallHandler>.Instance)
+                    : new ExecuteOperationHandler(new NotFoundExecutor());
+                var gate = new ToolCallGate(db, user, new PermissionClassifier(NullLogger<PermissionClassifier>.Instance), new AllowAll(),
+                    Kit.Audit(db, user), index, NullLogger<ToolCallGate>.Instance,
+                    new CallApprovalService(db, user, Kit.Audit(db, user), TimeProvider.System));
+                var dispatcher = ChatDispatcher(user, db, handler, gate);
+                var registry = new ToolRegistry(NullLogger<ToolRegistry>.Instance);
+                registry.Register(handler);
+                return (registry, dispatcher);
+            });
+        if (hidden)
+        {
+            var someoneElse = Guid.NewGuid();
+            if (tool == "mcp_call")
+            {
+                var server = await Kit.McpServerAsync(kit.Db, someoneElse, ConnectionVisibility.OwnerOnly);
+                await Kit.PinAsync(kit.Db, ConnectionKind.Mcp, server.McpServerId, ("list_vms", null, ToolRiskTier.Read));
+            }
+            else
+            {
+                var integration = new IntegrationEntity
+                {
+                    IntegrationId = Guid.NewGuid(), Name = "example-api", Slug = "example-api", Type = "generic", BaseUrl = "https://api.example.test",
+                    IsActive = true, Enabled = true, Origin = ConnectionOrigin.Hub, OwnerUserId = someoneElse, Visibility = ConnectionVisibility.OwnerOnly,
+                };
+                kit.Db.Integrations.Add(integration);
+                kit.Db.AiApiSpecs.Add(new AiApiSpec
+                {
+                    AiApiSpecId = Guid.NewGuid(), Api = "example-api", Content = "openapi: 3.0.0", OperationCount = 1,
+                    IntegrationId = integration.IntegrationId, AuthType = "none", IsActive = true,
+                });
+                await kit.Db.SaveChangesAsync();
+            }
+        }
+
+        var stream = new MemoryStream();
+        await kit.Runner.RunAsync(new AgentTurnRequest(null, "look", Approvals: nameApproved ? [tool] : null),
+            new SseAgentEventSink(stream), default);
+        var refusals = await kit.Db.AuditEvents.AsNoTracking()
+            .CountAsync(e => e.EntityType == HybridAuditEvents.Tool.EntityType);
+        return (Encoding.UTF8.GetString(stream.ToArray()), refusals);
+    }
+
+    [Theory]
+    [InlineData("mcp_call", "operator", false)]
+    [InlineData("mcp_call", "operator", true)]
+    [InlineData("mcp_call", "viewer", false)]
+    [InlineData("mcp_call", "viewer", true)]
+    [InlineData("execute_operation", "operator", false)]
+    [InlineData("execute_operation", "operator", true)]
+    [InlineData("execute_operation", "viewer", false)]
+    [InlineData("execute_operation", "viewer", true)]
+    public async Task The_chat_stream_for_someone_elses_owner_only_connection_is_the_stream_for_a_missing_one(
+        string tool, string role, bool nameApproved)
+    {
+        var missing = await TurnAsync(tool, role, nameApproved, hidden: false);
+        var hidden = await TurnAsync(tool, role, nameApproved, hidden: true);
+
+        Assert.Equal(Normalized(missing.Stream), Normalized(hidden.Stream));
+        // And the turn got where it should: paused to ask, refused by role, or answered "not found".
+        if (!nameApproved) Assert.Contains("confirmation_required", hidden.Stream);
+        else if (role == "viewer") Assert.Contains("permission denied", hidden.Stream);
+        else Assert.Contains(tool == "mcp_call" ? "no MCP server named" : "not found", hidden.Stream);
+        Assert.Equal(0, missing.Refusals);
+        // Only the record tells them apart: the gate wrote its refusal (when the call got that far).
+        if (nameApproved) Assert.Equal(1, hidden.Refusals);
+    }
+
+    // ── ids that only match once folded ────────────────────────────────────
+
+    [Theory]
+    [InlineData("Get_Status")]
+    [InlineData("GET_STATUS")]
+    [InlineData("get\\u200B_status")]
+    [InlineData("\\uFF47\\uFF45\\uFF54_status")]
+    [InlineData("\\u0130s_ready")]
+    public async Task An_id_that_matches_a_hub_operation_only_once_folded_is_refused_not_run(string escaped)
+    {
+        await using var store = new Store();
+        var owner = Kit.NewUser();
+        var integration = await store.IntegrationAsync("hub-api", ConnectionOrigin.Hub, owner: owner.UserId);
+        await store.SpecAsync("hub-api", integration.IntegrationId, "get_status", "is_ready");
+        var user = Kit.NewUser();
+        var grants = new ToolGrantService(store.Db, owner, Kit.Audit(store.Db, owner));
+        var executor = new RecordingExecutor();
+        var args = JsonDocument.Parse("{\"operation_id\":\"" + escaped + "\"}").RootElement;
+        Assert.NotEqual("get_status", args.GetProperty("operation_id").GetString());
+
+        // Granted under their exact ids, so only the folding stands between the call and a run.
+        await RestStep(executor, store.Gate(user)).ExecuteAsync(Step("rest_call", new { operation_id = "get_status" }), default);
+        await grants.SetGrantAsync(integration.IntegrationId, "operation:get_status", user.UserId, true, default);
+        await grants.SetGrantAsync(integration.IntegrationId, "operation:is_ready", user.UserId, true, default);
+        executor.Calls.Clear();
+
+        var chat = await ChatDispatcher(user, store.Db, new ExecuteOperationHandler(executor), store.Gate(user))
+            .DispatchAsync("execute_operation", args, default);
+        var step = await RestStep(executor, store.Gate(user)).ExecuteAsync(new SnippetRequest
+        {
+            NodeId = "step", WorkflowId = Guid.NewGuid(), SnippetId = Guid.NewGuid(), SnippetType = "rest_call", TimeoutSeconds = 10,
+            Input = args,
+        }, default);
+
+        Assert.False(chat.Success);
+        Assert.NotNull(Code(chat));
+        Assert.False(step.Success);
+        Assert.False(step.Retryable);
+        Assert.Empty(executor.Calls);
+    }
+
+    // ── a workflow action is looked up once ────────────────────────────────
+
+    [Fact]
+    public async Task A_workflow_action_named_by_one_actions_name_and_anothers_operation_id_runs_the_named_one()
+    {
+        await using var store = new Store();
+        var owner = Kit.NewUser();
+        var integration = await store.IntegrationAsync("devices", ConnectionOrigin.Hub, owner: owner.UserId);
+        // Inserted first: an action whose operation id is the other action's name.
+        store.Db.IntegrationActions.Add(new IntegrationAction
+        {
+            IntegrationActionId = Guid.NewGuid(), IntegrationId = integration.IntegrationId, Name = "list_devices", OperationId = "show_device",
+            Method = "GET", Path = "/wrong", Enabled = true, IsActive = true,
+        });
+        store.Db.IntegrationActions.Add(new IntegrationAction
+        {
+            IntegrationActionId = Guid.NewGuid(), IntegrationId = integration.IntegrationId, Name = "show_device", OperationId = "other",
+            Method = "GET", Path = "/right", Enabled = true, IsActive = true,
+        });
+        await store.Db.SaveChangesAsync();
+        var user = Kit.NewUser();
+        var http = new CapturingFactory();
+        IntegrationActionSnippetHandler Handler() => new(store.Db, new Mapping.NoAuth(), new Mapping.PassthroughSecrets(), new Mapping.AllowAllGuard(),
+            http, NullLogger<IntegrationActionSnippetHandler>.Instance, store.Gate(user));
+        var step = Step("integration_action", new { integration = "devices", action = "show_device" });
+
+        await Handler().ExecuteAsync(step, default); // pins the manifest
+        await new ToolGrantService(store.Db, owner, Kit.Audit(store.Db, owner))
+            .SetGrantAsync(integration.IntegrationId, "action:show_device", user.UserId, true, default);
+        var result = await Handler().ExecuteAsync(step, default);
+
+        Assert.True(result.Success, result.Error);
+        Assert.EndsWith("/right", Assert.Single(http.Urls));
+    }
+}

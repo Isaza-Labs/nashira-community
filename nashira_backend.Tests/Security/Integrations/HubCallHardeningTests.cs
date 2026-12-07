@@ -152,6 +152,7 @@ public class HubCallHardeningTests
         public IToolResourceGuard? GuardOverride { get; set; }
         public ILearningsStore Learnings { get; set; } = new Learnings("{}");
         public Func<AppDbContext, ICurrentUser, IAuditLogger>? AuditFactory { get; set; }
+        public Func<IToolCallGate, IToolCallGate>? WrapGate { get; set; }
 
         public IAuditLogger Audit(ICurrentUser user) => AuditFactory?.Invoke(Db, user) ?? Kit.Audit(Db, user);
         public CallApprovalService Approvals(ICurrentUser user) => new(Db, user, Audit(user), Clock);
@@ -168,7 +169,7 @@ public class HubCallHardeningTests
             var d = new ToolDispatcher(registry, services, user, new PermissionClassifier(NullLogger<PermissionClassifier>.Instance),
                 GuardOverride ?? new Guard(), new NoAutonomy(), Audit(user),
                 new SelfCorrectionEngine(Learnings, NullLogger<SelfCorrectionEngine>.Instance), NullLogger<ToolDispatcher>.Instance,
-                new NoTrace(), Gate(user)) { ConversationId = conversation };
+                new NoTrace(), WrapGate is null ? Gate(user) : WrapGate(Gate(user))) { ConversationId = conversation };
             d.OfferApprovals(offered);
             return (d, handler);
         }
@@ -177,9 +178,9 @@ public class HubCallHardeningTests
             new ToolGrantService(Db, Owner, Kit.Audit(Db, Owner)).SetGrantAsync(Server.McpServerId, tool, user, true, default);
     }
 
-    private static async Task<Rig> HubAsync(string visibility = ConnectionVisibility.Shared, Guid? owner = null)
+    private static async Task<Rig> HubAsync(string visibility = ConnectionVisibility.Shared, Guid? owner = null, AppDbContext? db = null)
     {
-        var db = Kit.NewDb();
+        db ??= Kit.NewDb();
         var ownerUser = new Kit.User(owner ?? Guid.NewGuid());
         var server = await Kit.McpServerAsync(db, ownerUser.UserId, visibility);
         foreach (var name in new[] { "list_vms", "create_vm", "wipe_disk" })
@@ -895,21 +896,6 @@ public class HubCallHardeningTests
     }
 
     [Fact]
-    public async Task A_consumed_call_whose_record_fails_does_not_run()
-    {
-        var rig = await HubAsync();
-        await using var owned = rig.Db;
-        var (user, conversation, id) = await ApprovedAsync(rig, "create_vm", null);
-        rig.AuditFactory = (db, u) => new FailingFor("tool", Kit.Audit(db, u));
-
-        var (dispatcher, handler) = rig.Dispatcher(user, conversation, null, id);
-        var output = await dispatcher.DispatchAsync("mcp_call", Call("create_vm"), default);
-
-        Assert.Equal(ToolCallRefusal.AuditFailed, Code(output));
-        Assert.Equal(0, handler.Calls);
-    }
-
-    [Fact]
     public async Task A_cancelled_approval_audit_leaves_nothing_a_later_save_could_write()
     {
         var interceptor = new CancellingInterceptor();
@@ -1095,6 +1081,266 @@ public class HubCallHardeningTests
         await controller.Chat(request, default);
 
         Assert.Equal(StatusCodes.Status400BadRequest, controller.HttpContext.Response.StatusCode);
+    }
+
+    // ── every offered id that authorizes nothing is recorded exactly once ──
+
+    private static Task<int> RecordsFor(AppDbContext db, Guid id) =>
+        db.AuditEvents.AsNoTracking().CountAsync(e => e.EntityType == HybridAuditEvents.Approval.EntityType && e.EntityId == id
+            && (e.Action == HybridAuditEvents.Approval.Mismatch || e.Action == HybridAuditEvents.Approval.Expired));
+
+    [Fact]
+    public async Task An_approval_offered_for_another_tool_is_recorded_once()
+    {
+        var rig = await HubAsync();
+        await using var owned = rig.Db;
+        var admin = Kit.NewUser("admin");
+        var (_, conversation, id) = await ApprovedAsync(rig, "create_vm", null, admin);
+        await rig.GrantAsync("wipe_disk", admin.UserId);
+
+        var (dispatcher, handler) = rig.Dispatcher(admin, conversation, null, id);
+        Assert.NotNull((await dispatcher.DispatchAsync("mcp_call", Call("wipe_disk"), default)).Approval);
+
+        Assert.Equal(1, await RecordsFor(rig.Db, id));
+        Assert.Equal(0, handler.Calls);
+    }
+
+    [Fact]
+    public async Task An_approval_offered_for_another_connection_is_recorded_once()
+    {
+        var rig = await HubAsync();
+        await using var owned = rig.Db;
+        var (user, conversation, id) = await ApprovedAsync(rig, "create_vm", null);
+        var other = await Kit.McpServerAsync(rig.Db, rig.Owner.UserId, name: "srv2");
+        rig.Db.McpTools.Add(new McpTool { McpToolId = Guid.NewGuid(), McpServerId = other.McpServerId, Name = "create_vm", Enabled = true, IsActive = true });
+        await rig.Db.SaveChangesAsync();
+        await Kit.PinAsync(rig.Db, ConnectionKind.Mcp, other.McpServerId, ("create_vm", null, ToolRiskTier.Write));
+        await new ToolGrantService(rig.Db, rig.Owner, Kit.Audit(rig.Db, rig.Owner)).SetGrantAsync(other.McpServerId, "create_vm", user.UserId, true, default);
+
+        var (dispatcher, handler) = rig.Dispatcher(user, conversation, null, id);
+        Assert.NotNull((await dispatcher.DispatchAsync("mcp_call", Call("create_vm", server: "srv2"), default)).Approval);
+
+        Assert.Equal(1, await RecordsFor(rig.Db, id));
+        Assert.Equal(0, handler.Calls);
+    }
+
+    [Theory]
+    [InlineData("expired")]
+    [InlineData("consumed")]
+    public async Task A_replayed_approval_for_the_same_call_is_recorded_once(string state)
+    {
+        var rig = await HubAsync();
+        await using var owned = rig.Db;
+        var (user, conversation, id) = await ApprovedAsync(rig, "create_vm", null);
+        if (state == "consumed")
+            Assert.True((await rig.Dispatcher(user, conversation, null, id).Dispatcher.DispatchAsync("mcp_call", Call("create_vm"), default)).Success);
+        else
+            rig.Clock.Now += ApprovalTtl.Chat + TimeSpan.FromSeconds(1);
+        var before = await RecordsFor(rig.Db, id);
+
+        var (dispatcher, handler) = rig.Dispatcher(user, conversation, null, id);
+        Assert.NotNull((await dispatcher.DispatchAsync("mcp_call", Call("create_vm"), default)).Approval);
+
+        Assert.Equal(before + 1, await RecordsFor(rig.Db, id));
+    }
+
+    [Fact]
+    public async Task A_turn_whose_calls_each_have_their_approval_records_no_mismatch()
+    {
+        var rig = await HubAsync();
+        await using var owned = rig.Db;
+        var user = Kit.NewUser();
+        await rig.GrantAsync("create_vm", user.UserId);
+        var conversation = Guid.NewGuid();
+        var first = (await rig.Dispatcher(user, conversation).Dispatcher.DispatchAsync("mcp_call", Call("create_vm", new { name = "a" }), default)).Approval!;
+        var second = (await rig.Dispatcher(user, conversation).Dispatcher.DispatchAsync("mcp_call", Call("create_vm", new { name = "b" }), default)).Approval!;
+        await rig.Approvals(user).DecideAsync(first.ApprovalId, true, null, default);
+        await rig.Approvals(user).DecideAsync(second.ApprovalId, true, null, default);
+
+        var (dispatcher, handler) = rig.Dispatcher(user, conversation, null, first.ApprovalId, second.ApprovalId);
+        Assert.True((await dispatcher.DispatchAsync("mcp_call", Call("create_vm", new { name = "a" }), default)).Success);
+        Assert.True((await dispatcher.DispatchAsync("mcp_call", Call("create_vm", new { name = "b" }), default)).Success);
+
+        Assert.Equal(2, handler.Calls);
+        Assert.Equal(0, await RecordsFor(rig.Db, first.ApprovalId));
+        Assert.Equal(0, await RecordsFor(rig.Db, second.ApprovalId));
+    }
+
+    // ── the workflow MCP step resolves names as the gate does ──────────────
+
+    [Theory]
+    [InlineData(" srv ")]
+    [InlineData("srv\t")]
+    public async Task A_workflow_mcp_step_with_a_padded_server_name_reaches_the_gate(string padded)
+    {
+        var rig = await HubAsync();
+        await using var owned = rig.Db;
+        var mcp = new CountingMcpService();
+
+        var result = await new McpCallSnippetHandler(rig.Db, mcp, rig.Gate(Kit.NewUser()))
+            .ExecuteAsync(Step("mcp_call", new { server = padded, tool = "wipe_disk", arguments = new { } }), default);
+
+        Assert.Equal(ToolCallRefusal.NotGranted, result.ErrorCode);
+        Assert.Equal(0, mcp.Calls);
+    }
+
+    [Fact]
+    public async Task A_workflow_mcp_step_for_a_missing_server_repeats_nothing_it_was_given()
+    {
+        var rig = await HubAsync();
+        await using var owned = rig.Db;
+
+        var result = await new McpCallSnippetHandler(rig.Db, new CountingMcpService(), rig.Gate(Kit.NewUser()))
+            .ExecuteAsync(Step("mcp_call", new { server = "<b>MARKER-NAME</b>", tool = "list_vms", arguments = new { } }), default);
+
+        Assert.Equal("not_found", result.ErrorCode);
+        Assert.DoesNotContain("MARKER-NAME", result.Error);
+    }
+
+    // ── a cancelled consume record ─────────────────────────────────────────
+
+    private sealed class CancelOnConsumedRecord : SaveChangesInterceptor
+    {
+        public bool Armed { get; set; }
+        public override ValueTask<InterceptionResult<int>> SavingChangesAsync(DbContextEventData eventData, InterceptionResult<int> result,
+            CancellationToken cancellationToken = default) =>
+            Armed && eventData.Context!.ChangeTracker.Entries<AuditEvent>()
+                .Any(e => e.State == EntityState.Added && e.Entity.Action == HybridAuditEvents.Approval.Consumed)
+                ? throw new OperationCanceledException("cancelled while recording the consume")
+                : base.SavingChangesAsync(eventData, result, cancellationToken);
+    }
+
+    // Cancelled while the consume is recorded: the call does not run, the approval stays spent (as
+    // when that record fails), and nothing staged is left for a later save to write.
+    [Fact]
+    public async Task A_call_cancelled_while_its_consume_is_recorded_does_not_run_and_leaves_nothing_staged()
+    {
+        var interceptor = new CancelOnConsumedRecord();
+        var rig = await HubAsync(db: new AppDbContext(new DbContextOptionsBuilder<AppDbContext>()
+            .UseInMemoryDatabase($"cancel-consume-{Guid.NewGuid()}").AddInterceptors(interceptor).Options));
+        await using var owned = rig.Db;
+        var (user, conversation, id) = await ApprovedAsync(rig, "create_vm", null);
+        var rows = await rig.Db.AuditEvents.AsNoTracking().CountAsync();
+
+        interceptor.Armed = true;
+        var (dispatcher, handler) = rig.Dispatcher(user, conversation, null, id);
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => dispatcher.DispatchAsync("mcp_call", Call("create_vm"), default));
+        interceptor.Armed = false;
+
+        Assert.Equal(0, handler.Calls);
+        Assert.NotNull((await rig.Db.CallApprovals.AsNoTracking().SingleAsync(a => a.ApprovalId == id)).ConsumedAt);
+        await rig.Db.SaveChangesAsync();
+        Assert.Equal(rows, await rig.Db.AuditEvents.AsNoTracking().CountAsync());
+        var (again, againHandler) = rig.Dispatcher(user, conversation, null, id);
+        Assert.NotNull((await again.DispatchAsync("mcp_call", Call("create_vm"), default)).Approval);
+        Assert.Equal(0, againHandler.Calls);
+    }
+
+    // ── at most 32 offered ids, in the dispatcher and in the gate ──────────
+
+    private sealed class CountingGate(IToolCallGate inner) : IToolCallGate
+    {
+        public List<int> Offered { get; } = [];
+        public Task<HubToolCall?> ResolveChatCallAsync(string dispatcherTool, JsonElement args, CancellationToken ct) => inner.ResolveChatCallAsync(dispatcherTool, args, ct);
+        public Task<HubToolCall?> ResolveMcpAsync(McpServer server, string tool, JsonElement arguments, CancellationToken ct) => inner.ResolveMcpAsync(server, tool, arguments, ct);
+        public Task<HubToolCall?> ResolveActionAsync(IntegrationEntity integration, string actionName, string? operationId, JsonElement arguments, CancellationToken ct) =>
+            inner.ResolveActionAsync(integration, actionName, operationId, arguments, ct);
+        public Task<HubToolCall?> ResolveOperationAsync(string operationId, string? source, JsonElement args, CancellationToken ct) =>
+            inner.ResolveOperationAsync(operationId, source, args, ct);
+        public Task<GateResult> EvaluateAsync(HubToolCall call, string surface, CancellationToken ct) => inner.EvaluateAsync(call, surface, ct);
+        public Task<bool> IsHiddenAsync(HubToolCall call, CancellationToken ct) => inner.IsHiddenAsync(call, ct);
+        public Task<ApprovalOutcome> AuthorizeOrRequestAsync(HubToolCall call, GateResult evaluated, IReadOnlyCollection<Guid> offered,
+            Guid? conversationId, CancellationToken ct)
+        {
+            Offered.Add(offered.Count);
+            return inner.AuthorizeOrRequestAsync(call, evaluated, offered, conversationId, ct);
+        }
+    }
+
+    [Fact]
+    public async Task The_dispatcher_offers_at_most_32_ids_so_a_33rd_authorizes_nothing()
+    {
+        var rig = await HubAsync();
+        await using var owned = rig.Db;
+        var (user, conversation, id) = await ApprovedAsync(rig, "create_vm", null);
+        CountingGate? counting = null;
+        rig.WrapGate = inner => counting = new CountingGate(inner);
+        var offered = Enumerable.Range(0, ToolCallGate.MaxOfferedApprovals).Select(_ => Guid.NewGuid()).Append(id).ToArray();
+
+        var (dispatcher, handler) = rig.Dispatcher(user, conversation, null, offered);
+        Assert.NotNull((await dispatcher.DispatchAsync("mcp_call", Call("create_vm"), default)).Approval);
+
+        Assert.Equal(0, handler.Calls);
+        Assert.Equal([ToolCallGate.MaxOfferedApprovals], counting!.Offered);
+        Assert.Null((await rig.Db.CallApprovals.AsNoTracking().SingleAsync(a => a.ApprovalId == id)).ConsumedAt);
+    }
+
+    [Fact]
+    public async Task The_gate_reads_at_most_32_offered_ids_so_a_33rd_authorizes_nothing()
+    {
+        var rig = await HubAsync();
+        await using var owned = rig.Db;
+        var (user, conversation, id) = await ApprovedAsync(rig, "create_vm", null);
+        var gate = rig.Gate(user);
+        var call = (await gate.ResolveChatCallAsync("mcp_call", Call("create_vm"), default))!;
+        var evaluated = await gate.EvaluateAsync(call, ToolCallSurface.Chat, default);
+        var offered = Enumerable.Range(0, ToolCallGate.MaxOfferedApprovals).Select(_ => Guid.NewGuid()).Append(id).ToList();
+
+        var outcome = await gate.AuthorizeOrRequestAsync(call, evaluated, offered, conversation, default);
+
+        Assert.False(outcome.Authorized);
+        Assert.NotNull(outcome.Ticket);
+        Assert.Null((await rig.Db.CallApprovals.AsNoTracking().SingleAsync(a => a.ApprovalId == id)).ConsumedAt);
+    }
+
+    // ── a decision that lands after the expiry does not stand ──────────────
+
+    [Fact]
+    public async Task A_decision_that_waits_past_the_expiry_leaves_the_approval_expired()
+    {
+        var rig = await HubAsync();
+        await using var owned = rig.Db;
+        var user = Kit.NewUser();
+        await rig.GrantAsync("create_vm", user.UserId);
+        var ticket = (await rig.Dispatcher(user, Guid.NewGuid()).Dispatcher.DispatchAsync("mcp_call", Call("create_vm"), default)).Approval!;
+        var expiresAt = (await rig.Db.CallApprovals.AsNoTracking().SingleAsync()).ExpiresAt;
+
+        // Unexpired when the decision starts; expired by the time it would change the row.
+        rig.Clock.Now = new DateTimeOffset(DateTime.SpecifyKind(expiresAt, DateTimeKind.Utc)) - TimeSpan.FromSeconds(1);
+        rig.Clock.StepPerRead = TimeSpan.FromSeconds(2);
+        var refused = await Assert.ThrowsAsync<ValidationException>(() => rig.Approvals(user).DecideAsync(ticket.ApprovalId, true, null, default));
+
+        Assert.Equal(CallApprovalService.ExpiredCode, refused.Code);
+        var row = await rig.Db.CallApprovals.AsNoTracking().SingleAsync();
+        Assert.Equal(CallApprovalStatus.Expired, row.Status);
+        Assert.Null(row.ApproverUserId);
+    }
+
+    // ── previews: invisible characters, order, numbers, shapes ─────────────
+
+    [Theory]
+    [InlineData("""{"pa\u200Bssword":"v1-HIDDEN-42"}""")]
+    [InlineData("""{"dsn":"x","conn":"Server=db;Pa\u200Bssword=v2-HIDDEN-42;"}""")]
+    [InlineData("""{"comment":"AK\u200BIAHIDDENHIDDEN4242"}""")]
+    [InlineData("""{"comment":"AK\uDB40\uDC01IAHIDDENHIDDEN4242"}""")]
+    [InlineData("""{"comment":"ASIAHIDDENHIDDEN4242"}""")]
+    [InlineData("""{"comment":"Basic dXNlcjpISURERU4tNDI="}""")]
+    [InlineData("""{"AKIAHIDDENHIDDEN4242":1}""")]
+    public void Invisible_characters_and_credential_shapes_do_not_get_a_secret_into_the_preview(string json)
+    {
+        var preview = ArgsPreview.For(JsonDocument.Parse(json).RootElement);
+
+        Assert.DoesNotContain("HIDDEN", preview);
+        Assert.DoesNotContain("dXNlcjpISURERU4tNDI", preview);
+        Assert.Contains(ArgsPreview.Redacted, preview);
+    }
+
+    [Fact]
+    public void The_preview_is_canonical_and_shows_no_control_bidi_or_format_characters()
+    {
+        var preview = ArgsPreview.For(JsonDocument.Parse("""{"b":1.50,"a":1E2,"c":"x\u202Ey\uDB40\uDC01z\u0007w"}""").RootElement);
+
+        Assert.Equal("""{"a":100,"b":1.5,"c":"xyzw"}""", preview);
     }
 
     // ── the heuristic reads Unicode scalars ────────────────────────────────

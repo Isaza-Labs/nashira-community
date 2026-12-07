@@ -71,6 +71,14 @@ public sealed class YamlSpecIndex : IApiSpecIndex
             {
                 try
                 {
+                    // Operation ids are trimmed when parsed (the one lookup every caller makes). A spec
+                    // in which two different ids become one after trimming is left out whole: which of
+                    // them a call meant is not knowable.
+                    if (OperationIdsCollide(row.Api, row.Content))
+                    {
+                        _logger.LogWarning("ai.spec.quarantined api={Api} reason=operation_ids_collide", row.Api);
+                        continue;
+                    }
                     ops.AddRange(ParseOperations(row.Api, row.Content).Where(operation =>
                         ModuleContentCatalog.IsOperationAvailable(
                             row.Api, operation.OperationId, _modules)));
@@ -173,7 +181,22 @@ public sealed class YamlSpecIndex : IApiSpecIndex
     }
     // Parses OpenAPI paths -> operations. Public + static so the AiApiSpec service
     // can compute OperationCount without duplicating the walk.
-    public static IEnumerable<ApiOperation> ParseOperations(string api, string yaml)
+    public static IEnumerable<ApiOperation> ParseOperations(string api, string yaml) =>
+        ParseOperations(api, yaml, normalize: true);
+
+    /// <summary>
+    /// True when two operations whose ids differ as written have the same id once trimmed (a spec the
+    /// index refuses).
+    /// </summary>
+    public static bool OperationIdsCollide(string api, string yaml) =>
+        ParseOperations(api, yaml, normalize: false)
+            .GroupBy(o => NormalizeOperationId(o.OperationId), StringComparer.Ordinal)
+            .Any(g => g.Select(o => o.OperationId).Distinct(StringComparer.Ordinal).Count() > 1);
+
+    /// <summary>The one normalization of an operation id: what the index stores and every lookup uses.</summary>
+    public static string NormalizeOperationId(string operationId) => operationId.Trim();
+
+    private static IEnumerable<ApiOperation> ParseOperations(string api, string yaml, bool normalize)
     {
         using var reader = new StringReader(yaml);
         var stream = new YamlStream();
@@ -200,7 +223,10 @@ public sealed class YamlSpecIndex : IApiSpecIndex
                 var path = pathScalar.Value ?? string.Empty;
                 yield return new ApiOperation
                 {
-                    OperationId = GetScalar(opNode, "operationId") ?? $"{api}:{method.ToLowerInvariant()}_{path}",
+                    OperationId = GetScalar(opNode, "operationId") is { } written
+                                  && (normalize ? NormalizeOperationId(written) : written) is { Length: > 0 } id
+                        ? id
+                        : $"{api}:{method.ToLowerInvariant()}_{path}",
                     Api = api,
                     Method = method.ToUpperInvariant(),
                     Path = path,

@@ -27,7 +27,8 @@ public static class ToolCallSurface
 /// arguments the role gate and the legacy deny rows look at. The connection is resolved once, here,
 /// and every later step (the handler included) uses this resolution.
 /// </summary>
-public sealed record HubToolCall(ConnectionRef Connection, string ToolName, JsonElement Args, string GateTool, JsonElement GateArgs);
+public sealed record HubToolCall(ConnectionRef Connection, string ToolName, JsonElement Args, string GateTool, JsonElement GateArgs,
+    string? Source = null);
 
 /// <summary>The gate's answer for one call.</summary>
 public sealed record GateResult(bool Allowed, string? RefusalCode, string? Tier, string? ToolSha256, string? ArgsSha256)
@@ -76,8 +77,14 @@ public interface IToolCallGate
     /// </summary>
     Task<HubToolCall?> ResolveOperationAsync(string operationId, string? source, JsonElement args, CancellationToken ct);
 
-    /// <summary>Runs every gate (PLAN 3.5) for the current user and audits the outcome (required write).</summary>
+    /// <summary>Runs every gate, in order, for the current user and audits the outcome (required write).</summary>
     Task<GateResult> EvaluateAsync(HubToolCall call, string surface, CancellationToken ct);
+
+    /// <summary>
+    /// True when the current user may not see the call's connection: to them it does not exist, and
+    /// nothing they can observe may differ from a connection that really does not.
+    /// </summary>
+    Task<bool> IsHiddenAsync(HubToolCall call, CancellationToken ct);
 
     /// <summary>
     /// For a call that passed every gate and needs an approval: consume an offered approval that
@@ -138,7 +145,7 @@ public sealed class ToolCallGate : IToolCallGate
 
     public async Task<HubToolCall?> ResolveChatCallAsync(string dispatcherTool, JsonElement args, CancellationToken ct)
     {
-        switch (dispatcherTool)
+        switch (dispatcherTool.ToLowerInvariant())
         {
             case "mcp_call":
             {
@@ -173,11 +180,15 @@ public sealed class ToolCallGate : IToolCallGate
 
     public async Task<HubToolCall?> ResolveOperationAsync(string operationId, string? source, JsonElement args, CancellationToken ct)
     {
-        // The same normalization as a server name: a padded id of a hub operation is that operation,
-        // gated, and runs under its exact id.
-        operationId = operationId.Trim();
+        // The index's own normalization: a padded id of a hub operation is that operation, gated, and
+        // runs under its exact id and source.
+        operationId = Specs.YamlSpecIndex.NormalizeOperationId(operationId);
         await _specs.EnsureLoadedAsync(ct);
         var op = _specs.GetByOperationId(operationId, source);
+        // Not the exact id, but one of the index's ids once folded: the call is that connection's, under a
+        // name its manifest does not hold, so the gate refuses it (a legacy connection's stays legacy).
+        var exact = op is not null;
+        op ??= Folded(operationId, source);
         if (op is null) return null;
         var integrationId = await _db.AiApiSpecs.AsNoTracking()
             .Where(s => s.Api == op.Api && s.IsActive)
@@ -186,8 +197,36 @@ public sealed class ToolCallGate : IToolCallGate
         if (integrationId is not { } id) return null;
         var integration = await _db.Integrations.AsNoTracking().FirstOrDefaultAsync(i => i.IntegrationId == id && i.IsActive, ct);
         if (integration is null || integration.Origin != ConnectionOrigin.Hub) return null;
-        var gateArgs = JsonSerializer.SerializeToElement(new { operation_id = operationId });
-        return new HubToolCall(ToRef(integration), OperationTool(operationId), OperationArgs(args), "execute_operation", gateArgs);
+        // The deny rows see the resolved operation: its id, its API and its integration.
+        var gateArgs = JsonSerializer.SerializeToElement(new { operation_id = op.OperationId, source = op.Api, integration = integration.Slug });
+        return new HubToolCall(ToRef(integration), OperationTool(exact ? op.OperationId : operationId), OperationArgs(args), "execute_operation",
+            gateArgs, op.Api);
+    }
+
+    // The index's operation whose id equals this one after folding case, compatibility forms and
+    // invisible characters, within the source when one is named.
+    private Specs.ApiOperation? Folded(string operationId, string? source)
+    {
+        var folded = Fold(operationId);
+        return _specs.All().FirstOrDefault(o =>
+            (string.IsNullOrWhiteSpace(source) || string.Equals(o.Api, source, StringComparison.OrdinalIgnoreCase))
+            && Fold(o.OperationId) == folded);
+    }
+
+    internal static string Fold(string text)
+    {
+        var sb = new System.Text.StringBuilder(text.Length);
+        // Compatibility-decomposed first (fullwidth letters, a dotted capital I become their plain base
+        // plus marks), marks and invisible characters dropped, case folded last.
+        foreach (var r in text.Normalize(System.Text.NormalizationForm.FormKD).EnumerateRunes())
+        {
+            var category = System.Text.Rune.GetUnicodeCategory(r);
+            if (category is System.Globalization.UnicodeCategory.Format or System.Globalization.UnicodeCategory.NonSpacingMark
+                || System.Text.Rune.IsWhiteSpace(r) || System.Text.Rune.IsControl(r))
+                continue;
+            sb.Append(r.ToString());
+        }
+        return sb.ToString().ToLowerInvariant();
     }
 
     public Task<HubToolCall?> ResolveActionAsync(
@@ -221,6 +260,12 @@ public sealed class ToolCallGate : IToolCallGate
     }
 
     // ── evaluation ─────────────────────────────────────────────────────────
+
+    public async Task<bool> IsHiddenAsync(HubToolCall call, CancellationToken ct)
+    {
+        var fresh = await ConnectionAccess.FindAsync(_db, call.Connection.Id, ct);
+        return fresh is null || !ConnectionAccess.CanSee(fresh, _user);
+    }
 
     public async Task<GateResult> EvaluateAsync(HubToolCall call, string surface, CancellationToken ct)
     {
@@ -385,9 +430,12 @@ public sealed class ToolCallGate : IToolCallGate
 
         // An offered id that is this user's and binds this exact call is consumed; ids for other calls
         // of this turn are left alone.
+        var tried = new HashSet<Guid>();
         foreach (var row in rows.Where(r => r.RequesterUserId == binding.RequesterUserId && r.ConnectionKind == c.Kind
                                             && r.ConnectionId == c.Id && r.ToolName == call.ToolName && r.ArgsSha256 == binding.ArgsSha256))
         {
+            // A consume that fails records why itself.
+            tried.Add(row.ApprovalId);
             bool consumed;
             try
             {
@@ -413,16 +461,18 @@ public sealed class ToolCallGate : IToolCallGate
             return ApprovalOutcome.Consumed(row.ApprovalId);
         }
 
-        // Nothing matched. Ids that can never be this user's (unknown, another user's) and this user's
-        // ids for this tool with other arguments are recorded as mismatches; ids for other calls are not.
+        // Nothing authorized this call, and the turn pauses on it: every offered id is recorded once
+        // as a mismatch (unknown, another user's, or this user's for another tool, connection or
+        // arguments); the ids a failed consume already recorded are not recorded again.
         var known = rows.ToDictionary(r => r.ApprovalId);
         foreach (var id in ids)
         {
+            if (tried.Contains(id)) continue;
             if (!known.TryGetValue(id, out var row))
                 await _approvals.AuditMismatchAsync(id, "unknown", binding, ct);
             else if (row.RequesterUserId != binding.RequesterUserId)
                 await _approvals.AuditMismatchAsync(id, "other_requester", binding, ct);
-            else if (row.ConnectionKind == c.Kind && row.ConnectionId == c.Id && row.ToolName == call.ToolName)
+            else
                 await _approvals.AuditMismatchAsync(id, CallApprovalService.WhyNot(row, binding, _approvals.Now), binding, ct);
         }
 
@@ -499,6 +549,7 @@ public sealed class ToolCallGate : IToolCallGate
                 {
                     x.IsActive, x.UpdatedAt, x.AuthMethod, x.Username, x.EncryptedPassword, x.EncryptedPrivateKey,
                     x.EncryptedKeyPassphrase, x.EncryptedToken, x.ClientId, x.EncryptedClientSecret, x.TokenUrl, x.ApiKeyHeader,
+                    x.Scopes,
                 })
                 .FirstOrDefaultAsync(ct);
             if (cr is null) parts.Add("credential-missing");
@@ -508,7 +559,7 @@ public sealed class ToolCallGate : IToolCallGate
                 parts.Add(cr.UpdatedAt.Ticks.ToString(System.Globalization.CultureInfo.InvariantCulture));
                 parts.AddRange([cr.AuthMethod, cr.Username, Hash(cr.EncryptedPassword), Hash(cr.EncryptedPrivateKey),
                     Hash(cr.EncryptedKeyPassphrase), Hash(cr.EncryptedToken), cr.ClientId, Hash(cr.EncryptedClientSecret),
-                    cr.TokenUrl, cr.ApiKeyHeader]);
+                    cr.TokenUrl, cr.ApiKeyHeader, cr.Scopes]);
             }
         }
         return "binding:" + Framed(parts);

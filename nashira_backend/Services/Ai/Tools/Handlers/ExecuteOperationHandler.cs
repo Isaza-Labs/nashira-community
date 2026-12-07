@@ -5,7 +5,7 @@ namespace nashira_backend.Services.Ai.Tools.Handlers;
 
 // Invokes one OpenAPI operation on the live API. The work lives in
 // IRestOperationExecutor; this adapts the tool-call contract (JsonElement in/out).
-public sealed class ExecuteOperationHandler : IToolHandler
+public sealed class ExecuteOperationHandler : IToolHandler, IHubOperationHandler
 {
     private static readonly JsonElement Schema = JsonDocument.Parse("""
         {"type":"object","properties":{
@@ -27,6 +27,18 @@ public sealed class ExecuteOperationHandler : IToolHandler
         "top-level `path_params` argument (not inside `body`). Use `query_params` for ?a=b " +
         "pairs and `body` for JSON bodies. Returns status, body, and headers.";
     public JsonElement ParametersSchema => Schema;
+
+    /// <summary>
+    /// Runs the operation the gate resolved, by its exact id and source, with the canonical parts
+    /// (path_params, query_params, body). Only the dispatcher's hub path calls this.
+    /// </summary>
+    public async Task<JsonElement> ExecuteOperationAsync(string operationId, string source, JsonElement parts, CancellationToken ct)
+    {
+        var body = parts.TryGetProperty("body", out var b) && b.ValueKind != JsonValueKind.Null ? b : JsonDocument.Parse("null").RootElement;
+        var result = await _executor.ExecuteAsync(operationId, GetOrEmptyObject(parts, "path_params"),
+            GetOrEmptyObject(parts, "query_params"), body, ct, source: source);
+        return Output(result);
+    }
 
     public async Task<JsonElement> ExecuteAsync(JsonElement args, CancellationToken ct)
     {

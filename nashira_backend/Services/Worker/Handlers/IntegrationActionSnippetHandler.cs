@@ -81,13 +81,18 @@ public sealed class IntegrationActionSnippetHandler : ISnippetHandler
 
         // Hub integrations: every gate, in order, before anything else about the integration or its
         // actions is looked at or said, and before any secret is resolved.
+        // The action is looked up once (its name first, then its operation id) and that row is the one
+        // the gate checks and the step runs.
+        var action = await _db.IntegrationActions.AsNoTracking()
+                         .Where(a => a.IntegrationId == integration.IntegrationId && a.IsActive && a.Name == actionRef)
+                         .OrderBy(a => a.IntegrationActionId).FirstOrDefaultAsync(ct)
+                     ?? await _db.IntegrationActions.AsNoTracking()
+                         .Where(a => a.IntegrationId == integration.IntegrationId && a.IsActive && a.OperationId == actionRef)
+                         .OrderBy(a => a.Name).ThenBy(a => a.IntegrationActionId).FirstOrDefaultAsync(ct);
         JsonElement? canonicalArgs = null;
         if (_gate is not null)
         {
-            var named = await _db.IntegrationActions.AsNoTracking().FirstOrDefaultAsync(
-                a => a.IntegrationId == integration.IntegrationId && a.IsActive
-                     && (a.OperationId == actionRef || a.Name == actionRef), ct);
-            if (await _gate.ResolveActionAsync(integration, named?.Name ?? actionRef!, named?.OperationId, ActionArgs(request.Input), ct) is { } hubCall)
+            if (await _gate.ResolveActionAsync(integration, action?.Name ?? actionRef!, action?.OperationId, ActionArgs(request.Input), ct) is { } hubCall)
             {
                 var gate = await _gate.EvaluateAsync(hubCall, ToolCallSurface.Workflow, ct);
                 // Someone else's owner-only integration answers exactly as one that does not exist.
@@ -101,9 +106,6 @@ public sealed class IntegrationActionSnippetHandler : ISnippetHandler
         if (!integration.Enabled)
             return SnippetResult.Fail($"integration '{integration.Name}' is disabled", "disabled");
 
-        var action = await _db.IntegrationActions.AsNoTracking().FirstOrDefaultAsync(
-            a => a.IntegrationId == integration.IntegrationId && a.IsActive
-                 && (a.OperationId == actionRef || a.Name == actionRef), ct);
         if (action is null)
             return SnippetResult.Fail(
                 $"'{integration.Name}' has no active action '{actionRef}' — sync its catalog first", "not_found");

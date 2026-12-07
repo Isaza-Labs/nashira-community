@@ -126,7 +126,13 @@ public sealed class ToolResourceGuard : IToolResourceGuard
                 if (Str(args, "operation_id") is { Length: > 0 } operationId)
                 {
                     await _specs.EnsureLoadedAsync(ct);
-                    if (_specs.GetByOperationId(operationId) is { } op)
+                    // The unscoped lookup (what an unscoped call runs) and, when a source is named, that
+                    // source's operation: a deny on either refuses.
+                    var found = new List<Specs.ApiOperation>();
+                    if (_specs.GetByOperationId(operationId) is { } unscoped) found.Add(unscoped);
+                    if (Str(args, "source") is { Length: > 0 } source && _specs.GetByOperationId(operationId, source) is { } scoped)
+                        found.Add(scoped);
+                    foreach (var op in found.DistinctBy(o => o.Api, StringComparer.OrdinalIgnoreCase))
                     {
                         keys.Add(PermissionCatalog.ApiPrefix + op.Api);
                         // A spec bound to an integration inherits its restriction: denying

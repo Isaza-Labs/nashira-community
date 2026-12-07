@@ -1,6 +1,6 @@
 namespace nashira_backend.Data.Models;
 
-// Hybrid integrations P1: the rows behind per-tool enforcement. A "connection" is an MCP server or
+// The rows behind per-tool enforcement on hub connections. A "connection" is an MCP server or
 // an API integration; both live in their own tables, so a row names one by kind and id instead of a
 // foreign key. These tables are append-only or keyed by (connection, tool), so none of them uses
 // BaseModel's soft delete.

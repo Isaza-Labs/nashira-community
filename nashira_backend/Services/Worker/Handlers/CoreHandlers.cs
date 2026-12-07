@@ -403,6 +403,7 @@ public sealed class RestCallSnippetHandler : ISnippetHandler
         // catalogued specs sharing an id otherwise resolve to whichever one the index kept,
         // with that upstream's credentials, and the step succeeds either way.
         var source = Str(request.Input, "source");
+        var runId = operationId;
         if (_gate is not null)
         {
             var given = JsonSerializer.SerializeToElement(new Dictionary<string, JsonElement>
@@ -424,11 +425,14 @@ public sealed class RestCallSnippetHandler : ISnippetHandler
                 pathParams = Given(canonical, "path_params");
                 queryParams = Given(canonical, "query_params");
                 body = Given(canonical, "body");
+                // The operation the gate resolved, by its exact id and source.
+                runId = hubCall.ToolName["operation:".Length..];
+                source = hubCall.Source;
             }
         }
 
         var result = await _executor.ExecuteAsync(
-            operationId, pathParams, queryParams, body, ct, source: source);
+            runId, pathParams, queryParams, body, ct, source: source);
 
         // A coded failure (a refused redirect) is a configuration fault, so it is not retried;
         // the uncoded errors (timeouts, transport failures) still are.
@@ -634,8 +638,11 @@ public sealed class McpCallSnippetHandler : ISnippetHandler
     }
 
     // Hub servers: grants, tiers and approvals. A write step on a hub server is refused until
-    // workflow-held approvals exist (P6). Null only where no hub connection can exist (tests).
+    // workflow steps can hold for an approval. Null only where no hub connection can exist (tests).
     private readonly IToolCallGate? _gate;
+
+    // Fixed text: the step repeats nothing it was given.
+    internal const string UnknownServer = "no MCP server with that name is registered";
 
     public string Type => Data.Models.Snippet.TypeMcpCall;
     public IdempotencyKind DefaultIdempotency => IdempotencyKind.RequiresCompensation;
@@ -646,7 +653,8 @@ public sealed class McpCallSnippetHandler : ISnippetHandler
 
     public async Task<SnippetResult> ExecuteAsync(SnippetRequest request, CancellationToken ct)
     {
-        var serverName = Str(request.Input, "server");
+        // The same normalization every lookup by server name uses (the gate's).
+        var serverName = ToolCallGate.CanonicalServerName(Str(request.Input, "server"));
         var toolName = Str(request.Input, "tool") ?? Str(request.Input, "tool_name");
         if (string.IsNullOrWhiteSpace(serverName)) return SnippetResult.Fail("mcp_call needs a `server`", "bad_input");
         if (string.IsNullOrWhiteSpace(toolName)) return SnippetResult.Fail("mcp_call needs a `tool`", "bad_input");
@@ -654,7 +662,7 @@ public sealed class McpCallSnippetHandler : ISnippetHandler
         var server = await _db.McpServers.AsNoTracking()
             .FirstOrDefaultAsync(s => s.IsActive && s.Name == serverName, ct);
         if (server is null)
-            return SnippetResult.Fail($"no MCP server named '{serverName}' is registered", "not_found");
+            return SnippetResult.Fail(UnknownServer, "not_found");
 
         var arguments = request.Input.TryGetProperty("arguments", out var a) && a.ValueKind == JsonValueKind.Object
             ? a : EmptyArgs;
@@ -664,7 +672,7 @@ public sealed class McpCallSnippetHandler : ISnippetHandler
             var gate = await _gate.EvaluateAsync(hubCall, ToolCallSurface.Workflow, ct);
             // Someone else's owner-only server answers exactly as one that does not exist.
             if (gate.RefusalCode == ToolCallRefusal.NotFound)
-                return SnippetResult.Fail($"no MCP server named '{serverName}' is registered", "not_found");
+                return SnippetResult.Fail(UnknownServer, "not_found");
             if (!gate.Allowed) return SnippetResult.Fail(gate.Message, gate.RefusalCode, retryable: false);
             // Runs exactly the canonical arguments the gate checked.
             arguments = gate.CanonicalArgs!.Value;

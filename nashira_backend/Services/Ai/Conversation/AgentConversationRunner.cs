@@ -73,7 +73,9 @@ public sealed class AgentConversationRunner
 
     public async Task RunAsync(AgentTurnRequest request, IAgentEventSink sink, CancellationToken ct)
     {
-        var conversationId = request.ConversationId is { } given && given != Guid.Empty ? given : Guid.NewGuid();
+        // An all-zero id is no conversation: the turn starts a new one, as without an id.
+        if (request.ConversationId == Guid.Empty) request = request with { ConversationId = null };
+        var conversationId = request.ConversationId ?? Guid.NewGuid();
         var isNew = !request.ConversationId.HasValue;
         await sink.ConversationAsync(conversationId, isNew, ct);
 
