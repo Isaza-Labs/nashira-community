@@ -49,8 +49,16 @@ public class ToolAutonomyResolverTests
         Tags = [],
     };
 
-    private static ToolAutonomyResolver Resolver(AppDbContext db, params ApiOperation[] ops) =>
-        new(db, new StubSpecIndex(ops), NullLogger<ToolAutonomyResolver>.Instance);
+    // Every indexed operation has its active spec row, as every index entry does (the index is built
+    // from them); an entry without one is stale and resolves to nothing.
+    private static ToolAutonomyResolver Resolver(AppDbContext db, params ApiOperation[] ops)
+    {
+        foreach (var api in ops.Select(o => o.Api).Distinct())
+            if (!db.AiApiSpecs.Any(s => s.Api == api))
+                db.AiApiSpecs.Add(new AiApiSpec { AiApiSpecId = Guid.NewGuid(), Api = api, Content = "openapi: 3.0.0", IsActive = true });
+        db.SaveChanges();
+        return new(db, new StubSpecIndex(ops), NullLogger<ToolAutonomyResolver>.Instance);
+    }
 
     private static JsonElement Args(string raw) => JsonDocument.Parse(raw).RootElement.Clone();
 

@@ -81,15 +81,21 @@ public sealed class ScopedSkillCatalog
         if (rows.Count == 0) return [];
 
         var ids = rows.Select(r => r.IntegrationId).Distinct().ToList();
+        // Every row, active or not: who may see an integration does not change when it is deleted.
         var found = await _db.Integrations.AsNoTracking()
-            .Where(i => ids.Contains(i.IntegrationId) && i.IsActive)
-            .Select(i => new { i.IntegrationId, i.Name, i.Slug, i.Origin, i.OwnerUserId, i.Visibility })
+            .Where(i => ids.Contains(i.IntegrationId))
+            .Select(i => new { i.IntegrationId, i.Name, i.Slug, i.Origin, i.OwnerUserId, i.Visibility, i.IsActive })
             .ToListAsync(ct);
-        // A hidden integration's skills are left out altogether (not treated as orphans, which load always).
-        var hidden = found.Where(i => Hidden(i.Origin, i.OwnerUserId, i.Visibility)).Select(i => i.IntegrationId).ToHashSet();
-        var integrations = found.Where(i => !hidden.Contains(i.IntegrationId)).ToDictionary(i => i.IntegrationId);
+        // Left out altogether, never treated as orphans (which load for everyone): a skill whose
+        // integration row is gone (nothing says whose it was), and every skill of a hub integration
+        // that is hidden from the caller or deleted.
+        var known = found.Select(i => i.IntegrationId).ToHashSet();
+        var excluded = found.Where(i => Hidden(i.Origin, i.OwnerUserId, i.Visibility) || (i.Origin == ConnectionOrigin.Hub && !i.IsActive))
+            .Select(i => i.IntegrationId).ToHashSet();
+        excluded.UnionWith(rows.Select(r => r.IntegrationId).Where(id => !known.Contains(id)));
+        var integrations = found.Where(i => i.IsActive && !excluded.Contains(i.IntegrationId)).ToDictionary(i => i.IntegrationId);
 
-        return rows.Where(r => !hidden.Contains(r.IntegrationId)).Select(r => integrations.TryGetValue(r.IntegrationId, out var i)
+        return rows.Where(r => !excluded.Contains(r.IntegrationId)).Select(r => integrations.TryGetValue(r.IntegrationId, out var i)
                 ? new ScopedSkill(r.AiPromptSkillId, r.Name, TitleOf(r.Content, r.Name), r.IntegrationId,
                     i.Name, i.Slug, r.Content, r.Priority, AlwaysLoaded: false)
                 : new ScopedSkill(r.AiPromptSkillId, r.Name, TitleOf(r.Content, r.Name), r.IntegrationId,
@@ -126,9 +132,10 @@ public sealed class ScopedSkillCatalog
         if (integrationId is not { } id) return null;
         var integration = await _db.Integrations.AsNoTracking()
             .Where(i => i.IntegrationId == id)
-            .Select(i => new { i.Origin, i.OwnerUserId, i.Visibility })
+            .Select(i => new { i.Origin, i.OwnerUserId, i.Visibility, i.IsActive })
             .FirstOrDefaultAsync(ct);
-        return integration is not null && Hidden(integration.Origin, integration.OwnerUserId, integration.Visibility) ? null : id;
+        return integration is null || !integration.IsActive || Hidden(integration.Origin, integration.OwnerUserId, integration.Visibility)
+            ? null : id;
     }
 
     // Integrations whose skill, integration name or slug appears in the text. A

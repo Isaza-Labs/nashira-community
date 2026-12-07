@@ -337,17 +337,22 @@ public sealed class PostgresTests(PostgresDatabase pg) : IClassFixture<PostgresD
         Assert.Equal(Enumerable.Range(1, sequences.Count).Select(i => (long)i), sequences);
     }
 
-    // Holds a decision's commit open for a moment after its audit row is saved, and says when that row is
-    // saved: another writer then appends while the decision has not committed yet.
-    private sealed class SlowCommit : Microsoft.EntityFrameworkCore.Diagnostics.DbTransactionInterceptor
+    // Holds a decision's commit, after its audit row is saved, until another writer has started its own
+    // write; then gives that writer a bounded moment to read the chain's last sequence. Holding the chain's
+    // lock through the commit, it cannot: the commit goes first and the writer reads after it. Without
+    // that, it reads the stale sequence before the commit, and its own append fails.
+    private sealed class HeldCommit : Microsoft.EntityFrameworkCore.Diagnostics.DbTransactionInterceptor
     {
         public TaskCompletionSource AuditSaved { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public TaskCompletionSource OtherWriterStarted { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public TaskCompletionSource OtherWriterReadSequence { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public override async ValueTask<Microsoft.EntityFrameworkCore.Diagnostics.InterceptionResult> TransactionCommittingAsync(
             System.Data.Common.DbTransaction transaction, Microsoft.EntityFrameworkCore.Diagnostics.TransactionEventData eventData,
             Microsoft.EntityFrameworkCore.Diagnostics.InterceptionResult result, CancellationToken cancellationToken = default)
         {
             AuditSaved.TrySetResult();
-            await Task.Delay(TimeSpan.FromSeconds(1), cancellationToken);
+            await OtherWriterStarted.Task.WaitAsync(TimeSpan.FromSeconds(10), cancellationToken);
+            await Task.WhenAny(OtherWriterReadSequence.Task, Task.Delay(TimeSpan.FromMilliseconds(500), cancellationToken));
             return result;
         }
     }
@@ -359,13 +364,25 @@ public sealed class PostgresTests(PostgresDatabase pg) : IClassFixture<PostgresD
     public async Task Another_audit_write_during_a_decisions_commit_waits_and_appends_after_it()
     {
         var (id, requester) = await PendingOnHubAsync();
-        var slow = new SlowCommit();
-        await using var db1 = pg.NewContext(slow);
+        var held = new HeldCommit();
+        await using var db1 = pg.NewContext(held);
         await using var db2 = pg.NewContext();
 
         var deciding = Task.Run(() => Service(db1, requester).DecideAsync(id, true, null, default));
-        await slow.AuditSaved.Task;
-        await Kit.Audit(db2, new Kit.User(Guid.NewGuid())).LogRequiredAsync("probe", Guid.NewGuid(), "written", new { during = true });
+        await held.AuditSaved.Task;
+        // The other writer starts while the decision is still uncommitted; the decision commits only then.
+        AuditLogger.BeforeChainLock = () => held.OtherWriterStarted.TrySetResult();
+        AuditLogger.ChainSequenceRead = () => held.OtherWriterReadSequence.TrySetResult();
+        try
+        {
+            await Kit.Audit(db2, new Kit.User(Guid.NewGuid())).LogRequiredAsync("probe", Guid.NewGuid(), "written", new { during = true });
+        }
+        finally
+        {
+            AuditLogger.BeforeChainLock = null;
+            AuditLogger.ChainSequenceRead = null;
+        }
+        Assert.True(held.OtherWriterStarted.Task.IsCompleted);
         Assert.Equal(CallApprovalStatus.Approved, (await deciding).Status);
 
         await using var check = pg.NewContext();

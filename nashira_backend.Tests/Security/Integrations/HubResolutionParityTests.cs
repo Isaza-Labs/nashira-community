@@ -461,6 +461,8 @@ public class HubResolutionParityTests
     // Arguments that repeat a property name.
     [InlineData("execute_operation", "operator", true, false, """{"operation_id":"get_status","body":{},"body":{}}""")]
     [InlineData("mcp_call", "operator", true, false, """{"server":"srv","tool":"list_vms","arguments":{},"arguments":{}}""")]
+    [InlineData("execute_operation", "operator", true, false, """{"operation_id":" get_status ","n":9007199254740993,"body":{},"body":{}}""")]
+    [InlineData("execute_operation", "operator", true, false, """{"operation_id":" get_status ","x":"\ud800","body":{},"body":{}}""")]
     public async Task The_chat_stream_for_someone_elses_owner_only_connection_is_the_stream_for_a_missing_one(
         string tool, string role, bool nameApproved, bool denied = false, string? rawArguments = null)
     {
@@ -471,11 +473,16 @@ public class HubResolutionParityTests
         // And the turn got where it should: paused to ask, refused by role, or answered "not found".
         if (!nameApproved) Assert.Contains("confirmation_required", hidden.Stream);
         else if (role == "viewer") Assert.Contains("permission denied", hidden.Stream);
-        else if (rawArguments is not null) Assert.Contains(ToolDispatcher.DuplicatePropertyMessage, hidden.Stream);
+        // (Arguments the runner cannot decode, an unpaired surrogate say, are answered before dispatch:
+        // the same for every target, which is what the comparison above shows.)
+        else if (rawArguments is not null)
+        {
+            if (!rawArguments.Contains("\\ud800")) Assert.Contains(ToolDispatcher.DuplicatePropertyMessage, hidden.Stream);
+        }
         else Assert.Contains(tool == "mcp_call" ? "no MCP server named" : "not found", hidden.Stream);
         Assert.Equal(0, missing.Refusals);
         // Only the record tells them apart: the gate wrote its refusal (when the call got that far).
-        if (nameApproved) Assert.Equal(1, hidden.Refusals);
+        if (nameApproved && (rawArguments is null || !rawArguments.Contains("\\ud800"))) Assert.Equal(1, hidden.Refusals);
     }
 
     // ── ids that only match once folded ────────────────────────────────────
@@ -663,6 +670,225 @@ public class HubResolutionParityTests
         Assert.Equal(2, kit.Http.Requests.Count);
         Assert.Contains("not_granted", kit.Http.Requests[1]);
         Assert.DoesNotContain("SKILL-MARKER-BODY", kit.Http.Requests[1]);
+    }
+
+    // A visible hub call with repeated arguments is refused before it is evaluated: no skill of its
+    // integration is loaded, and the record says refused (never allowed), granted or not.
+    [Theory]
+    [InlineData(true, """{"operation_id":"get_status","body":{},"body":{}}""")]
+    [InlineData(false, """{"operation_id":"get_status","body":{},"body":{}}""")]
+    // A problem the canonical form stops at first (an integer it cannot hold exactly, in a member that sorts
+    // earlier) does not hide a name repeated inside a later member.
+    [InlineData(true, """{"operation_id":"get_status","a":9007199254740993,"body":{"x":1,"x":2}}""")]
+    public async Task A_visible_call_with_repeated_arguments_is_recorded_refused_and_loads_no_skill(bool granted, string arguments)
+    {
+        var caller = new Kit.User(Guid.NewGuid());
+        var index = new Mapping.OneOperationIndex();
+        await using var kit = new RunnerTestKit(new ScriptedHttp(ToolRound("execute_operation", arguments), DoneRound), caller: caller,
+            databaseName: $"repeated-visible-{Guid.NewGuid()}", skillSpecs: index,
+            tools: (user, db) =>
+            {
+                var handler = new ExecuteOperationHandler(new RecordingExecutor());
+                var gate = new ToolCallGate(db, user, new PermissionClassifier(NullLogger<PermissionClassifier>.Instance), new AllowAll(),
+                    Kit.Audit(db, user), index, NullLogger<ToolCallGate>.Instance,
+                    new CallApprovalService(db, user, Kit.Audit(db, user), TimeProvider.System));
+                var registry = new ToolRegistry(NullLogger<ToolRegistry>.Instance);
+                registry.Register(handler);
+                return (registry, ChatDispatcher(user, db, handler, gate));
+            });
+        var owner = Kit.NewUser();
+        var integration = new IntegrationEntity
+        {
+            IntegrationId = Guid.NewGuid(), Name = "example-api", Slug = "example-api", Type = "generic", BaseUrl = "https://api.example.test",
+            IsActive = true, Enabled = true, Origin = ConnectionOrigin.Hub, OwnerUserId = owner.UserId, Visibility = ConnectionVisibility.Shared,
+        };
+        kit.Db.Integrations.Add(integration);
+        kit.Db.AiApiSpecs.Add(new AiApiSpec
+        {
+            AiApiSpecId = Guid.NewGuid(), Api = "example-api", Content = "openapi: 3.0.0", OperationCount = 1,
+            IntegrationId = integration.IntegrationId, AuthType = "none", IsActive = true,
+        });
+        kit.Db.AiPromptSkills.Add(new AiPromptSkill
+        {
+            AiPromptSkillId = Guid.NewGuid(), Name = "example-guide", IntegrationId = integration.IntegrationId, IsActive = true,
+            Content = "# Example guide\nSKILL-MARKER-BODY: how the example API pages.",
+        });
+        await kit.Db.SaveChangesAsync();
+        if (granted)
+        {
+            await new ToolCallGate(kit.Db, caller, new PermissionClassifier(NullLogger<PermissionClassifier>.Instance), new AllowAll(),
+                Kit.Audit(kit.Db, caller), index, NullLogger<ToolCallGate>.Instance,
+                new CallApprovalService(kit.Db, caller, Kit.Audit(kit.Db, caller), TimeProvider.System))
+                .EvaluateAsync((await new ToolCallGate(kit.Db, caller, new PermissionClassifier(NullLogger<PermissionClassifier>.Instance), new AllowAll(),
+                    Kit.Audit(kit.Db, caller), index, NullLogger<ToolCallGate>.Instance,
+                    new CallApprovalService(kit.Db, caller, Kit.Audit(kit.Db, caller), TimeProvider.System))
+                    .ResolveOperationAsync("get_status", null, JsonSerializer.SerializeToElement(new { }), default))!, ToolCallSurface.Chat, default);
+            await new ToolGrantService(kit.Db, owner, Kit.Audit(kit.Db, owner)).SetGrantAsync(integration.IntegrationId, "operation:get_status", caller.UserId, true, default);
+        }
+        var before = await kit.Db.AuditEvents.AsNoTracking().CountAsync(e => e.EntityType == HybridAuditEvents.Tool.EntityType);
+
+        await kit.Runner.RunAsync(new AgentTurnRequest(null, "look", Approvals: ["execute_operation"]), new SseAgentEventSink(new MemoryStream()), default);
+
+        Assert.Equal(2, kit.Http.Requests.Count);
+        Assert.Contains(ToolDispatcher.DuplicatePropertyMessage, kit.Http.Requests[1]);
+        Assert.DoesNotContain("SKILL-MARKER-BODY", kit.Http.Requests[1]);
+        var records = (await kit.Db.AuditEvents.AsNoTracking().Where(e => e.EntityType == HybridAuditEvents.Tool.EntityType).ToListAsync()).Skip(before).ToList();
+        var record = Assert.Single(records);
+        Assert.Contains("\"outcome\":\"refused\"", record.AfterJson);
+        Assert.Contains("\"code\":\"screen_refused\"", record.AfterJson);
+    }
+
+    // ── two visible specs sharing an id: the first by API name, everywhere ──
+
+    [Fact]
+    public async Task The_index_keeps_the_first_api_by_name_whatever_the_storage_order()
+    {
+        foreach (var order in new[] { new[] { "zzz-api", "aaa-api" }, new[] { "aaa-api", "zzz-api" } })
+        {
+            await using var store = new Store();
+            foreach (var api in order) await store.SpecAsync(api, null, "get_status");
+            Assert.Equal("aaa-api", store.Index.GetByOperationId("get_status")?.Api);
+        }
+    }
+
+    private sealed class UnsortedIndex(params ApiOperation[] ops) : IApiSpecIndex
+    {
+        public Task EnsureLoadedAsync(CancellationToken ct = default) => Task.CompletedTask;
+        public Task ReloadAsync(CancellationToken ct = default) => Task.CompletedTask;
+        public IReadOnlyList<ApiOperation> All() => ops;
+        public IReadOnlyList<ApiOperation> Search(string keyword, string? api = null, string? method = null) => ops;
+        public ApiOperation? GetByOperationId(string operationId) => ops.FirstOrDefault(o => o.OperationId == operationId);
+    }
+
+    [Fact]
+    public async Task The_resolution_takes_the_first_visible_api_by_name_whatever_the_index_holds_first()
+    {
+        await using var db = new AppDbContext(new DbContextOptionsBuilder<AppDbContext>().UseInMemoryDatabase($"order-{Guid.NewGuid()}").Options);
+        foreach (var api in new[] { "zzz-api", "aaa-api" })
+            db.AiApiSpecs.Add(new AiApiSpec { AiApiSpecId = Guid.NewGuid(), Api = api, Content = "openapi: 3.0.0", IsActive = true });
+        await db.SaveChangesAsync();
+        var index = new UnsortedIndex(
+            new ApiOperation { OperationId = "get_status", Api = "zzz-api", Method = "GET", Path = "/z" },
+            new ApiOperation { OperationId = "get_status", Api = "aaa-api", Method = "GET", Path = "/a" });
+
+        var op = await OperationResolution.ResolveAsync(db, index, Kit.NewUser(), "get_status", null, includeHidden: false, default);
+
+        Assert.Equal("aaa-api", op?.Api);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task Two_visible_specs_run_and_deny_by_the_first_api_by_name(bool zzzFirst)
+    {
+        await using var store = new Store();
+        var owner = Kit.NewUser();
+        var user = Kit.NewUser();
+        var ids = new Dictionary<string, Guid>();
+        foreach (var api in zzzFirst ? new[] { "zzz-api", "aaa-api" } : new[] { "aaa-api", "zzz-api" })
+        {
+            var integration = await store.IntegrationAsync(api, ConnectionOrigin.Hub, owner: owner.UserId);
+            ids[api] = integration.IntegrationId;
+            await store.SpecAsync(api, integration.IntegrationId, "get_status");
+        }
+        var executor = new RecordingExecutor();
+        var step = Step("rest_call", new { operation_id = "get_status" });
+        // The first call pins the chosen API's manifest; that one is granted.
+        await RestStep(executor, store.Gate(user, store.Guard(user))).ExecuteAsync(step, default);
+        await new ToolGrantService(store.Db, owner, Kit.Audit(store.Db, owner)).SetGrantAsync(ids["aaa-api"], "operation:get_status", user.UserId, true, default);
+        executor.Calls.Clear();
+
+        Assert.True((await RestStep(executor, store.Gate(user, store.Guard(user))).ExecuteAsync(step, default)).Success);
+        Assert.Equal(("get_status", (string?)"aaa-api"), Assert.Single(executor.Calls));
+
+        // A deny on the API that is not chosen changes nothing; a deny on the chosen one refuses.
+        store.Db.UserToolPermissions.Add(new UserToolPermission
+        {
+            UserToolPermissionId = Guid.NewGuid(), UserId = user.UserId, ToolDomain = PermissionCatalog.ApiPrefix + "zzz-api",
+            CanRead = false, CanWrite = false, CanExecute = false, IsActive = true,
+        });
+        await store.Db.SaveChangesAsync();
+        Assert.True((await RestStep(executor, store.Gate(user, store.Guard(user))).ExecuteAsync(step, default)).Success);
+        store.Db.UserToolPermissions.Add(new UserToolPermission
+        {
+            UserToolPermissionId = Guid.NewGuid(), UserId = user.UserId, ToolDomain = PermissionCatalog.ApiPrefix + "aaa-api",
+            CanRead = false, CanWrite = false, CanExecute = false, IsActive = true,
+        });
+        await store.Db.SaveChangesAsync();
+        Assert.Equal(ToolCallRefusal.ResourceDenied, (await RestStep(executor, store.Gate(user, store.Guard(user))).ExecuteAsync(step, default)).ErrorCode);
+    }
+
+    // A source naming someone else's owner-only spec contributes no deny keys: it is as absent as a
+    // source that names nothing.
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task A_hidden_source_contributes_nothing_to_the_deny_rows(bool hiddenFirst)
+    {
+        await using var store = new Store();
+        if (!hiddenFirst) await store.SpecAsync("public-api", null, "get_status");
+        var hidden = await store.IntegrationAsync("hidden-api", ConnectionOrigin.Hub, ConnectionVisibility.OwnerOnly, Guid.NewGuid());
+        await store.SpecAsync("hidden-api", hidden.IntegrationId, "get_status");
+        if (hiddenFirst) await store.SpecAsync("public-api", null, "get_status");
+        var user = Kit.NewUser();
+        foreach (var key in new[] { PermissionCatalog.ApiPrefix + "hidden-api", PermissionCatalog.IntegrationPrefix + "hidden-api" })
+            store.Db.UserToolPermissions.Add(new UserToolPermission
+            {
+                UserToolPermissionId = Guid.NewGuid(), UserId = user.UserId, ToolDomain = key, CanRead = false, CanWrite = false, CanExecute = false, IsActive = true,
+            });
+        await store.Db.SaveChangesAsync();
+        var guard = store.Guard(user);
+
+        var named = await guard.DenyReasonAsync("execute_operation", JsonSerializer.SerializeToElement(new { operation_id = "get_status", source = "hidden-api" }), default);
+        var nothing = await guard.DenyReasonAsync("execute_operation", JsonSerializer.SerializeToElement(new { operation_id = "get_status", source = "nowhere-api" }), default);
+
+        Assert.Equal(nothing, named);
+        Assert.Null(named);
+    }
+
+    // A spec is absent when its row is inactive, or when its integration's row is inactive or gone, even if
+    // the index still holds it and nothing would hide it from the caller.
+    [Theory]
+    [InlineData("spec-inactive")]
+    [InlineData("integration-inactive")]
+    [InlineData("integration-gone")]
+    public async Task A_stale_visible_spec_resolves_to_nothing(string mode)
+    {
+        await using var store = new Store();
+        var integration = await store.IntegrationAsync("shared-api", ConnectionOrigin.Hub, ConnectionVisibility.Shared, Guid.NewGuid());
+        await store.SpecAsync("shared-api", integration.IntegrationId, "get_status");
+        var user = Kit.NewUser();
+        Assert.NotNull(await OperationResolution.ResolveAsync(store.Db, store.Index, user, "get_status", null, includeHidden: true, default));
+
+        switch (mode)
+        {
+            case "spec-inactive":
+                (await store.Db.AiApiSpecs.SingleAsync()).IsActive = false;
+                break;
+            case "integration-inactive":
+                (await store.Db.Integrations.SingleAsync()).IsActive = false;
+                break;
+            default:
+                store.Db.Integrations.Remove(await store.Db.Integrations.SingleAsync());
+                break;
+        }
+        await store.Db.SaveChangesAsync();
+
+        Assert.Equal("shared-api", store.Index.GetByOperationId("get_status")?.Api);
+        Assert.Null(await OperationResolution.ResolveAsync(store.Db, store.Index, user, "get_status", null, includeHidden: true, default));
+    }
+
+    // The integration a call is about, for skills, resolves only when the caller may see it (an api named
+    // directly, as discover_operations does, included).
+    [Fact]
+    public async Task A_hidden_api_named_directly_resolves_to_no_integration_for_skills()
+    {
+        await using var store = new Store();
+        var hidden = await store.IntegrationAsync("hidden-api", ConnectionOrigin.Hub, ConnectionVisibility.OwnerOnly, Guid.NewGuid());
+        await store.SpecAsync("hidden-api", hidden.IntegrationId, "get_status");
+        var catalog = new nashira_backend.Services.Ai.Skills.ScopedSkillCatalog(store.Db, store.Index, Kit.NewUser());
+
+        Assert.Null(await catalog.IntegrationForToolCallAsync("discover_operations", JsonSerializer.SerializeToElement(new { api = "hidden-api" }), default));
     }
 
     // ── the audit logger's change-and-record unit ──────────────────────────

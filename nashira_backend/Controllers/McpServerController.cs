@@ -52,10 +52,7 @@ public class McpServerController : ControllerBase
     {
         (limit, offset) = Pagination.Clamp(limit, offset);
         // Someone else's owner-only hub server is not listed (legacy servers are listed as before).
-        var userId = _user.IsAuthenticated ? _user.UserId : Guid.Empty;
-        var q = _db.McpServers.AsNoTracking().Where(s => s.IsActive
-            && (s.Origin != Data.Models.ConnectionOrigin.Hub
-                || (_user.IsAuthenticated && (s.Visibility == Data.Models.ConnectionVisibility.Shared || s.OwnerUserId == userId))));
+        var q = _db.McpServers.AsNoTracking().Where(s => s.IsActive).VisibleTo(_user);
         var total = await q.CountAsync(ct);
         var rows = await q.OrderBy(s => s.Name).Skip(offset).Take(limit).ToListAsync(ct);
         var credentials = await CredentialRefsAsync(
@@ -269,6 +266,9 @@ public class McpServerController : ControllerBase
     [SkipAudit] // diagnostic, not a configuration mutation
     public async Task<ActionResult<McpHealthResponse>> Check(Guid id, CancellationToken ct)
     {
+        // Before any request goes out or any status changes.
+        var row = await Find(id, ct);
+        if (HiddenFromCaller(row)) throw new NotFoundException("mcp server not found");
         var r = await _service.CheckAsync(id, ct);
         return new McpHealthResponse
         {
@@ -281,7 +281,7 @@ public class McpServerController : ControllerBase
         Guid id, bool includeRetired = false, int limit = 200, int offset = 0, CancellationToken ct = default)
     {
         (limit, offset) = Pagination.Clamp(limit, offset);
-        await Find(id, ct);
+        if (HiddenFromCaller(await Find(id, ct))) throw new NotFoundException("mcp server not found");
 
         var q = _db.McpTools.AsNoTracking().Where(t => t.McpServerId == id && t.IsActive);
         if (!includeRetired) q = q.Where(t => t.DisappearedAt == null);

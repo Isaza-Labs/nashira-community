@@ -1251,6 +1251,8 @@ public class HubCallHardeningTests
         public Task<bool> IsHiddenAsync(HubToolCall call, CancellationToken ct) => inner.IsHiddenAsync(call, ct);
         public Task<ScreenedResult> ScreenResultAsync(HubToolCall call, JsonElement result, CancellationToken ct) =>
             inner.ScreenResultAsync(call, result, ct);
+        public Task RecordRefusalAsync(HubToolCall call, string surface, string code, CancellationToken ct) =>
+            inner.RecordRefusalAsync(call, surface, code, ct);
         public Task<ApprovalOutcome> AuthorizeOrRequestAsync(HubToolCall call, GateResult evaluated, IReadOnlyCollection<Guid> offered,
             Guid? conversationId, CancellationToken ct)
         {
@@ -1293,6 +1295,48 @@ public class HubCallHardeningTests
         Assert.False(outcome.Authorized);
         Assert.NotNull(outcome.Ticket);
         Assert.Null((await rig.Db.CallApprovals.AsNoTracking().SingleAsync(a => a.ApprovalId == id)).ConsumedAt);
+    }
+
+    // Expiry is checked by every clock before the spend is saved, and never after: a consume is refused
+    // and unspent, or allowed and spent; never spent and refused.
+    [Fact]
+    public async Task A_consume_is_never_spent_and_refused()
+    {
+        var rig = await HubAsync();
+        await using var owned = rig.Db;
+        var (user, conversation, id) = await ApprovedAsync(rig, "create_vm", null);
+        var row = await rig.Db.CallApprovals.AsNoTracking().SingleAsync(a => a.ApprovalId == id);
+        var b = new ApprovalBinding(row.RequesterUserId, row.ConversationId, row.RunId, row.StepSeq, row.ConnectionKind, row.ConnectionId,
+            row.CredentialBindingId, row.ToolName, row.ToolSha256, row.ArgsSha256, row.Tier);
+        // Two reads before the expiry, a third one at it.
+        rig.Clock.Now = new DateTimeOffset(DateTime.SpecifyKind(row.ExpiresAt, DateTimeKind.Utc)) - TimeSpan.FromSeconds(2);
+        rig.Clock.StepPerRead = TimeSpan.FromSeconds(1);
+
+        var consumed = await rig.Approvals(user).ConsumeAsync(id, b, default);
+        var after = await rig.Db.CallApprovals.AsNoTracking().SingleAsync(a => a.ApprovalId == id);
+
+        Assert.Equal(consumed, after.ConsumedAt is not null);
+        Assert.True(consumed);
+    }
+
+    // A hub call refused for the turn's spent mutation budget is marked as a refusal (nothing about its
+    // target is acted on afterwards), as every other refusal is.
+    [Fact]
+    public async Task A_hub_call_refused_for_the_mutation_budget_is_marked_as_a_refusal()
+    {
+        var rig = await HubAsync();
+        await using var owned = rig.Db;
+        var user = Kit.NewUser();
+        await rig.GrantAsync("create_vm", user.UserId);
+        var (dispatcher, handler) = rig.Dispatcher(user, Guid.NewGuid());
+        dispatcher.MutationBudget = 0;
+
+        var output = await dispatcher.DispatchAsync("mcp_call", Call("create_vm"), default);
+
+        Assert.False(output.Success);
+        Assert.True(output.GateRefused);
+        Assert.Null(output.Approval);
+        Assert.Equal(0, handler.Calls);
     }
 
     // ── a decision that lands after the expiry does not stand ──────────────

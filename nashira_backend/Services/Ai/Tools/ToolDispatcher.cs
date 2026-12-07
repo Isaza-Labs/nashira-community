@@ -176,12 +176,13 @@ public sealed class ToolDispatcher
         // whatever the call would reach, before anything is resolved.
         if (RepeatsAPropertyName(args))
         {
-            // On the record all the same when it would have reached a hub connection (the gate refuses
-            // arguments with no canonical form); the answer does not depend on it.
+            // On the record as refused when it would have reached a hub connection (not evaluated: the
+            // gate could only see a collapsed copy of these arguments); the answer does not depend on it.
             var (repeatedVisible, repeatedHidden) = await HubTargetAsync(toolName, args, ct);
-            if ((repeatedVisible ?? repeatedHidden) is { } target) await _gate!.EvaluateAsync(target, ToolCallSurface.Chat, ct);
+            if ((repeatedVisible ?? repeatedHidden) is { } target)
+                await _gate!.RecordRefusalAsync(target, ToolCallSurface.Chat, ToolCallRefusal.ScreenRefused, ct);
             _trace.Event(TraceEvent.CategoryTool, $"tool.{toolName}", new { tool = toolName, gate = "arguments" }, error: "duplicate property");
-            return ToolCallOutput.Error(DuplicatePropertyMessage);
+            return ToolCallOutput.RefusedWith(DuplicatePropertyMessage);
         }
 
         var (visible, hidden) = await HubTargetAsync(toolName, args, ct);
@@ -301,7 +302,7 @@ public sealed class ToolDispatcher
         if (gate.ApprovalPossible)
         {
             if (_mutationsUsed >= MutationBudget)
-                return ToolCallOutput.Error(
+                return ToolCallOutput.RefusedWith(
                     $"mutation budget exceeded ({_mutationsUsed}/{MutationBudget}). Summarize what changed and ask the user to re-authorize before more mutations this turn.");
             // Every gate passed and the tier needs this exact call approved: run only on a consumed
             // approval; otherwise the user is asked (a new pending approval) and nothing runs.
@@ -361,22 +362,25 @@ public sealed class ToolDispatcher
 
     internal const string DuplicatePropertyMessage = "the arguments repeat a property name";
 
-    // The canonical form's own rule: a member name may appear once per object (escaped spellings included).
-    private static bool RepeatsAPropertyName(JsonElement args)
+    // A member name appearing twice in one object, at any depth (names compared as decoded, so escaped
+    // spellings count). Its own scan, not the canonical form's: the canonical form stops at its first
+    // problem (an oversized key, an unpaired surrogate), which can come before the repeat. Other
+    // unreadable arguments are left to the handler and, for a hub call, to the gate.
+    private static bool RepeatsAPropertyName(JsonElement e)
     {
-        try
+        switch (e.ValueKind)
         {
-            CanonicalJson.Canonicalize(args);
-            return false;
-        }
-        catch (CanonicalJsonException ex) when (ex.Message == CanonicalJson.DuplicateMemberMessage)
-        {
-            return true;
-        }
-        catch (CanonicalJsonException)
-        {
-            // Other limits are the handler's (and, for a hub call, the gate's) to answer.
-            return false;
+            case JsonValueKind.Object:
+                var names = new HashSet<string>(StringComparer.Ordinal);
+                foreach (var p in e.EnumerateObject())
+                    if (!names.Add(p.Name) || RepeatsAPropertyName(p.Value)) return true;
+                return false;
+            case JsonValueKind.Array:
+                foreach (var v in e.EnumerateArray())
+                    if (RepeatsAPropertyName(v)) return true;
+                return false;
+            default:
+                return false;
         }
     }
 
@@ -386,8 +390,9 @@ public sealed class ToolDispatcher
     private static JsonElement AsUnresolved(string toolName, JsonElement args)
     {
         if (toolName != "execute_operation" || args.ValueKind != JsonValueKind.Object) return args;
-        var kept = args.EnumerateObject().Where(p => p.Name is not ("operation_id" or "source"))
-            .ToDictionary(p => p.Name, p => p.Value);
+        var kept = new Dictionary<string, JsonElement>(StringComparer.Ordinal);
+        foreach (var p in args.EnumerateObject())
+            if (p.Name is not ("operation_id" or "source")) kept[p.Name] = p.Value;
         return JsonSerializer.SerializeToElement(kept);
     }
 
@@ -530,6 +535,15 @@ public sealed class ToolCallOutput
             approval_id = ticket.ApprovalId,
         }),
         Approval = ticket,
+    };
+
+    /// <summary>A refusal in the shape of an ordinary error, marked as a refusal (nothing about the target is acted on).</summary>
+    public static ToolCallOutput RefusedWith(string message) => new()
+    {
+        Success = false,
+        GateRefused = true,
+        ErrorMessage = message,
+        Result = JsonSerializer.SerializeToElement(new { error = message }),
     };
 
     public static ToolCallOutput Refused(string code, string message) => new()

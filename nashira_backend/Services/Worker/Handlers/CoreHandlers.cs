@@ -421,7 +421,7 @@ public sealed class RestCallSnippetHandler : ISnippetHandler
             {
                 hub.Set = true;
                 var gate = await _gate.EvaluateAsync(hubCall, ToolCallSurface.Workflow, ct);
-                if (gate.RefusalCode == ToolCallRefusal.NotFound)
+                if (gate.RefusalCode == ToolCallRefusal.NotFound || await _gate.IsHiddenAsync(hubCall, ct))
                 {
                     // Someone else's owner-only integration answers exactly as an operation that does not exist.
                     var missing = RestOperationExecutor.OperationNotFound(operationId, source);
@@ -686,8 +686,9 @@ public sealed class McpCallSnippetHandler : ISnippetHandler
         {
             hub.Set = true;
             var gate = await _gate.EvaluateAsync(hubCall, ToolCallSurface.Workflow, ct);
-            // Someone else's owner-only server answers exactly as one that does not exist.
-            if (gate.RefusalCode == ToolCallRefusal.NotFound)
+            // Someone else's owner-only server answers exactly as one that does not exist, whatever the
+            // gate refused first (a viewer's role, say).
+            if (gate.RefusalCode == ToolCallRefusal.NotFound || await _gate.IsHiddenAsync(hubCall, ct))
                 return SnippetResult.Fail(UnknownServer, "not_found");
             if (!gate.Allowed) return SnippetResult.Fail(gate.Message, gate.RefusalCode, retryable: false);
             // Runs exactly the canonical arguments the gate checked.

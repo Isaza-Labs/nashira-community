@@ -93,6 +93,9 @@ public interface IToolCallGate
     /// </summary>
     Task<ScreenedResult> ScreenResultAsync(HubToolCall call, JsonElement result, CancellationToken ct);
 
+    /// <summary>Records a refusal decided before evaluation (arguments that cannot be read): outcome refused, with the code.</summary>
+    Task RecordRefusalAsync(HubToolCall call, string surface, string code, CancellationToken ct);
+
     /// <summary>
     /// For a call that passed every gate and needs an approval: consume an offered approval that
     /// matches this exact call, or mint a new pending one for it. Nothing else authorizes it.
@@ -249,6 +252,9 @@ public sealed class ToolCallGate : IToolCallGate
     }
 
     // ── evaluation ─────────────────────────────────────────────────────────
+
+    public async Task RecordRefusalAsync(HubToolCall call, string surface, string code, CancellationToken ct) =>
+        await RefuseAsync(call, surface, code, null, null, null, ct);
 
     public async Task<ScreenedResult> ScreenResultAsync(HubToolCall call, JsonElement result, CancellationToken ct)
     {

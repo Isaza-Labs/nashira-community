@@ -2,6 +2,7 @@ using System.Text.Json;
 using Microsoft.EntityFrameworkCore;
 using nashira_backend.Data.Db;
 using nashira_backend.Services.Identity;
+using nashira_backend.Services.Ai.Enforcement;
 
 namespace nashira_backend.Services.Ai.Tools.Handlers;
 
@@ -43,7 +44,7 @@ public sealed class ListMcpToolsHandler : IToolHandler
             ? Math.Clamp(lv, 1, 200) : 50;
 
         var servers = await _db.McpServers.AsNoTracking()
-            .Where(s => s.IsActive && s.Enabled)
+            .Where(s => s.IsActive && s.Enabled).VisibleTo(_user)
             .ToDictionaryAsync(s => s.McpServerId, s => s.Name, ct);
         if (servers.Count == 0)
             return JsonSerializer.SerializeToElement(new { tools = Array.Empty<object>(), count = 0 });

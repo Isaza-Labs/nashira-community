@@ -235,6 +235,9 @@ public sealed class CallApprovalService
         return true;
     }
 
+    private Task<DateTime> ExpiresAtAsync(Guid approvalId, CancellationToken ct) =>
+        _db.CallApprovals.AsNoTracking().Where(a => a.ApprovalId == approvalId).Select(a => a.ExpiresAt).SingleAsync(ct);
+
     // The approval's expiry against the database's clock as of now (within the caller's transaction).
     private async Task<bool> ExpiredByDatabaseClockAsync(Guid approvalId, CancellationToken ct) =>
         await _db.Database.SqlQuery<bool>($"""
@@ -280,7 +283,7 @@ public sealed class CallApprovalService
             consumed = ids.Count == 1;
             // Postgres does not re-check the WHERE clause of a statement that waited on a lock the holder
             // released without changing the row; the database clock is read again now that it holds it.
-            if (consumed && await ExpiredByDatabaseClockAsync(approvalId, ct))
+            if (consumed && (await ExpiresAtAsync(approvalId, ct) <= Now || await ExpiredByDatabaseClockAsync(approvalId, ct)))
             {
                 consumed = false;
                 expiredWhileWaiting = true;
@@ -309,7 +312,9 @@ public sealed class CallApprovalService
         var current = await _db.CallApprovals.AsNoTracking().FirstOrDefaultAsync(a => a.ApprovalId == approvalId, ct);
         // Expiry is checked again now that the statement has returned: time spent waiting on the
         // database must not stretch an approval. Too late means spent and refused.
-        if (expiredWhileWaiting || (consumed && current!.ExpiresAt <= Now))
+        // Expiry was checked by every clock before the spend was committed: a consume is either refused
+        // and unspent, or spent and allowed, never spent and refused.
+        if (expiredWhileWaiting)
         {
             await AuditMismatchAsync(approvalId, "expired", b, ct);
             return false;

@@ -131,7 +131,8 @@ public sealed class ToolResourceGuard : IToolResourceGuard
                     var found = new List<Specs.ApiOperation>();
                     if (await Specs.OperationResolution.ResolveAsync(_db, _specs, _user, operationId, null, includeHidden: false, ct) is { } unscoped)
                         found.Add(unscoped);
-                    if (Str(args, "source") is { Length: > 0 } source && _specs.GetByOperationId(operationId, source) is { } scoped)
+                    if (Str(args, "source") is { Length: > 0 } source
+                        && await Specs.OperationResolution.ResolveAsync(_db, _specs, _user, operationId, source, includeHidden: false, ct) is { } scoped)
                         found.Add(scoped);
                     foreach (var op in found.DistinctBy(o => o.Api, StringComparer.OrdinalIgnoreCase))
                     {

@@ -14,6 +14,7 @@ using nashira_backend.Services.Integration;
 using IntegrationEntity = nashira_backend.Data.Models.Integration;
 using Microsoft.AspNetCore.RateLimiting;
 using nashira_backend.Services.Security;
+using nashira_backend.Services.Ai.Enforcement;
 
 namespace nashira_backend.Controllers;
 
@@ -53,7 +54,7 @@ public class IntegrationController : ControllerBase
         string? type = null, int limit = 50, int offset = 0, CancellationToken ct = default)
     {
         (limit, offset) = Pagination.Clamp(limit, offset);
-        var q = IntegrationQuery.FilterByType(_db.Integrations.AsNoTracking().Where(i => i.IsActive), type);
+        var q = IntegrationQuery.FilterByType(_db.Integrations.AsNoTracking().Where(i => i.IsActive).VisibleTo(_user), type);
 
         var total = await q.CountAsync(ct);
         var rows = await q.OrderBy(i => i.Name).Skip(offset).Take(limit).ToListAsync(ct);
@@ -88,7 +89,7 @@ public class IntegrationController : ControllerBase
     [HttpGet("{id:guid}")]
     public async Task<ActionResult<IntegrationResponse>> GetById(Guid id, CancellationToken ct)
     {
-        var row = await Find(id, ct);
+        var row = await FindVisible(id, ct);
         var specs = await _db.AiApiSpecs.CountAsync(s => s.IsActive && s.IntegrationId == id, ct);
         var actions = await _db.IntegrationActions.CountAsync(a => a.IsActive && a.IntegrationId == id, ct);
         var credentials = await CredentialRefsAsync(
@@ -333,6 +334,14 @@ public class IntegrationController : ControllerBase
             .ToListAsync(ct);
         foreach (var action in actions) { action.IsActive = false; action.UpdatedAt = now; }
 
+        // A hub integration's skills go too: they were written for it, and whoever could not see it must
+        // not start reading them now. (A legacy integration's skills stay, loaded for everyone as before.)
+        if (row.Origin == Data.Models.ConnectionOrigin.Hub)
+        {
+            var skills = await _db.AiPromptSkills.Where(x => x.IntegrationId == id && x.IsActive).ToListAsync(ct);
+            foreach (var skill in skills) { skill.IsActive = false; skill.UpdatedAt = now; }
+        }
+
         await _db.SaveChangesAsync(ct);
 
         // A deleted integration's bearer has no reason to stay in memory until it expires.
@@ -375,7 +384,8 @@ public class IntegrationController : ControllerBase
     [SkipAudit] // diagnostic, not a configuration mutation
     public async Task<ActionResult<IntegrationHealthResponse>> Check(Guid id, CancellationToken ct)
     {
-        var row = await Find(id, ct);
+        // Before any request goes out or any status changes.
+        var row = await FindVisible(id, ct);
         var result = await _health.CheckAsync(row, ct);
 
         row.Status = result.Status;
@@ -415,8 +425,11 @@ public class IntegrationController : ControllerBase
     // The skills and specs scoped to this integration, so the integrations screen can
     // show what it owns instead of sending an admin to two other screens to find out.
     [HttpGet("{id:guid}/bundle")]
-    public Task<IntegrationBundleView> GetBundle(Guid id, CancellationToken ct)
-        => _catalog.GetBundleAsync(id, ct);
+    public async Task<IntegrationBundleView> GetBundle(Guid id, CancellationToken ct)
+    {
+        await FindVisible(id, ct);
+        return await _catalog.GetBundleAsync(id, ct);
+    }
 
     // Attach or replace an OpenAPI spec and re-materialise the actions in the same
     // call. Uploading a spec and then forgetting to sync produced an integration whose
@@ -508,6 +521,14 @@ public class IntegrationController : ControllerBase
         {
             throw new ValidationException($"{field} is not valid JSON");
         }
+    }
+
+    // A read: someone else's owner-only hub integration answers exactly as one that does not exist.
+    private async Task<IntegrationEntity> FindVisible(Guid id, CancellationToken ct)
+    {
+        var row = await Find(id, ct);
+        if (row.HiddenFrom(_user)) throw new NotFoundException("integration not found");
+        return row;
     }
 
     private async Task<IntegrationEntity> Find(Guid id, CancellationToken ct)

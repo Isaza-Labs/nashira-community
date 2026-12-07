@@ -52,13 +52,16 @@ public class ScopedSkillCatalogTests
         Assert.False(only.AlwaysLoaded);
     }
 
-    // A skill whose integration is gone must not vanish with it: it goes back to
-    // being global, which is what it was before scoping existed.
+    // A skill whose integration was deleted must not vanish with it: it goes back to
+    // being global, which is what it was before scoping existed. (Deleting marks the
+    // row inactive; a hub integration's skills are the exception, see below.)
     [Fact]
-    public async Task A_skill_whose_integration_is_missing_is_always_loaded()
+    public async Task A_skill_whose_integration_was_deleted_is_always_loaded()
     {
         await using var db = NewDb();
-        db.AiPromptSkills.Add(new AiPromptSkill { AiPromptSkillId = Guid.NewGuid(), Name = "orphan", Content = "x", IntegrationId = Guid.NewGuid(), IsActive = true });
+        var deleted = Guid.NewGuid();
+        db.Integrations.Add(new Integration { IntegrationId = deleted, Name = "Gone", Slug = "gone", Type = "http", IsActive = false });
+        db.AiPromptSkills.Add(new AiPromptSkill { AiPromptSkillId = Guid.NewGuid(), Name = "orphan", Content = "x", IntegrationId = deleted, IsActive = true });
         await db.SaveChangesAsync();
 
         var skills = await new ScopedSkillCatalog(db, new EmptySpecIndex()).ListAsync(CancellationToken.None);
@@ -67,6 +70,28 @@ public class ScopedSkillCatalogTests
         var prompt = ScopedSkillCatalog.ComposePrompt("base", skills, new HashSet<Guid>());
         Assert.Contains("x", prompt);
         Assert.DoesNotContain("## Integration skills", prompt); // nothing to index
+    }
+
+    // A skill whose integration row is not there at all cannot be attributed to anyone (it could have
+    // been someone's own), so it loads for no one; nor does a deleted hub integration's skill.
+    [Fact]
+    public async Task A_skill_whose_integration_row_is_gone_or_a_deleted_hub_one_is_not_loaded()
+    {
+        await using var db = NewDb();
+        var hub = Guid.NewGuid();
+        db.Integrations.Add(new Integration
+        {
+            IntegrationId = hub, Name = "Hub", Slug = "hub", Type = "http", IsActive = false,
+            Origin = ConnectionOrigin.Hub, Visibility = ConnectionVisibility.Shared,
+        });
+        db.AiPromptSkills.AddRange(
+            new AiPromptSkill { AiPromptSkillId = Guid.NewGuid(), Name = "unattributed", Content = "x", IntegrationId = Guid.NewGuid(), IsActive = true },
+            new AiPromptSkill { AiPromptSkillId = Guid.NewGuid(), Name = "hub-deleted", Content = "y", IntegrationId = hub, IsActive = true });
+        await db.SaveChangesAsync();
+
+        // A caller who could see the hub integration (it is shared): only its deletion keeps its skill out.
+        var caller = new nashira_backend.Tests.Security.Integrations.EnforcementTestKit.User(Guid.NewGuid());
+        Assert.Empty(await new ScopedSkillCatalog(db, new EmptySpecIndex(), caller).ListAsync(CancellationToken.None));
     }
 
     [Fact]

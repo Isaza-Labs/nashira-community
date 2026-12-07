@@ -16,6 +16,11 @@ namespace nashira_backend.Services.Ai.Specs;
 /// how the rows were stored. A hub spec the caller may not see is as absent: it never shadows a spec
 /// they can see, and it is returned only when <c>includeHidden</c> is set and nothing visible defines
 /// the id (the gate's case: it records the refusal and answers as for a missing operation).
+///
+/// The index can be stale; the database decides. A spec whose row is gone or inactive, or whose
+/// integration row is gone or inactive, is absent for everyone, whatever the index still holds. API
+/// names are compared exactly (ordinal) here and in every set below: two specs whose names differ only
+/// by case are two APIs, ordered deterministically.
 /// </summary>
 public static class OperationResolution
 {
@@ -40,30 +45,52 @@ public static class OperationResolution
             .OrderBy(o => o.Api, StringComparer.Ordinal)
             .ToList();
         if (candidates.Count == 0) return null;
-        var hidden = await HiddenApisAsync(db, user, candidates.Select(c => c.Api).Distinct().ToList(), ct);
-        return candidates.FirstOrDefault(c => !hidden.Contains(c.Api)) ?? (includeHidden ? candidates[0] : null);
+        var (absent, hidden) = await ClassifyAsync(db, user, candidates.Select(c => c.Api).Distinct(StringComparer.Ordinal).ToList(), ct);
+        var present = candidates.Where(c => !absent.Contains(c.Api)).ToList();
+        return present.FirstOrDefault(c => !hidden.Contains(c.Api)) ?? (includeHidden ? present.FirstOrDefault() : null);
     }
 
     /// <summary>
-    /// The APIs among these whose spec belongs to a hub integration the caller may not see. Legacy and
-    /// unbound specs are seen as before. No caller sees no hub integration.
+    /// The APIs among these that the caller must not be shown: absent ones (no active spec row, or an
+    /// integration row gone or inactive) and hidden ones (a hub integration the caller may not see).
+    /// Legacy and unbound active specs are seen as before. No caller sees no hub integration.
     /// </summary>
     public static async Task<HashSet<string>> HiddenApisAsync(AppDbContext db, ICurrentUser? user, IReadOnlyCollection<string> apis,
         CancellationToken ct)
     {
-        var hidden = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        if (apis.Count == 0) return hidden;
-        var rows = await db.AiApiSpecs.AsNoTracking()
-            .Where(s => apis.Contains(s.Api) && s.IsActive && s.IntegrationId != null)
-            .Join(db.Integrations.AsNoTracking(), s => s.IntegrationId!.Value, i => i.IntegrationId,
-                (s, i) => new { s.Api, i.Origin, i.OwnerUserId, i.Visibility })
+        var (absent, hidden) = await ClassifyAsync(db, user, apis, ct);
+        absent.UnionWith(hidden);
+        return absent;
+    }
+
+    private static async Task<(HashSet<string> Absent, HashSet<string> Hidden)> ClassifyAsync(AppDbContext db, ICurrentUser? user,
+        IReadOnlyCollection<string> apis, CancellationToken ct)
+    {
+        var absent = new HashSet<string>(apis, StringComparer.Ordinal);
+        var hidden = new HashSet<string>(StringComparer.Ordinal);
+        if (apis.Count == 0) return (absent, hidden);
+        var specs = await db.AiApiSpecs.AsNoTracking()
+            .Where(s => apis.Contains(s.Api) && s.IsActive)
+            .Select(s => new { s.Api, s.IntegrationId })
             .ToListAsync(ct);
-        foreach (var r in rows)
+        var ids = specs.Where(s => s.IntegrationId != null).Select(s => s.IntegrationId!.Value).Distinct().ToList();
+        var integrations = await db.Integrations.AsNoTracking()
+            .Where(i => ids.Contains(i.IntegrationId))
+            .Select(i => new { i.IntegrationId, i.IsActive, i.Origin, i.OwnerUserId, i.Visibility })
+            .ToDictionaryAsync(i => i.IntegrationId, ct);
+        foreach (var s in specs)
         {
-            if (r.Origin != ConnectionOrigin.Hub) continue;
-            var connection = new ConnectionRef(ConnectionKind.Api, Guid.Empty, string.Empty, r.OwnerUserId, r.Visibility, string.Empty, r.Origin, true);
-            if (user is null || !ConnectionAccess.CanSee(connection, user)) hidden.Add(r.Api);
+            // Only an exact name is this API.
+            if (!absent.Contains(s.Api)) continue;
+            if (s.IntegrationId is { } id)
+            {
+                // Its integration is gone or inactive: the spec is gone with it, for everyone.
+                if (!integrations.TryGetValue(id, out var i) || !i.IsActive) continue;
+                var connection = new ConnectionRef(ConnectionKind.Api, id, string.Empty, i.OwnerUserId, i.Visibility, string.Empty, i.Origin, true);
+                if (i.Origin == ConnectionOrigin.Hub && (user is null || !ConnectionAccess.CanSee(connection, user))) hidden.Add(s.Api);
+            }
+            absent.Remove(s.Api);
         }
-        return hidden;
+        return (absent, hidden);
     }
 }

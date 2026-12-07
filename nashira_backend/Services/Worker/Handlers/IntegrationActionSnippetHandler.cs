@@ -103,8 +103,9 @@ public sealed class IntegrationActionSnippetHandler : ISnippetHandler
             {
                 hub.Set = true;
                 var gate = await _gate.EvaluateAsync(hubCall, ToolCallSurface.Workflow, ct);
-                // Someone else's owner-only integration answers exactly as one that does not exist.
-                if (gate.RefusalCode == ToolCallRefusal.NotFound)
+                // Someone else's owner-only integration answers exactly as one that does not exist, whatever
+                // the gate refused first (a viewer's role, say).
+                if (gate.RefusalCode == ToolCallRefusal.NotFound || await _gate.IsHiddenAsync(hubCall, ct))
                     return SnippetResult.Fail($"no integration with the slug or name '{integrationRef}'", "not_found");
                 if (!gate.Allowed) return SnippetResult.Fail(gate.Message, gate.RefusalCode, retryable: false);
                 canonicalArgs = gate.CanonicalArgs;

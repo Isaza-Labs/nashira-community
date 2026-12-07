@@ -3,6 +3,7 @@ using Microsoft.EntityFrameworkCore;
 using nashira_backend.Data.Db;
 using nashira_backend.Services.Identity;
 using nashira_backend.Services.Integration;
+using nashira_backend.Services.Ai.Enforcement;
 
 namespace nashira_backend.Services.Ai.Tools.Handlers;
 
@@ -46,7 +47,7 @@ public sealed class ListIntegrationsHandler : IToolHandler
         var limit = args.TryGetProperty("limit", out var l) && l.TryGetInt32(out var lv)
             ? Math.Clamp(lv, 1, 100) : 25;
 
-        var q = _db.Integrations.AsNoTracking().Where(i => i.IsActive);
+        var q = _db.Integrations.AsNoTracking().Where(i => i.IsActive).VisibleTo(_user);
         q = IntegrationQuery.FilterByName(q, name);
         q = IntegrationQuery.FilterByType(q, type);
 
@@ -69,9 +70,9 @@ public sealed class ListIntegrationsHandler : IToolHandler
             // total would tell the model there are exactly 50 in a payload that also
             // instructs it to treat the list as authoritative — a truncated list
             // presented as complete is the precise failure this hint exists to prevent.
-            var total = await _db.Integrations.CountAsync(i => i.IsActive, ct);
+            var total = await _db.Integrations.Where(i => i.IsActive).VisibleTo(_user).CountAsync(ct);
             var names = await _db.Integrations.AsNoTracking()
-                .Where(i => i.IsActive).OrderBy(i => i.Name)
+                .Where(i => i.IsActive).VisibleTo(_user).OrderBy(i => i.Name)
                 .Select(i => i.Name).Take(NameCap).ToListAsync(ct);
 
             return JsonSerializer.SerializeToElement(new

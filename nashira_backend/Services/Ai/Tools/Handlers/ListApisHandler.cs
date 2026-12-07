@@ -11,8 +11,12 @@ public sealed class ListApisHandler : IToolHandler
     private readonly IApiSpecIndex _index;
     private readonly ICurrentUser _user;
 
-    public ListApisHandler(IApiSpecIndex index, ICurrentUser user)
+    // Which specs the caller may not be shown (a hidden hub spec, or one gone from the database).
+    private readonly Data.Db.AppDbContext _db;
+
+    public ListApisHandler(IApiSpecIndex index, ICurrentUser user, Data.Db.AppDbContext db)
     {
+        _db = db;
         _index = index;
         _user = user;
     }
@@ -30,7 +34,9 @@ public sealed class ListApisHandler : IToolHandler
     public async Task<JsonElement> ExecuteAsync(JsonElement args, CancellationToken ct)
     {
         await _index.EnsureLoadedAsync(ct);
-        var grouped = _index.All()
+        var all = _index.All();
+        var notShown = await Specs.OperationResolution.HiddenApisAsync(_db, _user, all.Select(o => o.Api).Distinct(StringComparer.Ordinal).ToList(), ct);
+        var grouped = all.Where(o => !notShown.Contains(o.Api))
             .GroupBy(o => o.Api, StringComparer.OrdinalIgnoreCase)
             .Select(g => new
             {

@@ -10,6 +10,7 @@ using nashira_backend.Services.Identity;
 using ActionEntity = nashira_backend.Data.Models.IntegrationAction;
 using Microsoft.AspNetCore.RateLimiting;
 using nashira_backend.Services.Security;
+using nashira_backend.Services.Ai.Enforcement;
 
 namespace nashira_backend.Controllers;
 
@@ -73,6 +74,7 @@ public class IntegrationActionController : ControllerBase
     public async Task<ActionResult<IntegrationActionDetailResponse>> GetById(
         Guid integrationId, Guid id, CancellationToken ct)
     {
+        await EnsureIntegrationAsync(integrationId, ct);
         var row = await Find(integrationId, id, ct);
         return new IntegrationActionDetailResponse
         {
@@ -117,7 +119,8 @@ public class IntegrationActionController : ControllerBase
 
     private async Task EnsureIntegrationAsync(Guid integrationId, CancellationToken ct)
     {
-        if (!await _db.Integrations.AnyAsync(i => i.IntegrationId == integrationId && i.IsActive, ct))
+        // Someone else's owner-only hub integration answers exactly as one that does not exist.
+        if (!await _db.Integrations.Where(i => i.IntegrationId == integrationId && i.IsActive).VisibleTo(_user).AnyAsync(ct))
             throw new NotFoundException("integration not found");
     }
 

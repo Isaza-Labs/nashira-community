@@ -20,6 +20,7 @@ using nashira_backend.Services.Ai.Permissions;
 using nashira_backend.Services.Ai.RestExecutor;
 using nashira_backend.Services.Ai.SelfCorrection;
 using nashira_backend.Services.Ai.Specs;
+using nashira_backend.Services.Ai.Skills;
 using nashira_backend.Services.Ai.Tools;
 using nashira_backend.Services.Ai.Tools.Handlers;
 using nashira_backend.Services.Audit;
@@ -270,7 +271,7 @@ public class HiddenTargetSharedIdTests
     {
         var guard = new ToolResourceGuard(db, user, index, new PermissionClassifier(NullLogger<PermissionClassifier>.Instance),
             NullLogger<ToolResourceGuard>.Instance);
-        var autonomy = new ToolAutonomyResolver(db, index, NullLogger<ToolAutonomyResolver>.Instance);
+        var autonomy = new ToolAutonomyResolver(db, index, NullLogger<ToolAutonomyResolver>.Instance, user);
         var gate = new ToolCallGate(db, user, new PermissionClassifier(NullLogger<PermissionClassifier>.Instance), guard,
             Kit.Audit(db, user), index, NullLogger<ToolCallGate>.Instance,
             new CallApprovalService(db, user, Kit.Audit(db, user), TimeProvider.System));
@@ -316,10 +317,6 @@ public class HiddenTargetSharedIdTests
             hiddenId = hub.IntegrationId;
             if (hiddenFirst)
                 await SpecAsync(kit.Db, HiddenApi, Yaml(HiddenApi, "get_status"), HiddenUrl, hub.IntegrationId);
-        }
-        if (!remote && (present || denyPublic || !present))
-        {
-            // The public read is added when the case is a shared id (denyPublic or hiddenFirst is meaningful).
         }
         await host.Index.ReloadAsync();
         var winner = host.Index.GetByOperationId("get_status")?.Api;
@@ -389,15 +386,18 @@ public class HiddenTargetSharedIdTests
 
     private static void SameStream(TurnObs absent, TurnObs present, string label)
     {
-        Note($"{label} absent status={absent.Status} http={absent.Http} refusals={absent.Refusals} confirm={absent.Stream.Contains("confirmation_required")} " +
+        Note($"{label} absent status={absent.Status} http={absent.Http} urls={absent.Urls} refusals={absent.Refusals} confirm={absent.Stream.Contains("confirmation_required")} " +
              $"start={absent.Stream.Contains("tool_start")} denied={absent.Stream.Contains("permission denied")} notfound={absent.Stream.Contains("not found")}");
-        Note($"{label} present status={present.Status} http={present.Http} refusals={present.Refusals} winner={present.Winner} " +
+        Note($"{label} present status={present.Status} http={present.Http} urls={present.Urls} refusals={present.Refusals} winner={present.Winner} " +
              $"confirm={present.Stream.Contains("confirmation_required")} start={present.Stream.Contains("tool_start")} " +
              $"denied={present.Stream.Contains("permission denied")} notfound={present.Stream.Contains("not found")} " +
              $"canary={present.Stream.Contains(CanaryName)} hiddenApi={present.Stream.Contains(HiddenApi)} hiddenUrl={present.Stream.Contains(HiddenUrl)}");
         Assert.Equal(Normalized(absent.Stream), Normalized(present.Stream));
         Assert.Equal(Normalized(absent.Tools), Normalized(present.Tools));
         Assert.Equal(absent.Status, present.Status);
+        Assert.Equal(absent.Http, present.Http);
+        Assert.Equal(absent.Urls, present.Urls);
+        Assert.DoesNotContain(HiddenUrl, present.Urls);
         Assert.DoesNotContain(CanaryName, present.Stream);
         Assert.DoesNotContain(HiddenApi, present.Stream);
         Assert.DoesNotContain(HiddenUrl, present.Stream);
@@ -455,6 +455,7 @@ public class HiddenTargetSharedIdTests
     [InlineData(true, true, false)]
     [InlineData(true, true, true)]
     [InlineData(false, true, true)]
+    [InlineData(false, true, false)]
     public async Task Shared_id_stream_matches_when_the_hidden_spec_is_absent(bool hiddenFirst, bool nameApproved, bool denyPublic)
     {
         var absent = await SharedChatAsync("operator", nameApproved, hiddenPresent: false, hiddenFirst, denyPublic);
@@ -462,11 +463,13 @@ public class HiddenTargetSharedIdTests
         SameStream(absent, present, $"shared firstHidden={hiddenFirst} approved={nameApproved} denyPublic={denyPublic}");
     }
 
-    [Fact]
-    public async Task Viewer_shared_id_stream_matches_when_the_hidden_spec_is_absent()
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task Viewer_shared_id_stream_matches_when_the_hidden_spec_is_absent(bool hiddenFirst)
     {
-        var absent = await SharedChatAsync("viewer", false, hiddenPresent: false, hiddenFirst: true, denyPublic: false);
-        var present = await SharedChatAsync("viewer", false, hiddenPresent: true, hiddenFirst: true, denyPublic: false);
+        var absent = await SharedChatAsync("viewer", false, hiddenPresent: false, hiddenFirst, denyPublic: false);
+        var present = await SharedChatAsync("viewer", false, hiddenPresent: true, hiddenFirst, denyPublic: false);
         SameStream(absent, present, "shared viewer");
     }
 
@@ -550,6 +553,7 @@ public class HiddenTargetSharedIdTests
              $"sourceAbsent={sourcedAbsent.Error} sourcePresent={sourcedPresent.Error} httpA={absentHttp.Urls.Count} httpP={presentHttp.Urls.Count} urlsP={string.Join(",", presentHttp.Urls)}");
         SameStep(noSourceAbsent, noSourcePresent, 0, 0, "workflow nosource");
         SameStep(sourcedAbsent, sourcedPresent, 0, 0, "workflow source");
+        Assert.Equal(absentHttp.Urls, presentHttp.Urls);
         Assert.DoesNotContain(HiddenUrl, string.Join(",", presentHttp.Urls));
     }
 
@@ -701,9 +705,6 @@ public class HiddenTargetSharedIdTests
         Assert.Equal("mcp server not found", missingRow.Message);
         Assert.Equal(missingRow.Message, hiddenRow.Message);
 
-        await SpecAsync(db, HiddenApi, Yaml(HiddenApi, "get_status"), HiddenUrl, null);
-        // Spec was written on `db`, which is a different in-memory name from the index host.
-        // Search the index that can see this database: rebuild against db's name.
     }
 
     [Fact]
@@ -919,6 +920,7 @@ public class HiddenTargetSharedIdTests
         Note($"source deny code={refused.ErrorCode} err={refused.Error} seen={executor.Seen.Count}");
         // The gate answers with fixed text; the deny key is not repeated to the caller.
         Assert.Equal(ToolCallRefusal.ResourceDenied, refused.ErrorCode);
+        Assert.Contains("You may not use this connection.", refused.Error);
         Assert.DoesNotContain("api:api-b", refused.Error);
         Assert.Single(executor.Seen);
     }
@@ -1072,4 +1074,366 @@ public class HiddenTargetSharedIdTests
         Assert.Equal(1, missing);
         Assert.False(outcome.Authorized);
     }
+    private const string ZebraApi = "zebra-api";
+    private const string ZebraUrl = "https://zebra.example.test";
+    private const string AaaUrl = "https://aaa.example.test";
+
+    private static async Task<(SnippetResult Step, List<string> Urls)> ReadAsync(
+        AppDbContext db, YamlSpecIndex index, ICurrentUser user, string? source = null)
+    {
+        var http = new CapturingHttp();
+        object input = source is null
+            ? new { operation_id = "get_status" }
+            : (object)new { operation_id = "get_status", source };
+        var step = await Rest(db, user, index, http).ExecuteAsync(Step("rest_call", input), default);
+        return (step, http.Urls);
+    }
+
+    private static void MatchPublic(
+        (SnippetResult Step, List<string> Urls) baseline,
+        (SnippetResult Step, List<string> Urls) present,
+        string label)
+    {
+        Note($"{label} base ok={baseline.Step.Success} code={baseline.Step.ErrorCode} err={baseline.Step.Error} urls={string.Join(",", baseline.Urls)}");
+        Note($"{label} present ok={present.Step.Success} code={present.Step.ErrorCode} err={present.Step.Error} urls={string.Join(",", present.Urls)} " +
+             $"namesHidden={present.Step.Error.Contains(HiddenApi) || present.Step.Error.Contains(CanaryName) || string.Join(",", present.Urls).Contains(HiddenUrl)}");
+        Assert.Equal(baseline.Step.Success, present.Step.Success);
+        Assert.Equal(baseline.Step.Error, present.Step.Error);
+        Assert.Equal(baseline.Step.ErrorCode, present.Step.ErrorCode);
+        Assert.Equal(baseline.Urls, present.Urls);
+        Assert.DoesNotContain(HiddenUrl, string.Join(",", present.Urls));
+        Assert.DoesNotContain(CanaryName, present.Step.Error);
+    }
+
+    [Fact]
+    public async Task Three_specs_sharing_an_id_keep_the_visible_call()
+    {
+        var user = Kit.NewUser();
+        async Task<(SnippetResult Step, List<string> Urls, string? Winner)> Run(bool hidden)
+        {
+            var world = await WorldAsync(hidden, hiddenFirst: true, withPublic: true);
+            await using var db = world.Db;
+            await using var host = world.Host;
+            await SpecAsync(db, ZebraApi, Yaml(ZebraApi, "get_status"), ZebraUrl, null);
+            await world.Index.ReloadAsync();
+            var read = await ReadAsync(db, world.Index, user);
+            return (read.Step, read.Urls, world.Index.GetByOperationId("get_status")?.Api);
+        }
+
+        var absent = await Run(false);
+        var present = await Run(true);
+        Note($"three winnerAbsent={absent.Winner} winnerPresent={present.Winner}");
+        MatchPublic((absent.Step, absent.Urls), (present.Step, present.Urls), "three");
+        Assert.True(present.Step.Success);
+        Assert.Contains(PublicUrl, string.Join(",", present.Urls));
+    }
+
+    [Fact]
+    public async Task An_owner_only_spec_shared_later_leaves_the_first_call_unchanged()
+    {
+        var user = Kit.NewUser();
+        var baseline = await WorldAsync(false, true, withPublic: true);
+        await using var bdb = baseline.Db;
+        await using var bhost = baseline.Host;
+        var baseRead = await ReadAsync(baseline.Db, baseline.Index, user);
+
+        var present = await WorldAsync(true, hiddenFirst: true, withPublic: true);
+        await using var pdb = present.Db;
+        await using var phost = present.Host;
+        var ownerOnly = await ReadAsync(present.Db, present.Index, user);
+        var hub = await present.Db.Integrations.SingleAsync();
+        hub.Visibility = ConnectionVisibility.Shared;
+        await present.Db.SaveChangesAsync();
+        var shared = await ReadAsync(present.Db, present.Index, user);
+        Note($"share-later ownerOnly ok={ownerOnly.Step.Success} urls={string.Join(",", ownerOnly.Urls)} " +
+             $"afterShare ok={shared.Step.Success} urls={string.Join(",", shared.Urls)} err={shared.Step.Error}");
+        MatchPublic(baseRead, ownerOnly, "share-later owner-only");
+        // Once the spec is shared it is a visible candidate. Its API name sorts first, so the
+        // unscoped call may move to it. That is recorded above and is not a hidden-target leak.
+    }
+
+    [Fact]
+    public async Task A_deactivated_spec_left_loaded_matches_the_public_call()
+    {
+        var user = Kit.NewUser();
+        var baseline = await WorldAsync(false, true, withPublic: true);
+        await using var bdb = baseline.Db;
+        await using var bhost = baseline.Host;
+        var baseRead = await ReadAsync(baseline.Db, baseline.Index, user);
+
+        var present = await WorldAsync(true, hiddenFirst: true, withPublic: true);
+        await using var pdb = present.Db;
+        await using var phost = present.Host;
+        var spec = await present.Db.AiApiSpecs.SingleAsync(s => s.Api == HiddenApi);
+        spec.IsActive = false;
+        await present.Db.SaveChangesAsync();
+        var stale = await ReadAsync(present.Db, present.Index, user);
+        Note($"deactivated stale indexWinner={present.Index.GetByOperationId("get_status")?.Api} ok={stale.Step.Success} err={stale.Step.Error} urls={string.Join(",", stale.Urls)}");
+        MatchPublic(baseRead, stale, "deactivated stale");
+    }
+
+    [Fact]
+    public async Task A_deactivated_spec_dropped_on_reload_matches_the_public_call()
+    {
+        var user = Kit.NewUser();
+        var baseline = await WorldAsync(false, true, withPublic: true);
+        await using var bdb = baseline.Db;
+        await using var bhost = baseline.Host;
+        var baseRead = await ReadAsync(baseline.Db, baseline.Index, user);
+
+        var present = await WorldAsync(true, hiddenFirst: true, withPublic: true);
+        await using var pdb = present.Db;
+        await using var phost = present.Host;
+        var spec = await present.Db.AiApiSpecs.SingleAsync(s => s.Api == HiddenApi);
+        spec.IsActive = false;
+        await present.Db.SaveChangesAsync();
+        await present.Index.ReloadAsync();
+        var reloaded = await ReadAsync(present.Db, present.Index, user);
+        Note($"deactivated reload indexWinner={present.Index.GetByOperationId("get_status")?.Api} ok={reloaded.Step.Success} err={reloaded.Step.Error} urls={string.Join(",", reloaded.Urls)}");
+        MatchPublic(baseRead, reloaded, "deactivated reload");
+    }
+
+    [Fact]
+    public async Task A_removed_row_does_not_run_its_spec()
+    {
+        var user = Kit.NewUser();
+        var baseline = await WorldAsync(false, true, withPublic: true);
+        await using var bdb = baseline.Db;
+        await using var bhost = baseline.Host;
+        var baseRead = await ReadAsync(baseline.Db, baseline.Index, user);
+
+        var present = await WorldAsync(true, hiddenFirst: true, withPublic: true);
+        await using var pdb = present.Db;
+        await using var phost = present.Host;
+        var hub = await present.Db.Integrations.SingleAsync();
+        present.Db.Integrations.Remove(hub);
+        await present.Db.SaveChangesAsync();
+        var gone = await ReadAsync(present.Db, present.Index, user);
+        Note($"removed row indexWinner={present.Index.GetByOperationId("get_status")?.Api} ok={gone.Step.Success} err={gone.Step.Error} urls={string.Join(",", gone.Urls)}");
+        MatchPublic(baseRead, gone, "removed row");
+    }
+
+    [Fact]
+    public async Task A_disabled_row_stays_off_the_public_call()
+    {
+        var user = Kit.NewUser();
+        var baseline = await WorldAsync(false, true, withPublic: true);
+        await using var bdb = baseline.Db;
+        await using var bhost = baseline.Host;
+        var baseRead = await ReadAsync(baseline.Db, baseline.Index, user);
+
+        var present = await WorldAsync(true, hiddenFirst: true, withPublic: true);
+        await using var pdb = present.Db;
+        await using var phost = present.Host;
+        var hub = await present.Db.Integrations.SingleAsync();
+        hub.Enabled = false;
+        await present.Db.SaveChangesAsync();
+        var disabled = await ReadAsync(present.Db, present.Index, user);
+        await present.Index.ReloadAsync();
+        var reloaded = await ReadAsync(present.Db, present.Index, user);
+        Note($"disabled urls={string.Join(",", disabled.Urls)} err={disabled.Step.Error} reload urls={string.Join(",", reloaded.Urls)} err={reloaded.Step.Error}");
+        MatchPublic(baseRead, disabled, "disabled");
+        MatchPublic(baseRead, reloaded, "disabled reload");
+    }
+
+    [Fact]
+    public async Task Apis_that_differ_only_by_case_do_not_hide_the_visible_call()
+    {
+        var user = Kit.NewUser();
+        var name = $"shared-id-caseapi-{Guid.NewGuid()}";
+        await using var absentHost = new IndexHost(name + "-a");
+        await using var absentDb = new AppDbContext(new DbContextOptionsBuilder<AppDbContext>().UseInMemoryDatabase(name + "-a").Options);
+        await SpecAsync(absentDb, "public-api", Yaml("public-api", "get_status"), PublicUrl, null);
+        await absentHost.Index.ReloadAsync();
+        var absent = await ReadAsync(absentDb, absentHost.Index, user);
+
+        var presentName = name + "-p";
+        await using var presentHost = new IndexHost(presentName);
+        await using var presentDb = new AppDbContext(new DbContextOptionsBuilder<AppDbContext>().UseInMemoryDatabase(presentName).Options);
+        await SpecAsync(presentDb, "public-api", Yaml("public-api", "get_status"), PublicUrl, null);
+        var hub = await HubAsync(presentDb, HiddenSlug, CanaryName, Guid.NewGuid());
+        await SpecAsync(presentDb, "Public-Api", Yaml("Public-Api", "get_status"), HiddenUrl, hub.IntegrationId);
+        await presentHost.Index.ReloadAsync();
+        var present = await ReadAsync(presentDb, presentHost.Index, user);
+        Note($"case-api indexWinner={presentHost.Index.GetByOperationId("get_status")?.Api} storedPublic={presentHost.Index.GetByOperationId("get_status", "public-api")?.Api} " +
+             $"storedCase={presentHost.Index.GetByOperationId("get_status", "Public-Api")?.Api}");
+        MatchPublic(absent, present, "case-api");
+        Assert.Contains(PublicUrl, string.Join(",", present.Urls));
+    }
+
+    [Fact]
+    public async Task A_source_that_differs_only_by_case_stays_on_the_visible_spec()
+    {
+        var user = Kit.NewUser();
+        var absent = await WorldAsync(false, true, withPublic: true);
+        var present = await WorldAsync(true, hiddenFirst: true, withPublic: true);
+        await using var adb = absent.Db;
+        await using var ahost = absent.Host;
+        await using var pdb = present.Db;
+        await using var phost = present.Host;
+
+        var pubAbsent = await ReadAsync(absent.Db, absent.Index, user, "Public-Api");
+        var pubPresent = await ReadAsync(present.Db, present.Index, user, "Public-Api");
+        var hidAbsent = await ReadAsync(absent.Db, absent.Index, user, "Hidden-Api");
+        var hidPresent = await ReadAsync(present.Db, present.Index, user, "Hidden-Api");
+        Note($"source Public-Api absent ok={pubAbsent.Step.Success} urls={string.Join(",", pubAbsent.Urls)} present ok={pubPresent.Step.Success} urls={string.Join(",", pubPresent.Urls)} err={pubPresent.Step.Error}");
+        Note($"source Hidden-Api absent ok={hidAbsent.Step.Success} err={hidAbsent.Step.Error} urls={string.Join(",", hidAbsent.Urls)} present ok={hidPresent.Step.Success} err={hidPresent.Step.Error} urls={string.Join(",", hidPresent.Urls)}");
+        MatchPublic(pubAbsent, pubPresent, "source Public-Api");
+        Assert.Contains(PublicUrl, string.Join(",", pubPresent.Urls));
+        Assert.Equal(hidAbsent.Step.Success, hidPresent.Step.Success);
+        Assert.Equal(hidAbsent.Step.Error, hidPresent.Step.Error);
+        Assert.Equal(hidAbsent.Urls, hidPresent.Urls);
+        Assert.Empty(hidPresent.Urls);
+        Assert.DoesNotContain(HiddenUrl, hidPresent.Step.Error);
+        Assert.DoesNotContain(CanaryName, hidPresent.Step.Error);
+    }
+
+    [Fact]
+    public async Task Two_visible_specs_whose_apis_differ_only_by_case_are_recorded()
+    {
+        var user = Kit.NewUser();
+        var name = $"shared-id-twovis-{Guid.NewGuid()}";
+        await using var host = new IndexHost(name);
+        await using var db = new AppDbContext(new DbContextOptionsBuilder<AppDbContext>().UseInMemoryDatabase(name).Options);
+        await SpecAsync(db, "Public-Api", Yaml("Public-Api", "get_status"), AaaUrl, null);
+        await SpecAsync(db, "public-api", Yaml("public-api", "get_status"), PublicUrl, null);
+        await host.Index.ReloadAsync();
+        var unscoped = await ReadAsync(db, host.Index, user);
+        var sourced = await ReadAsync(db, host.Index, user, "public-api");
+        Note($"two-visible index={host.Index.GetByOperationId("get_status")?.Api} unscoped ok={unscoped.Step.Success} urls={string.Join(",", unscoped.Urls)} sourced ok={sourced.Step.Success} urls={string.Join(",", sourced.Urls)}");
+        Assert.True(unscoped.Step.Success);
+        Assert.True(sourced.Step.Success);
+        Assert.NotEmpty(unscoped.Urls);
+        Assert.True(unscoped.Urls[0].StartsWith(AaaUrl) || unscoped.Urls[0].StartsWith(PublicUrl));
+        Assert.True(sourced.Urls[0].StartsWith(AaaUrl) || sourced.Urls[0].StartsWith(PublicUrl));
+    }
+
+    private static async Task<TurnObs> DupChatAsync(bool hidden, bool withPublic)
+    {
+        var caller = new Kit.User(Guid.NewGuid(), "operator");
+        var database = $"shared-id-dup-{Guid.NewGuid()}";
+        await using var host = new IndexHost(database);
+        var http = new CapturingHttp();
+        var arguments = """{"operation_id":"get_status","body":{},"body":{}}""";
+        var script = new ScriptedHttp(ToolRound("execute_operation", arguments), DoneRound, DoneRound);
+        await using var kit = new RunnerTestKit(script, caller: caller, databaseName: database, skillSpecs: host.Index,
+            tools: (user, db) => Wire(user, db, host.Index, http, null, remote: false));
+        if (hidden)
+        {
+            var hub = await HubAsync(kit.Db, HiddenSlug, CanaryName, Guid.NewGuid());
+            await SpecAsync(kit.Db, HiddenApi, Yaml(HiddenApi, "get_status"), HiddenUrl, hub.IntegrationId);
+        }
+        if (withPublic)
+            await SpecAsync(kit.Db, PublicApi, Yaml(PublicApi, "get_status"), PublicUrl, null);
+        await host.Index.ReloadAsync();
+        Exception? boom = null;
+        var raw = "";
+        try
+        {
+            var stream = new MemoryStream();
+            await kit.Runner.RunAsync(new AgentTurnRequest(null, "look", Approvals: ["execute_operation"]),
+                new SseAgentEventSink(stream), default);
+            raw = Encoding.UTF8.GetString(stream.ToArray());
+        }
+        catch (Exception ex) { boom = ex; }
+        Note($"dup hidden={hidden} public={withPublic} boom={boom?.GetType().Name}:{boom?.Message} http={http.Urls.Count} urls={string.Join(",", http.Urls)} " +
+             $"dupMsg={raw.Contains(ToolDispatcher.DuplicatePropertyMessage)} hiddenApi={raw.Contains(HiddenApi)} hiddenUrl={raw.Contains(HiddenUrl)}");
+        return new TurnObs(raw, boom is null ? "ran" : "threw", "", 0, http.Urls.Count, string.Join(",", http.Urls), null);
+    }
+
+    [Fact]
+    public async Task Duplicate_property_arguments_match_a_missing_target()
+    {
+        var loneAbsent = await DupChatAsync(hidden: false, withPublic: false);
+        var lonePresent = await DupChatAsync(hidden: true, withPublic: false);
+        var sharedAbsent = await DupChatAsync(hidden: false, withPublic: true);
+        var sharedPresent = await DupChatAsync(hidden: true, withPublic: true);
+        SameStream(loneAbsent, lonePresent, "dup lone");
+        SameStream(sharedAbsent, sharedPresent, "dup shared");
+        Assert.Contains(ToolDispatcher.DuplicatePropertyMessage, lonePresent.Stream);
+        Assert.Contains(ToolDispatcher.DuplicatePropertyMessage, sharedPresent.Stream);
+        Assert.Equal(0, lonePresent.Http);
+        Assert.Equal(0, sharedPresent.Http);
+    }
+
+    [Fact]
+    public async Task Duplicate_arguments_on_a_remote_call_match_a_missing_server()
+    {
+        var args = """{"server":"srv","tool":"list_vms","arguments":{},"arguments":{}}""";
+        var absent = await ChatAsync("remote_call", args, "operator", nameApproved: true, present: false, denyHidden: false, denyPublic: false, hiddenFirst: true, learnings: null);
+        var present = await ChatAsync("remote_call", args, "operator", nameApproved: true, present: true, denyHidden: false, denyPublic: false, hiddenFirst: true, learnings: null);
+        Note($"remote-dup absentDup={absent.Stream.Contains(ToolDispatcher.DuplicatePropertyMessage)} presentDup={present.Stream.Contains(ToolDispatcher.DuplicatePropertyMessage)}");
+        SameStream(absent, present, "remote-dup");
+        Assert.Contains(ToolDispatcher.DuplicatePropertyMessage, absent.Stream);
+        Assert.Contains(ToolDispatcher.DuplicatePropertyMessage, present.Stream);
+    }
+
+    private static async Task<(string Requests, string Listed)> SkillTurnAsync(string mode)
+    {
+        var caller = new Kit.User(Guid.NewGuid(), "operator");
+        var database = $"shared-id-skill-{mode}-{Guid.NewGuid()}";
+        await using var host = new IndexHost(database);
+        var http = new CapturingHttp();
+        var arguments = """{"operation_id":"get_status"}""";
+        var script = new ScriptedHttp(ToolRound("execute_operation", arguments), DoneRound, DoneRound);
+        await using var kit = new RunnerTestKit(script, caller: caller, databaseName: database, skillSpecs: host.Index,
+            tools: (user, db) => Wire(user, db, host.Index, http, null, remote: false));
+        if (mode != "missing")
+        {
+            var hub = await HubAsync(kit.Db, HiddenSlug, CanaryName, Guid.NewGuid());
+            await SpecAsync(kit.Db, HiddenApi, Yaml(HiddenApi, "get_status"), HiddenUrl, hub.IntegrationId);
+            kit.Db.AiPromptSkills.Add(new AiPromptSkill
+            {
+                AiPromptSkillId = Guid.NewGuid(), Name = "hidden-guide", IntegrationId = hub.IntegrationId, IsActive = true,
+                Content = "# Hidden guide\nSKILL-MARKER-HIDDEN: secret steps",
+            });
+            await kit.Db.SaveChangesAsync();
+            if (mode == "inactive-row")
+            {
+                hub.IsActive = false;
+                await kit.Db.SaveChangesAsync();
+            }
+            else if (mode == "removed-row")
+            {
+                kit.Db.Integrations.Remove(hub);
+                await kit.Db.SaveChangesAsync();
+            }
+        }
+        await host.Index.ReloadAsync();
+        var listed = string.Join(",", (await new ScopedSkillCatalog(kit.Db, host.Index, caller).ListAsync(default)).Select(s => s.Name));
+        Exception? boom = null;
+        try
+        {
+            var stream = new MemoryStream();
+            await kit.Runner.RunAsync(new AgentTurnRequest(null, "look", Approvals: ["execute_operation"]),
+                new SseAgentEventSink(stream), default);
+        }
+        catch (Exception ex) { boom = ex; }
+        var requests = string.Join("\n", script.Requests);
+        Note($"skill mode={mode} listed={listed} marker={requests.Contains("SKILL-MARKER-HIDDEN")} guide={requests.Contains("hidden-guide")} " +
+             $"canary={requests.Contains(CanaryName)} hiddenApi={requests.Contains(HiddenApi)} hiddenUrl={requests.Contains(HiddenUrl)} http={http.Urls.Count} " +
+             $"boom={boom?.GetType().Name}:{boom?.Message}");
+        return (requests, listed);
+    }
+
+    [Fact]
+    public async Task A_hidden_skill_is_absent_from_the_next_request()
+    {
+        var missing = await SkillTurnAsync("missing");
+        var hidden = await SkillTurnAsync("hidden");
+        var inactive = await SkillTurnAsync("inactive-row");
+        var removed = await SkillTurnAsync("removed-row");
+        Assert.Equal(Normalized(missing.Requests), Normalized(hidden.Requests));
+        Assert.Equal(Normalized(missing.Requests), Normalized(inactive.Requests));
+        Assert.Equal(Normalized(missing.Requests), Normalized(removed.Requests));
+        foreach (var turn in new[] { hidden, inactive, removed })
+        {
+            Assert.DoesNotContain("SKILL-MARKER-HIDDEN", turn.Requests);
+            Assert.DoesNotContain("hidden-guide", turn.Requests);
+            Assert.DoesNotContain("hidden-guide", turn.Listed);
+            Assert.DoesNotContain(CanaryName, turn.Requests);
+            Assert.DoesNotContain(HiddenUrl, turn.Requests);
+        }
+    }
+
 }

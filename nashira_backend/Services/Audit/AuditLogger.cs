@@ -33,6 +33,11 @@ public sealed class AuditLogger : ITransactionalAuditLogger
     // and written atomically or two concurrent writes would fork the chain.
     private static readonly SemaphoreSlim Gate = new(1, 1);
 
+    // Tests only: called by a writer just before it waits for the chain's lock, and once it has read the
+    // chain's last sequence (holding the lock), so a test can order another writer's commit against them.
+    internal static Action? BeforeChainLock;
+    internal static Action? ChainSequenceRead;
+
     private readonly AppDbContext _db;
     private readonly ICurrentUser _user;
     private readonly IHttpContextAccessor _http;
@@ -102,6 +107,7 @@ public sealed class AuditLogger : ITransactionalAuditLogger
             .Select(a => new { a.Sequence, a.Hash })
             .FirstOrDefaultAsync(ct);
 
+        ChainSequenceRead?.Invoke();
         var sequence = (last?.Sequence ?? 0) + 1;
         var prevHash = last?.Hash;
         var hash = AuditChain.ComputeHash(
@@ -150,6 +156,7 @@ public sealed class AuditLogger : ITransactionalAuditLogger
         // the same hash.
         var at = AuditChain.ToStorageResolution(DateTime.UtcNow);
 
+        BeforeChainLock?.Invoke();
         await Gate.WaitAsync(ct);
         // Declared outside the try so the catch can detach it. Null until it is built,
         // which is also how the catch knows whether anything reached the tracker.
