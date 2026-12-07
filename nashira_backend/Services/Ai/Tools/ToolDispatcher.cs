@@ -132,7 +132,8 @@ public sealed class ToolDispatcher
         toolName = CanonicalName(toolName);
         // A hub call is approved per exact call by the gate, never by name. A hidden one is asked about
         // exactly as a call to a missing connection is.
-        if ((await HubTargetAsync(toolName, args, ct)).Visible is not null) return null;
+        var (visible, hidden) = await HubTargetAsync(toolName, args, ct);
+        if (visible is not null) return null;
 
         var tier = _permissions.GetPermission(toolName).Tier;
         var needs = string.Equals(tier, PermissionClassifier.TierSingleConfirm, StringComparison.OrdinalIgnoreCase)
@@ -142,7 +143,8 @@ public sealed class ToolDispatcher
         // elevated_confirm is never waived: those are the calls that cannot be undone
         // from here, and no argument inspection makes one of them a read.
         if (string.Equals(tier, PermissionClassifier.TierSingleConfirm, StringComparison.OrdinalIgnoreCase)
-            && await _autonomy.IsReadOnlyCallAsync(toolName, args, ct))
+            // A missing target is never a known read; a hidden one is not looked at either.
+            && hidden is null && await _autonomy.IsReadOnlyCallAsync(toolName, args, ct))
             return null;
 
         return tier;
@@ -188,7 +190,7 @@ public sealed class ToolDispatcher
         // Resource grants are evaluated against the arguments, not just the tool name:
         // "this user may not touch the Splunk MCP server" is a statement about the
         // server, and the tool that reaches it is the same one that reaches every other.
-        if (await _resources.DenyReasonAsync(toolName, args, ct) is { } denial)
+        if (await _resources.DenyReasonAsync(toolName, hidden is null ? args : AsUnresolved(toolName, args), ct) is { } denial)
         {
             _trace.Event(TraceEvent.CategoryTool, $"tool.{toolName}",
                 new { tool = toolName, gate = "resource_grant" }, error: denial);
@@ -336,6 +338,17 @@ public sealed class ToolDispatcher
 
     private static string? Str(JsonElement args, string key) =>
         args.ValueKind == JsonValueKind.Object && args.TryGetProperty(key, out var v) && v.ValueKind == JsonValueKind.String ? v.GetString() : null;
+
+    // The arguments as the deny rows see a call whose target does not exist: an operation id that resolves
+    // to nothing contributes no resource, so a hidden one contributes none either. A server is named, not
+    // resolved, so it stays.
+    private static JsonElement AsUnresolved(string toolName, JsonElement args)
+    {
+        if (toolName != "execute_operation" || args.ValueKind != JsonValueKind.Object) return args;
+        var kept = args.EnumerateObject().Where(p => p.Name is not ("operation_id" or "source"))
+            .ToDictionary(p => p.Name, p => p.Value);
+        return JsonSerializer.SerializeToElement(kept);
+    }
 
     // An answer already known (a hidden connection's "not found"), run like a handler's.
     private static Func<JsonElement, CancellationToken, Task<JsonElement>> Known(JsonElement result) => (_, _) => Task.FromResult(result);

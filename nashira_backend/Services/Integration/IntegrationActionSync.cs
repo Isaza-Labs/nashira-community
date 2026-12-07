@@ -64,6 +64,13 @@ public sealed class IntegrationActionSync : IIntegrationActionSync
             List<ApiOperation> operations;
             try
             {
+                // Left out whole, as the index leaves it out: which of two ids that become one meant what
+                // is not knowable.
+                if (YamlSpecIndex.OperationIdsCollide(spec.Api, spec.Content))
+                {
+                    _logger.LogWarning("integration.actions.spec_quarantined api={Api} reason=operation_ids_collide", spec.Api);
+                    continue;
+                }
                 operations = YamlSpecIndex.ParseOperations(spec.Api, spec.Content).ToList();
             }
             catch (Exception ex)

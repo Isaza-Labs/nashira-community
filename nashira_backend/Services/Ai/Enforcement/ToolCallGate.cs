@@ -534,7 +534,8 @@ public sealed class ToolCallGate : IToolCallGate
             if (call.ToolName.StartsWith("operation:", StringComparison.Ordinal))
             {
                 await _specs.EnsureLoadedAsync(ct);
-                var op = _specs.GetByOperationId(call.ToolName["operation:".Length..]);
+                // The source the call resolved to, not whichever spec an unscoped lookup finds first.
+                var op = _specs.GetByOperationId(call.ToolName["operation:".Length..], call.Source);
                 var spec = op is null ? null : await _db.AiApiSpecs.AsNoTracking().Where(x => x.Api == op.Api && x.IsActive)
                     .Select(x => new { x.AuthType, x.AuthConfig }).FirstOrDefaultAsync(ct);
                 parts.Add(spec?.AuthType);

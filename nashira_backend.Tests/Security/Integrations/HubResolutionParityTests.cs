@@ -177,14 +177,14 @@ public class HubResolutionParityTests
     }
 
     private static ToolDispatcher ChatDispatcher(ICurrentUser user, AppDbContext db, IToolHandler handler, IToolCallGate gate,
-        IToolResourceGuard? guard = null)
+        IToolResourceGuard? guard = null, IToolAutonomyResolver? autonomy = null)
     {
         var registry = new ToolRegistry(NullLogger<ToolRegistry>.Instance);
         registry.Register(handler);
         var services = new ServiceCollection();
         services.AddSingleton(handler.GetType(), handler);
         return new ToolDispatcher(registry, services.BuildServiceProvider(), user, new PermissionClassifier(NullLogger<PermissionClassifier>.Instance),
-            guard ?? new AllowAll(), new NoAutonomy(), Kit.Audit(db, user),
+            guard ?? new AllowAll(), autonomy ?? new NoAutonomy(), Kit.Audit(db, user),
             new SelfCorrectionEngine(new NoLearnings(), NullLogger<SelfCorrectionEngine>.Instance), NullLogger<ToolDispatcher>.Instance,
             new NoTrace(), gate);
     }
@@ -344,7 +344,8 @@ public class HubResolutionParityTests
 
     // Runs one chat turn on a database that either holds someone else's owner-only hub connection or
     // holds nothing, and returns the stream and the number of gate refusal records.
-    private static async Task<(string Stream, int Refusals)> TurnAsync(string tool, string role, bool nameApproved, bool hidden)
+    private static async Task<(string Stream, int Refusals)> TurnAsync(string tool, string role, bool nameApproved, bool hidden,
+        bool denied = false)
     {
         var caller = new Kit.User(Guid.NewGuid(), role);
         var database = $"parity-{Guid.NewGuid()}";
@@ -358,10 +359,14 @@ public class HubResolutionParityTests
                 IToolHandler handler = tool == "mcp_call"
                     ? new McpCallHandler(db, user, null!, NullLogger<McpCallHandler>.Instance)
                     : new ExecuteOperationHandler(new NotFoundExecutor());
-                var gate = new ToolCallGate(db, user, new PermissionClassifier(NullLogger<PermissionClassifier>.Instance), new AllowAll(),
+                // What production wires: the real deny rows and the real read-only check.
+                var guard = new ToolResourceGuard(db, user, index, new PermissionClassifier(NullLogger<PermissionClassifier>.Instance),
+                    NullLogger<ToolResourceGuard>.Instance);
+                var gate = new ToolCallGate(db, user, new PermissionClassifier(NullLogger<PermissionClassifier>.Instance), guard,
                     Kit.Audit(db, user), index, NullLogger<ToolCallGate>.Instance,
                     new CallApprovalService(db, user, Kit.Audit(db, user), TimeProvider.System));
-                var dispatcher = ChatDispatcher(user, db, handler, gate);
+                var dispatcher = ChatDispatcher(user, db, handler, gate, guard,
+                    new ToolAutonomyResolver(db, index, NullLogger<ToolAutonomyResolver>.Instance));
                 var registry = new ToolRegistry(NullLogger<ToolRegistry>.Instance);
                 registry.Register(handler);
                 return (registry, dispatcher);
@@ -372,6 +377,13 @@ public class HubResolutionParityTests
             if (tool == "mcp_call")
             {
                 var server = await Kit.McpServerAsync(kit.Db, someoneElse, ConnectionVisibility.OwnerOnly);
+                // Its owner trusts its read-only hints, and the tool says it only reads.
+                server.TrustToolHints = true;
+                kit.Db.McpTools.Add(new McpTool
+                {
+                    McpToolId = Guid.NewGuid(), McpServerId = server.McpServerId, Name = "list_vms", Enabled = true, IsActive = true, ReadOnlyHint = true,
+                });
+                await kit.Db.SaveChangesAsync();
                 await Kit.PinAsync(kit.Db, ConnectionKind.Mcp, server.McpServerId, ("list_vms", null, ToolRiskTier.Read));
             }
             else
@@ -391,6 +403,18 @@ public class HubResolutionParityTests
             }
         }
 
+        if (denied)
+        {
+            // The caller is restricted on the hidden target by name: its API and its integration.
+            foreach (var key in new[] { PermissionCatalog.ApiPrefix + "example-api", PermissionCatalog.IntegrationPrefix + "example-api" })
+                kit.Db.UserToolPermissions.Add(new UserToolPermission
+                {
+                    UserToolPermissionId = Guid.NewGuid(), UserId = caller.UserId, ToolDomain = key,
+                    CanRead = false, CanWrite = false, CanExecute = false, IsActive = true,
+                });
+            await kit.Db.SaveChangesAsync();
+        }
+
         var stream = new MemoryStream();
         await kit.Runner.RunAsync(new AgentTurnRequest(null, "look", Approvals: nameApproved ? [tool] : null),
             new SseAgentEventSink(stream), default);
@@ -408,11 +432,13 @@ public class HubResolutionParityTests
     [InlineData("execute_operation", "operator", true)]
     [InlineData("execute_operation", "viewer", false)]
     [InlineData("execute_operation", "viewer", true)]
+    [InlineData("execute_operation", "operator", true, true)]
+    [InlineData("execute_operation", "operator", false, true)]
     public async Task The_chat_stream_for_someone_elses_owner_only_connection_is_the_stream_for_a_missing_one(
-        string tool, string role, bool nameApproved)
+        string tool, string role, bool nameApproved, bool denied = false)
     {
-        var missing = await TurnAsync(tool, role, nameApproved, hidden: false);
-        var hidden = await TurnAsync(tool, role, nameApproved, hidden: true);
+        var missing = await TurnAsync(tool, role, nameApproved, hidden: false, denied);
+        var hidden = await TurnAsync(tool, role, nameApproved, hidden: true, denied);
 
         Assert.Equal(Normalized(missing.Stream), Normalized(hidden.Stream));
         // And the turn got where it should: paused to ask, refused by role, or answered "not found".
@@ -463,6 +489,103 @@ public class HubResolutionParityTests
         Assert.False(step.Success);
         Assert.False(step.Retryable);
         Assert.Empty(executor.Calls);
+    }
+
+    // ── the credential an approval binds is the resolved source's ──────────
+
+    [Fact]
+    public async Task An_approval_is_bound_to_the_credential_of_the_source_the_call_resolved_to()
+    {
+        await using var store = new Store();
+        var owner = Kit.NewUser();
+        await store.SpecAsync("api-a", null, "get_status");
+        var hub = await store.IntegrationAsync("b-slug", ConnectionOrigin.Hub, owner: owner.UserId);
+        await store.SpecAsync("api-b", hub.IntegrationId, "get_status");
+        var user = Kit.NewUser();
+        var conversation = Guid.NewGuid();
+        var gate = store.Gate(user);
+        var args = JsonSerializer.SerializeToElement(new { });
+        var call = (await gate.ResolveOperationAsync("get_status", "api-b", args, default))!;
+        Assert.Equal("api-b", call.Source);
+        await gate.EvaluateAsync(call, ToolCallSurface.Chat, default); // pins the manifest
+        await new ToolGrantService(store.Db, owner, Kit.Audit(store.Db, owner)).SetGrantAsync(hub.IntegrationId, "operation:get_status", user.UserId, true, default);
+        await new ToolGrantService(store.Db, Kit.NewUser("admin"), Kit.Audit(store.Db, owner)).SetTierAsync(hub.IntegrationId, "operation:get_status", ToolRiskTier.Write, default);
+        var approvals = new CallApprovalService(store.Db, user, Kit.Audit(store.Db, user), TimeProvider.System);
+        async Task<Guid> ApprovedAsync()
+        {
+            var evaluated = await store.Gate(user).EvaluateAsync(call, ToolCallSurface.Chat, default);
+            var ticket = (await store.Gate(user).AuthorizeOrRequestAsync(call, evaluated, [], conversation, default)).Ticket!;
+            await approvals.DecideAsync(ticket.ApprovalId, true, null, default);
+            return ticket.ApprovalId;
+        }
+        async Task<bool> RunsAsync(Guid id)
+        {
+            var evaluated = await store.Gate(user).EvaluateAsync(call, ToolCallSurface.Chat, default);
+            return (await store.Gate(user).AuthorizeOrRequestAsync(call, evaluated, [id], conversation, default)).Authorized;
+        }
+
+        Assert.True(await RunsAsync(await ApprovedAsync()));
+
+        var second = await ApprovedAsync();
+        var specB = await store.Db.AiApiSpecs.SingleAsync(x => x.Api == "api-b");
+        specB.AuthType = "bearer";
+        specB.AuthConfig = """{"token":"rotated"}""";
+        await store.Db.SaveChangesAsync();
+        Assert.False(await RunsAsync(second));
+    }
+
+    // ── the action catalog leaves out a spec whose ids collide ─────────────
+
+    [Fact]
+    public async Task The_action_catalog_leaves_out_a_spec_whose_ids_collide_once_trimmed()
+    {
+        await using var store = new Store();
+        var integration = await store.IntegrationAsync("devices", ConnectionOrigin.Hub);
+        await store.SpecAsync("colliding-api", integration.IntegrationId, "list_items", " list_items");
+        await store.SpecAsync("clean-api", integration.IntegrationId, "get_device");
+
+        await new nashira_backend.Services.Integration.IntegrationActionSync(store.Db,
+            NullLogger<nashira_backend.Services.Integration.IntegrationActionSync>.Instance).SyncAsync(integration.IntegrationId, default);
+
+        var actions = await store.Db.IntegrationActions.AsNoTracking().Where(a => a.IntegrationId == integration.IntegrationId && a.IsActive).ToListAsync();
+        Assert.Equal(["get_device"], actions.Select(a => a.OperationId).ToList());
+    }
+
+    // ── the audit logger's change-and-record unit ──────────────────────────
+
+    private sealed class FailAuditSave : Microsoft.EntityFrameworkCore.Diagnostics.SaveChangesInterceptor
+    {
+        public bool Armed { get; set; }
+        public override ValueTask<Microsoft.EntityFrameworkCore.Diagnostics.InterceptionResult<int>> SavingChangesAsync(
+            Microsoft.EntityFrameworkCore.Diagnostics.DbContextEventData eventData,
+            Microsoft.EntityFrameworkCore.Diagnostics.InterceptionResult<int> result, CancellationToken cancellationToken = default) =>
+            Armed && eventData.Context!.ChangeTracker.Entries<AuditEvent>().Any(e => e.State == EntityState.Added)
+                ? throw new InvalidOperationException("audit store unavailable")
+                : base.SavingChangesAsync(eventData, result, cancellationToken);
+    }
+
+    [Fact]
+    public async Task The_audit_logger_records_a_change_only_when_the_change_says_so_and_leaves_nothing_after_a_failure()
+    {
+        var interceptor = new FailAuditSave();
+        await using var db = new AppDbContext(new DbContextOptionsBuilder<AppDbContext>()
+            .UseInMemoryDatabase($"audit-unit-{Guid.NewGuid()}").AddInterceptors(interceptor).Options);
+        var logger = (nashira_backend.Services.Audit.ITransactionalAuditLogger)Kit.Audit(db, Kit.NewUser());
+
+        Assert.False(await logger.LogRequiredWithChangeAsync(_ => Task.FromResult<object?>(null), "probe", Guid.NewGuid(), "nothing", default));
+        Assert.Empty(await db.AuditEvents.AsNoTracking().ToListAsync());
+
+        Assert.True(await logger.LogRequiredWithChangeAsync(_ => Task.FromResult<object?>(new { changed = 1 }), "probe", Guid.NewGuid(), "changed", default));
+        var row = Assert.Single(await db.AuditEvents.AsNoTracking().ToListAsync());
+        Assert.Equal("changed", row.Action);
+        Assert.Contains("\"changed\":1", row.AfterJson);
+
+        interceptor.Armed = true;
+        await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            logger.LogRequiredWithChangeAsync(_ => Task.FromResult<object?>(new { changed = 2 }), "probe", Guid.NewGuid(), "failed", default));
+        interceptor.Armed = false;
+        await db.SaveChangesAsync();
+        Assert.Single(await db.AuditEvents.AsNoTracking().ToListAsync());
     }
 
     // ── a workflow action is looked up once ────────────────────────────────
