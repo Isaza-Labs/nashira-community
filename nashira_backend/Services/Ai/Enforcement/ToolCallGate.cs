@@ -183,12 +183,13 @@ public sealed class ToolCallGate : IToolCallGate
         // The index's own normalization: a padded id of a hub operation is that operation, gated, and
         // runs under its exact id and source.
         operationId = Specs.YamlSpecIndex.NormalizeOperationId(operationId);
-        await _specs.EnsureLoadedAsync(ct);
-        var op = _specs.GetByOperationId(operationId, source);
+        // The shared resolution: a spec the caller can see wins; a hidden one is the answer only when
+        // nothing visible defines the id (then classified hidden: recorded, answered as missing).
+        var op = await Specs.OperationResolution.ResolveAsync(_db, _specs, _user, operationId, source, includeHidden: true, ct);
         // Not the exact id, but one of the index's ids once folded: the call is that connection's, under a
         // name its manifest does not hold, so the gate refuses it (a legacy connection's stays legacy).
         var exact = op is not null;
-        op ??= Folded(operationId, source);
+        op ??= await Specs.OperationResolution.ResolveFoldedAsync(_db, _specs, _user, operationId, source, includeHidden: true, ct);
         if (op is null) return null;
         var integrationId = await _db.AiApiSpecs.AsNoTracking()
             .Where(s => s.Api == op.Api && s.IsActive)
@@ -205,29 +206,7 @@ public sealed class ToolCallGate : IToolCallGate
 
     // The index's operation whose id equals this one after folding case, compatibility forms and
     // invisible characters, within the source when one is named.
-    private Specs.ApiOperation? Folded(string operationId, string? source)
-    {
-        var folded = Fold(operationId);
-        return _specs.All().FirstOrDefault(o =>
-            (string.IsNullOrWhiteSpace(source) || string.Equals(o.Api, source, StringComparison.OrdinalIgnoreCase))
-            && Fold(o.OperationId) == folded);
-    }
-
-    internal static string Fold(string text)
-    {
-        var sb = new System.Text.StringBuilder(text.Length);
-        // Compatibility-decomposed first (fullwidth letters, a dotted capital I become their plain base
-        // plus marks), marks and invisible characters dropped, case folded last.
-        foreach (var r in text.Normalize(System.Text.NormalizationForm.FormKD).EnumerateRunes())
-        {
-            var category = System.Text.Rune.GetUnicodeCategory(r);
-            if (category is System.Globalization.UnicodeCategory.Format or System.Globalization.UnicodeCategory.NonSpacingMark
-                || System.Text.Rune.IsWhiteSpace(r) || System.Text.Rune.IsControl(r))
-                continue;
-            sb.Append(r.ToString());
-        }
-        return sb.ToString().ToLowerInvariant();
-    }
+    internal static string Fold(string text) => Specs.YamlSpecIndex.FoldOperationId(text);
 
     public Task<HubToolCall?> ResolveActionAsync(
         IntegrationEntity integration, string actionName, string? operationId, JsonElement arguments, CancellationToken ct)

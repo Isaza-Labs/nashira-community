@@ -54,7 +54,10 @@ public sealed class DiscoverOperationsHandler : IToolHandler
         var limit = args.TryGetProperty("limit", out var l) && l.TryGetInt32(out var lv) ? lv : 25;
         var includeDetails = args.TryGetProperty("include_details", out var idEl) && idEl.ValueKind == JsonValueKind.True;
 
-        var matches = _index.Search(keyword, api, method)
+        var found = _index.Search(keyword, api, method);
+        // A hub spec the caller may not see lists nothing.
+        var hidden = await Specs.OperationResolution.HiddenApisAsync(_db, _user, found.Select(o => o.Api).Distinct().ToList(), ct);
+        var matches = found.Where(o => !hidden.Contains(o.Api))
             .Take(Math.Clamp(limit, 1, 100))
             .ToList();
 

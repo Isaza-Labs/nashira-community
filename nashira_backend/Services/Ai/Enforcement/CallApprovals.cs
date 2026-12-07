@@ -293,6 +293,12 @@ public sealed class CallApprovalService
             // the tracked row. Not atomic across connections, which the relational path is.
             var row = await _db.CallApprovals.FirstOrDefaultAsync(a => a.ApprovalId == approvalId, ct);
             consumed = row is not null && Matches(row, b, now);
+            // Checked again just before the spend is saved: one that expired meanwhile stays unspent.
+            if (consumed && row!.ExpiresAt <= Now)
+            {
+                consumed = false;
+                expiredWhileWaiting = true;
+            }
             if (consumed)
             {
                 row!.ConsumedAt = now;

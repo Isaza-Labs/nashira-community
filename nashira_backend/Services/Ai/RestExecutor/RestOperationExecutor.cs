@@ -108,8 +108,8 @@ public sealed class RestOperationExecutor : IRestOperationExecutor
     {
         using var cts = RequestBudget.Start(ct, RequestTimeout);
 
-        await _index.EnsureLoadedAsync(cts.Token);
-        var op = _index.GetByOperationId(operationId, source);
+        // The shared resolution, visible specs only: a hidden spec is never run from here.
+        var op = await Specs.OperationResolution.ResolveAsync(_db, _index, _user, operationId, source, includeHidden: false, cts.Token);
         if (op is null)
             // Naming both is the point: with a source given, "not found" means this source
             // does not define it, and falling back to another one would be the silent

@@ -319,6 +319,24 @@ public class HubResolutionParityTests
         Assert.NotNull(await store.Gate(Kit.NewUser()).ResolveChatCallAsync(tool, args, default));
     }
 
+    // An operation only someone else's owner-only hub spec defines is no known read, and has no details,
+    // for this caller.
+    [Fact]
+    public async Task A_hidden_only_operation_is_no_known_read_and_has_no_details()
+    {
+        await using var store = new Store();
+        var hidden = await store.IntegrationAsync("hidden-api", ConnectionOrigin.Hub, ConnectionVisibility.OwnerOnly, Guid.NewGuid());
+        await store.SpecAsync("hidden-api", hidden.IntegrationId, "get_status");
+        var user = Kit.NewUser();
+        var args = JsonSerializer.SerializeToElement(new { operation_id = "get_status" });
+
+        Assert.False(await new ToolAutonomyResolver(store.Db, store.Index, NullLogger<ToolAutonomyResolver>.Instance, user)
+            .IsReadOnlyCallAsync("execute_operation", args, default));
+        var details = (await new OperationDetailHandler(store.Index, store.Db, user).ExecuteAsync(args, default)).GetRawText();
+        Assert.DoesNotContain("hidden-api", details);
+        Assert.DoesNotContain("/p0", details);
+    }
+
     // ── someone else's owner-only connection is a missing one ──────────────
 
     private static string ToolRound(string tool, string argumentsJson) =>

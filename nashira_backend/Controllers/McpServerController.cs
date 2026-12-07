@@ -51,7 +51,11 @@ public class McpServerController : ControllerBase
         int limit = 50, int offset = 0, CancellationToken ct = default)
     {
         (limit, offset) = Pagination.Clamp(limit, offset);
-        var q = _db.McpServers.AsNoTracking().Where(s => s.IsActive);
+        // Someone else's owner-only hub server is not listed (legacy servers are listed as before).
+        var userId = _user.IsAuthenticated ? _user.UserId : Guid.Empty;
+        var q = _db.McpServers.AsNoTracking().Where(s => s.IsActive
+            && (s.Origin != Data.Models.ConnectionOrigin.Hub
+                || (_user.IsAuthenticated && (s.Visibility == Data.Models.ConnectionVisibility.Shared || s.OwnerUserId == userId))));
         var total = await q.CountAsync(ct);
         var rows = await q.OrderBy(s => s.Name).Skip(offset).Take(limit).ToListAsync(ct);
         var credentials = await CredentialRefsAsync(
@@ -71,6 +75,7 @@ public class McpServerController : ControllerBase
     public async Task<ActionResult<McpServerResponse>> GetById(Guid id, CancellationToken ct)
     {
         var row = await Find(id, ct);
+        if (HiddenFromCaller(row)) throw new NotFoundException("mcp server not found");
         var credentials = await CredentialRefsAsync(row.AuthCredentialId is { } cid ? [cid] : [], ct);
         return ToResponse(row, row.AuthCredentialId is { } id2 ? credentials.GetValueOrDefault(id2) : null);
     }
@@ -335,6 +340,13 @@ public class McpServerController : ControllerBase
         var server = await _db.McpServers.AsNoTracking().FirstOrDefaultAsync(s => s.McpServerId == id && s.IsActive, ct);
         if (server is not null && await gate.ResolveMcpAsync(server, req.Tool.Trim(), args, ct) is { } hubCall)
         {
+            // Someone else's owner-only server is a missing one, before the role or anything else is
+            // looked at (the gate records the refusal).
+            if (HiddenFromCaller(server))
+            {
+                await gate.EvaluateAsync(hubCall, ToolCallSurface.Manual, ct);
+                throw new NotFoundException("mcp server not found");
+            }
             var decision = await gate.EvaluateAsync(hubCall, ToolCallSurface.Manual, ct);
             if (!decision.Allowed)
                 throw decision.RefusalCode switch
@@ -459,6 +471,12 @@ public class McpServerController : ControllerBase
             throw new ValidationException($"{field} is not valid JSON");
         }
     }
+
+    // A hub server the caller may not see (legacy servers are seen as before).
+    private bool HiddenFromCaller(McpServerEntity s) =>
+        s.Origin == Data.Models.ConnectionOrigin.Hub
+        && !ConnectionAccess.CanSee(new ConnectionRef(Data.Models.ConnectionKind.Mcp, s.McpServerId, s.Name, s.OwnerUserId, s.Visibility,
+            s.TrustState, s.Origin, s.Enabled), _user);
 
     private async Task<McpServerEntity> Find(Guid id, CancellationToken ct)
     {

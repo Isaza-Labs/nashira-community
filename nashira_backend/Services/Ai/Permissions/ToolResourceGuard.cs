@@ -129,7 +129,8 @@ public sealed class ToolResourceGuard : IToolResourceGuard
                     // The unscoped lookup (what an unscoped call runs) and, when a source is named, that
                     // source's operation: a deny on either refuses.
                     var found = new List<Specs.ApiOperation>();
-                    if (_specs.GetByOperationId(operationId) is { } unscoped) found.Add(unscoped);
+                    if (await Specs.OperationResolution.ResolveAsync(_db, _specs, _user, operationId, null, includeHidden: false, ct) is { } unscoped)
+                        found.Add(unscoped);
                     if (Str(args, "source") is { Length: > 0 } source && _specs.GetByOperationId(operationId, source) is { } scoped)
                         found.Add(scoped);
                     foreach (var op in found.DistinctBy(o => o.Api, StringComparer.OrdinalIgnoreCase))

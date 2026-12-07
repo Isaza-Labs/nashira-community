@@ -110,8 +110,7 @@ public sealed class ScopedSkillCatalog
             case "operation_detail":
                 if (Str(args, "operation_id") is { Length: > 0 } operationId)
                 {
-                    await _specs.EnsureLoadedAsync(ct);
-                    api = _specs.GetByOperationId(operationId)?.Api;
+                    api = (await OperationResolution.ResolveAsync(_db, _specs, _user, operationId, null, includeHidden: false, ct))?.Api;
                 }
                 break;
             case "discover_operations":

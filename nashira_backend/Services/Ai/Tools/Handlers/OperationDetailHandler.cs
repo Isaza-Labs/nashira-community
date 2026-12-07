@@ -43,7 +43,7 @@ public sealed class OperationDetailHandler : IToolHandler
         var operationId = opIdEl.GetString() ?? string.Empty;
         await _index.EnsureLoadedAsync(ct);
 
-        var meta = _index.GetByOperationId(operationId);
+        var meta = await Specs.OperationResolution.ResolveAsync(_db, _index, _user, operationId, null, includeHidden: false, ct);
         if (meta is null) return Error($"operation '{operationId}' not found");
 
         var yaml = await _db.AiApiSpecs.AsNoTracking()

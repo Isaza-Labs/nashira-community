@@ -58,8 +58,10 @@ public sealed class YamlSpecIndex : IApiSpecIndex
                 .Select(s => new { s.Api, s.Content })
                 .ToListAsync(ct);
 
+            // Ordered by API name, so "the first spec that defines an id" does not depend on storage order.
             var rows = stored
                 .Where(row => ModuleContentCatalog.IsSpecAvailable(row.Api, _modules))
+                .OrderBy(row => row.Api, StringComparer.Ordinal)
                 .ToList();
             if (rows.Count < stored.Count)
                 _logger.LogInformation(
@@ -190,8 +192,28 @@ public sealed class YamlSpecIndex : IApiSpecIndex
     /// </summary>
     public static bool OperationIdsCollide(string api, string yaml) =>
         ParseOperations(api, yaml, normalize: false)
-            .GroupBy(o => NormalizeOperationId(o.OperationId), StringComparer.Ordinal)
+            .GroupBy(o => FoldOperationId(NormalizeOperationId(o.OperationId)), StringComparer.Ordinal)
             .Any(g => g.Select(o => o.OperationId).Distinct(StringComparer.Ordinal).Count() > 1);
+
+    /// <summary>
+    /// An id with case, compatibility forms, marks and invisible characters folded away: two ids that fold
+    /// to one are one name to a reader (and to the gate), so a spec holding both is refused.
+    /// </summary>
+    public static string FoldOperationId(string text)
+    {
+        var sb = new System.Text.StringBuilder(text.Length);
+        // Compatibility-decomposed first (fullwidth letters, a dotted capital I become their plain base
+        // plus marks), marks and invisible characters dropped, case folded last.
+        foreach (var r in text.Normalize(System.Text.NormalizationForm.FormKD).EnumerateRunes())
+        {
+            var category = System.Text.Rune.GetUnicodeCategory(r);
+            if (category is System.Globalization.UnicodeCategory.Format or System.Globalization.UnicodeCategory.NonSpacingMark
+                || System.Text.Rune.IsWhiteSpace(r) || System.Text.Rune.IsControl(r))
+                continue;
+            sb.Append(r.ToString());
+        }
+        return sb.ToString().ToLowerInvariant();
+    }
 
     /// <summary>The one normalization of an operation id: what the index stores and every lookup uses.</summary>
     public static string NormalizeOperationId(string operationId) => operationId.Trim();

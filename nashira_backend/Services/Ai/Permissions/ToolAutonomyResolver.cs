@@ -38,11 +38,17 @@ public sealed class ToolAutonomyResolver : IToolAutonomyResolver
     private readonly IApiSpecIndex _specs;
     private readonly ILogger<ToolAutonomyResolver> _logger;
 
-    public ToolAutonomyResolver(AppDbContext db, IApiSpecIndex specs, ILogger<ToolAutonomyResolver> logger)
+    // Whose call it is: the operation an id names depends on which specs the caller may see. Null (tests
+    // that pass none) sees no hub spec.
+    private readonly Identity.ICurrentUser? _user;
+
+    public ToolAutonomyResolver(AppDbContext db, IApiSpecIndex specs, ILogger<ToolAutonomyResolver> logger,
+        Identity.ICurrentUser? user = null)
     {
         _db = db;
         _specs = specs;
         _logger = logger;
+        _user = user;
     }
 
     public async Task<bool> IsReadOnlyCallAsync(string toolName, JsonElement args, CancellationToken ct)
@@ -52,8 +58,7 @@ public sealed class ToolAutonomyResolver : IToolAutonomyResolver
             case "execute_operation":
             {
                 if (Str(args, "operation_id") is not { Length: > 0 } operationId) return false;
-                await _specs.EnsureLoadedAsync(ct);
-                var op = _specs.GetByOperationId(operationId);
+                var op = await Specs.OperationResolution.ResolveAsync(_db, _specs, _user, operationId, null, includeHidden: false, ct);
                 if (op is null) return false;
 
                 var readOnly = ReadMethods.Contains(op.Method);
