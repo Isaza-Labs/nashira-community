@@ -363,7 +363,7 @@ public class HubResolutionParityTests
     // Runs one chat turn on a database that either holds someone else's owner-only hub connection or
     // holds nothing, and returns the stream and the number of gate refusal records.
     private static async Task<(string Stream, int Refusals, string Requests)> TurnAsync(string tool, string role, bool nameApproved, bool hidden,
-        bool denied = false, string? rawArguments = null, bool skill = false)
+        bool denied = false, string? rawArguments = null, bool skill = false, bool messaging = false)
     {
         var caller = new Kit.User(Guid.NewGuid(), role);
         var database = $"parity-{Guid.NewGuid()}";
@@ -439,12 +439,89 @@ public class HubResolutionParityTests
             await kit.Db.SaveChangesAsync();
         }
 
-        var stream = new MemoryStream();
-        await kit.Runner.RunAsync(new AgentTurnRequest(null, "look", Approvals: nameApproved ? [tool] : null),
-            new SseAgentEventSink(stream), default);
+        string output;
+        if (messaging)
+        {
+            var sink = new nashira_backend.Services.Messaging.CollectingAgentEventSink();
+            await kit.Runner.RunAsync(new AgentTurnRequest(null, "look"), sink, default);
+            output = sink.ReplyText() + "|" + sink.Error;
+        }
+        else
+        {
+            var stream = new MemoryStream();
+            await kit.Runner.RunAsync(new AgentTurnRequest(null, "look", Approvals: nameApproved ? [tool] : null),
+                new SseAgentEventSink(stream), default);
+            output = Encoding.UTF8.GetString(stream.ToArray());
+        }
         var refusals = await kit.Db.AuditEvents.AsNoTracking()
             .CountAsync(e => e.EntityType == HybridAuditEvents.Tool.EntityType);
-        return (Encoding.UTF8.GetString(stream.ToArray()), refusals, string.Join("\n", kit.Http.Requests));
+        return (output, refusals, string.Join("\n", kit.Http.Requests));
+    }
+
+    // A call nobody approved by name, with arguments that cannot be read (in a value, or in the field that
+    // names the server, tool or operation): the turn is the one for a missing target, in chat and in
+    // messaging, with the real read-only check. Someone else's owner-only server trusts its hints and its
+    // tool says it only reads, which would waive the confirmation a missing one needs if anything about
+    // the call were looked up. Readable arguments are the control.
+    [Theory]
+    [InlineData("mcp_call", "mcp-value", false)]
+    [InlineData("mcp_call", "mcp-value", true)]
+    [InlineData("mcp_call", "mcp-server", false)]
+    [InlineData("mcp_call", "mcp-server", true)]
+    [InlineData("mcp_call", "mcp-tool", false)]
+    [InlineData("mcp_call", "mcp-tool", true)]
+    [InlineData("mcp_call", "mcp-readable", true)]
+    [InlineData("execute_operation", "op-id", false)]
+    [InlineData("execute_operation", "op-id", true)]
+    [InlineData("execute_operation", "op-value", false)]
+    [InlineData("execute_operation", "op-value", true)]
+    public async Task An_unapproved_call_with_unreadable_arguments_is_the_turn_for_a_missing_target(string tool, string kind, bool messaging)
+    {
+        var raw = (kind switch
+        {
+            "mcp-value" => "{\"server\":\"srv\",\"tool\":\"list_vms\",\"arguments\":{\"x\":\"@U@d800\"}}",
+            "mcp-server" => "{\"server\":\"@U@d800\",\"tool\":\"list_vms\",\"arguments\":{}}",
+            "mcp-tool" => "{\"server\":\"srv\",\"tool\":\"@U@d800\",\"arguments\":{}}",
+            "mcp-readable" => "{\"server\":\"srv\",\"tool\":\"list_vms\",\"arguments\":{}}",
+            "op-id" => "{\"operation_id\":\"@U@d800\"}",
+            _ => "{\"operation_id\":\" get_status \",\"x\":\"@U@d800\"}",
+        }).Replace("@U@", "\\u");
+
+        var missing = await TurnAsync(tool, "operator", nameApproved: false, hidden: false, rawArguments: raw, messaging: messaging);
+        var hidden = await TurnAsync(tool, "operator", nameApproved: false, hidden: true, rawArguments: raw, messaging: messaging);
+
+        Assert.Equal(Normalized(missing.Stream), Normalized(hidden.Stream));
+        Assert.Equal(Normalized(missing.Requests), Normalized(hidden.Requests));
+        Assert.Equal(0, missing.Refusals);
+        if (kind == "mcp-readable") Assert.Contains("confirm", hidden.Stream, StringComparison.OrdinalIgnoreCase);
+        // Unreadable: refused by dispatch, never first asked about.
+        else if (!messaging) Assert.DoesNotContain("confirmation_required", hidden.Stream);
+    }
+
+    // The read-only check sees only servers the caller may see: someone else's owner-only server, whatever
+    // its hints, is never a known read; the owner's own is, as a shared one is.
+    [Theory]
+    [InlineData(ConnectionVisibility.OwnerOnly, false, false)]
+    [InlineData(ConnectionVisibility.OwnerOnly, true, true)]
+    [InlineData(ConnectionVisibility.Shared, false, true)]
+    public async Task The_read_only_check_sees_only_servers_the_caller_may_see(string visibility, bool callerOwns, bool readOnly)
+    {
+        await using var db = new AppDbContext(new DbContextOptionsBuilder<AppDbContext>().UseInMemoryDatabase($"autonomy-{Guid.NewGuid()}").Options);
+        var caller = Kit.NewUser();
+        var server = await Kit.McpServerAsync(db, callerOwns ? caller.UserId : Guid.NewGuid(), visibility);
+        server.TrustToolHints = true;
+        db.McpTools.Add(new McpTool
+        {
+            McpToolId = Guid.NewGuid(), McpServerId = server.McpServerId, Name = "list_vms", Enabled = true, IsActive = true, ReadOnlyHint = true,
+        });
+        await db.SaveChangesAsync();
+        var resolver = new ToolAutonomyResolver(db, new EmptyIndex(), NullLogger<ToolAutonomyResolver>.Instance, caller);
+
+        Assert.Equal(readOnly, await resolver.IsReadOnlyCallAsync("mcp_call",
+            JsonSerializer.SerializeToElement(new { server = server.Name, tool = "list_vms" }), default));
+        // Arguments that cannot be read are never a known read.
+        var unreadable = JsonDocument.Parse("{\"server\":\"" + server.Name + "\",\"tool\":\"list_vms\",\"x\":\"" + "@U@d800".Replace("@U@", "\\u") + "\"}").RootElement;
+        Assert.False(await resolver.IsReadOnlyCallAsync("mcp_call", unreadable, default));
     }
 
     [Theory]
@@ -569,35 +646,50 @@ public class HubResolutionParityTests
         Assert.False(await RunsAsync(second));
     }
 
-    // The credential an approval binds is the visible spec's, whatever case-variant spec sits next to it:
-    // rotating the visible one's credentials voids a pending approval, rotating the other one's does not.
+    // The credential an approval binds is the one of the spec the call resolved to, whatever other spec
+    // defines the same id: someone else's owner-only one or a stale one whose name differs only by case,
+    // or another visible one later by name. The stored binding is compared with the binding computed now:
+    // rotating the other spec's credentials leaves it equal and the approval runs; rotating the resolved
+    // spec's changes it and the next approval does not run.
     [Theory]
-    [InlineData("public-api", "Public-Api", true)]
-    [InlineData("public-api", "Public-Api", false)]
-    [InlineData("Public-Api", "public-api", true)]
-    [InlineData("Public-Api", "public-api", false)]
-    public async Task An_approval_binds_the_visible_specs_credential_not_a_case_variant_ones(string visibleApi, string hiddenApi, bool hiddenFirst)
+    [InlineData("hidden", "public-api", "Public-Api", true)]
+    [InlineData("hidden", "public-api", "Public-Api", false)]
+    [InlineData("hidden", "Public-Api", "public-api", true)]
+    [InlineData("hidden", "Public-Api", "public-api", false)]
+    [InlineData("stale", "public-api", "Public-Api", true)]
+    [InlineData("stale", "Public-Api", "public-api", false)]
+    [InlineData("visible", "aaa-api", "zzz-api", true)]
+    [InlineData("visible", "aaa-api", "zzz-api", false)]
+    public async Task An_approval_binds_the_resolved_specs_credential_not_another_ones(string kind, string resolvedApi, string otherApi, bool otherFirst)
     {
         await using var store = new Store();
         var owner = Kit.NewUser();
-        async Task<IntegrationEntity> Hidden()
-        {
-            var hidden = await store.IntegrationAsync("hidden-slug", ConnectionOrigin.Hub, ConnectionVisibility.OwnerOnly, Guid.NewGuid());
-            await store.SpecAsync(hiddenApi, hidden.IntegrationId, "get_status");
-            return hidden;
-        }
-        if (hiddenFirst) await Hidden();
-        var visible = await store.IntegrationAsync("visible-slug", ConnectionOrigin.Hub, owner: owner.UserId);
-        await store.SpecAsync(visibleApi, visible.IntegrationId, "get_status");
-        if (!hiddenFirst) await Hidden();
         var user = Kit.NewUser();
+        async Task Other()
+        {
+            var other = kind == "hidden"
+                ? await store.IntegrationAsync("other-slug", ConnectionOrigin.Hub, ConnectionVisibility.OwnerOnly, Guid.NewGuid())
+                : await store.IntegrationAsync("other-slug", ConnectionOrigin.Hub, owner: owner.UserId);
+            await store.SpecAsync(otherApi, other.IntegrationId, "get_status");
+        }
+        if (otherFirst) await Other();
+        var resolved = await store.IntegrationAsync("resolved-slug", ConnectionOrigin.Hub, owner: owner.UserId);
+        await store.SpecAsync(resolvedApi, resolved.IntegrationId, "get_status");
+        if (!otherFirst) await Other();
+        if (kind == "stale")
+        {
+            // Deactivated after the index was loaded: the index still holds it.
+            (await store.Db.AiApiSpecs.SingleAsync(x => x.Api == otherApi)).IsActive = false;
+            await store.Db.SaveChangesAsync();
+        }
         var conversation = Guid.NewGuid();
         var args = JsonSerializer.SerializeToElement(new { });
-        var call = (await store.Gate(user).ResolveOperationAsync("get_status", visibleApi, args, default))!;
-        Assert.Equal(visibleApi, call.Source);
+        var call = (await store.Gate(user).ResolveOperationAsync("get_status", null, args, default))!;
+        Assert.Equal(resolvedApi, call.Source);
+        Assert.Equal(resolved.IntegrationId, call.Connection.Id);
         await store.Gate(user).EvaluateAsync(call, ToolCallSurface.Chat, default); // pins the manifest
-        await new ToolGrantService(store.Db, owner, Kit.Audit(store.Db, owner)).SetGrantAsync(visible.IntegrationId, "operation:get_status", user.UserId, true, default);
-        await new ToolGrantService(store.Db, Kit.NewUser("admin"), Kit.Audit(store.Db, owner)).SetTierAsync(visible.IntegrationId, "operation:get_status", ToolRiskTier.Write, default);
+        await new ToolGrantService(store.Db, owner, Kit.Audit(store.Db, owner)).SetGrantAsync(resolved.IntegrationId, "operation:get_status", user.UserId, true, default);
+        await new ToolGrantService(store.Db, Kit.NewUser("admin"), Kit.Audit(store.Db, owner)).SetTierAsync(resolved.IntegrationId, "operation:get_status", ToolRiskTier.Write, default);
         var approvals = new CallApprovalService(store.Db, user, Kit.Audit(store.Db, user), TimeProvider.System);
         async Task<Guid> ApprovedAsync()
         {
@@ -611,22 +703,26 @@ public class HubResolutionParityTests
             var evaluated = await store.Gate(user).EvaluateAsync(call, ToolCallSurface.Chat, default);
             return (await store.Gate(user).AuthorizeOrRequestAsync(call, evaluated, [id], conversation, default)).Authorized;
         }
+        async Task<string> StoredAsync(Guid id) =>
+            (await store.Db.CallApprovals.AsNoTracking().SingleAsync(a => a.ApprovalId == id)).CredentialBindingId;
+        Task<string> NowAsync() => store.Gate(user).CredentialBindingAsync(call, default);
         async Task RotateAsync(string api)
         {
             var spec = await store.Db.AiApiSpecs.SingleAsync(x => x.Api == api);
             spec.AuthType = "bearer";
-            spec.AuthConfig = "{\"token\":\"" + Guid.NewGuid() + "\"}";
+            spec.AuthConfig = "{\"value\":\"" + Guid.NewGuid() + "\"}";
             await store.Db.SaveChangesAsync();
         }
 
         var first = await ApprovedAsync();
-        var binding = (await store.Db.CallApprovals.AsNoTracking().SingleAsync(a => a.ApprovalId == first)).CredentialBindingId;
-        await RotateAsync(hiddenApi);
-        Assert.Equal(binding, (await store.Db.CallApprovals.AsNoTracking().SingleAsync(a => a.ApprovalId == first)).CredentialBindingId);
+        Assert.Equal(await StoredAsync(first), await NowAsync());
+        await RotateAsync(otherApi);
+        Assert.Equal(await StoredAsync(first), await NowAsync());
         Assert.True(await RunsAsync(first));
 
         var second = await ApprovedAsync();
-        await RotateAsync(visibleApi);
+        await RotateAsync(resolvedApi);
+        Assert.NotEqual(await StoredAsync(second), await NowAsync());
         Assert.False(await RunsAsync(second));
     }
 
@@ -929,6 +1025,23 @@ public class HubResolutionParityTests
         Assert.Equal("aaa-api", op?.Api);
     }
 
+    private sealed class HeaderCapture : IHttpClientFactory
+    {
+        public List<(string Url, string? Auth)> Sent { get; } = [];
+        public HttpClient CreateClient(string name) => new(new Handler(this));
+        private sealed class Handler(HeaderCapture owner) : HttpMessageHandler
+        {
+            protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
+            {
+                owner.Sent.Add((request.RequestUri!.ToString(), request.Headers.Authorization?.ToString()));
+                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("{}", Encoding.UTF8, "application/json") });
+            }
+        }
+    }
+
+    // Two visible hub specs define the same id, each with its own destination and credential. The call goes
+    // to the first API by name with that API's credential, in both storage orders; a deny on the other API
+    // changes nothing and a deny on the chosen one refuses.
     [Theory]
     [InlineData(true)]
     [InlineData(false)]
@@ -943,16 +1056,27 @@ public class HubResolutionParityTests
             var integration = await store.IntegrationAsync(api, ConnectionOrigin.Hub, owner: owner.UserId);
             ids[api] = integration.IntegrationId;
             await store.SpecAsync(api, integration.IntegrationId, "get_status");
+            var spec = await store.Db.AiApiSpecs.SingleAsync(x => x.Api == api);
+            spec.BaseUrl = $"https://{api}.example.test";
+            spec.AuthType = "bearer";
+            spec.AuthConfig = "{\"value\":\"token-" + api + "\"}";
+            await store.Db.SaveChangesAsync();
         }
-        var executor = new RecordingExecutor();
+        await store.Index.ReloadAsync();
+        var http = new HeaderCapture();
+        var executor = new RestOperationExecutor(store.Db, store.Index, new Mapping.PassthroughSecrets(), new Mapping.AllowAllGuard(), user, http,
+            new Mapping.NoAuth(), new Microsoft.Extensions.Configuration.ConfigurationBuilder().Build(), NullLogger<RestOperationExecutor>.Instance);
         var step = Step("rest_call", new { operation_id = "get_status" });
         // The first call pins the chosen API's manifest; that one is granted.
         await RestStep(executor, store.Gate(user, store.Guard(user))).ExecuteAsync(step, default);
         await new ToolGrantService(store.Db, owner, Kit.Audit(store.Db, owner)).SetGrantAsync(ids["aaa-api"], "operation:get_status", user.UserId, true, default);
-        executor.Calls.Clear();
+        http.Sent.Clear();
 
-        Assert.True((await RestStep(executor, store.Gate(user, store.Guard(user))).ExecuteAsync(step, default)).Success);
-        Assert.Equal(("get_status", (string?)"aaa-api"), Assert.Single(executor.Calls));
+        var ran = await RestStep(executor, store.Gate(user, store.Guard(user))).ExecuteAsync(step, default);
+        Assert.True(ran.Success, ran.Error);
+        var sent = Assert.Single(http.Sent);
+        Assert.StartsWith("https://aaa-api.example.test/", sent.Url);
+        Assert.Equal("Bearer token-aaa-api", sent.Auth);
 
         // A deny on the API that is not chosen changes nothing; a deny on the chosen one refuses.
         store.Db.UserToolPermissions.Add(new UserToolPermission
@@ -962,6 +1086,7 @@ public class HubResolutionParityTests
         });
         await store.Db.SaveChangesAsync();
         Assert.True((await RestStep(executor, store.Gate(user, store.Guard(user))).ExecuteAsync(step, default)).Success);
+        Assert.Equal(2, http.Sent.Count);
         store.Db.UserToolPermissions.Add(new UserToolPermission
         {
             UserToolPermissionId = Guid.NewGuid(), UserId = user.UserId, ToolDomain = PermissionCatalog.ApiPrefix + "aaa-api",
@@ -969,6 +1094,8 @@ public class HubResolutionParityTests
         });
         await store.Db.SaveChangesAsync();
         Assert.Equal(ToolCallRefusal.ResourceDenied, (await RestStep(executor, store.Gate(user, store.Guard(user))).ExecuteAsync(step, default)).ErrorCode);
+        Assert.Equal(2, http.Sent.Count);
+        Assert.DoesNotContain(http.Sent, x => x.Url.Contains("zzz-api") || x.Auth == "Bearer token-zzz-api");
     }
 
     // A source naming someone else's owner-only spec contributes no deny keys: it is as absent as a

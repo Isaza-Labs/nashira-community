@@ -98,14 +98,14 @@ public class PermissionsController : ControllerBase
         foreach (var item in request.Permissions)
         {
             // Case is preserved: an MCP server's key carries its name, and "Splunk" is
-            // not "splunk" on the screen even though the guard compares case-insensitively.
+            // not "splunk" on the screen. Which row this is follows the guard's rule
+            // (PermissionCatalog.SameTarget): an API is its exact name.
             var domain = (item.ToolDomain ?? string.Empty).Trim();
             if (!await _catalog.ExistsAsync(domain, ct))
                 throw new ValidationException(
                     $"unknown permission target '{item.ToolDomain}' — see GET /api/permissions/domains");
 
-            var row = existing.FirstOrDefault(p =>
-                string.Equals(p.ToolDomain, domain, StringComparison.OrdinalIgnoreCase));
+            var row = existing.FirstOrDefault(p => PermissionCatalog.SameTarget(p.ToolDomain, domain));
 
             if (item.Inherit == true)
             {

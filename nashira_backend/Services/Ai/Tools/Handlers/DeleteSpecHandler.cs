@@ -1,4 +1,5 @@
 using System.Text.Json;
+using nashira_backend.Services.Ai.Enforcement;
 using Microsoft.EntityFrameworkCore;
 using nashira_backend.Data.Db;
 using nashira_backend.Services.Ai.Specs;
@@ -39,9 +40,12 @@ public sealed class DeleteSpecHandler : IToolHandler
         if (Str(args, "spec_id")?.Trim() is { Length: > 0 } sid && Guid.TryParse(sid, out var id))
             row = await _db.AiApiSpecs.FirstOrDefaultAsync(
                 s => s.AiApiSpecId == id && s.IsActive, ct);
-        else if (Str(args, "api")?.Trim().ToLowerInvariant() is { Length: > 0 } api)
+        // An API is its exact name: two names that differ only by case are two APIs.
+        else if (Str(args, "api")?.Trim() is { Length: > 0 } api)
             row = await _db.AiApiSpecs.FirstOrDefaultAsync(
                 s => s.Api == api && s.IsActive, ct);
+        // Someone else's owner-only hub spec is a missing one.
+        if (row is not null && await _db.SpecHiddenFromAsync(row, _user, ct)) row = null;
 
         if (row is null) return Err("api spec not found (pass a valid spec_id or api)");
 

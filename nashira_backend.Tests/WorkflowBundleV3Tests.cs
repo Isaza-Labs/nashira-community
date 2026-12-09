@@ -395,6 +395,211 @@ public class WorkflowBundleV3Tests
         Assert.Equal("list_devices", Overrides(again.Nodes, "step").GetProperty("action").GetString());
     }
 
+    // An import maps a bundle's integration only to one the importer may see: someone else's owner-only
+    // hub integration with the slug is not a match (the node keeps the bundle's key, as with no match),
+    // and a visible integration is preferred to it.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task An_import_never_binds_to_an_integration_the_importer_may_not_see(bool visibleToo)
+    {
+        var source = NewDb();
+        source.Integrations.Add(new IntegrationEntity
+        {
+            IntegrationId = Guid.NewGuid(), Name = "NetBox Bogota", Slug = "netbox", Type = "netbox", BaseUrl = "https://nb", IsActive = true, Enabled = true,
+        });
+        var call = Snippet("call", "integration_action");
+        source.Snippets.Add(call);
+        var wf = Workflow("audit", Raw(call.SnippetId, """{"integration":"NetBox Bogota","action":"list_devices"}"""), Chain);
+        source.Workflows.Add(wf);
+        await source.SaveChangesAsync();
+        var bundle = await NewService(source).BuildAsync(wf.WorkflowId, default);
+
+        async Task<string?> ImportInto(bool withHidden)
+        {
+            var target = NewDb();
+            if (withHidden)
+                target.Integrations.Add(new IntegrationEntity
+                {
+                    IntegrationId = new Guid("00000000-0000-0000-0000-000000000001"), Name = "Someone's NetBox", Slug = "netbox", Type = "netbox", BaseUrl = "https://private", IsActive = true,
+                    Enabled = true, Origin = nashira_backend.Data.Models.ConnectionOrigin.Hub, OwnerUserId = Guid.NewGuid(),
+                    Visibility = nashira_backend.Data.Models.ConnectionVisibility.OwnerOnly,
+                });
+            if (visibleToo)
+                target.Integrations.Add(new IntegrationEntity
+                {
+                    IntegrationId = Guid.NewGuid(), Name = "NetBox (prod)", Slug = "netbox", Type = "netbox", BaseUrl = "https://nb.prod", IsActive = true, Enabled = true,
+                });
+            await target.SaveChangesAsync();
+            try
+            {
+                var imported = await NewService(target).ImportAsync(WorkflowBundleReader.Parse(Wire(bundle)), null, null, default);
+                return Overrides(Json(imported.Workflow.NodesJson), "step").GetProperty("integration").GetString();
+            }
+            catch (nashira_backend.Exceptions.ValidationException e)
+            {
+                // Nothing to bind to: refused as missing.
+                return "refused: " + e.Message;
+            }
+        }
+
+        var without = await ImportInto(withHidden: false);
+        var with = await ImportInto(withHidden: true);
+        Assert.Equal(without, with);
+        Assert.NotEqual("Someone's NetBox", with);
+        if (visibleToo) Assert.Equal("NetBox (prod)", with);
+        else Assert.StartsWith("refused: [bundle_dependencies_missing]", with);
+    }
+
+    private static readonly Guid LowId = new("00000000-0000-0000-0000-000000000001");
+    private static readonly Guid HighId = new("ffffffff-ffff-ffff-ffff-ffffffffffff");
+
+    private static IntegrationEntity PrivateIntegration(string name, string slug, bool active = true) => new()
+    {
+        IntegrationId = LowId, Name = name, Slug = slug, Type = "netbox", BaseUrl = "https://private.example.test", IsActive = active, Enabled = true,
+        Origin = nashira_backend.Data.Models.ConnectionOrigin.Hub, OwnerUserId = Guid.NewGuid(),
+        Visibility = nashira_backend.Data.Models.ConnectionVisibility.OwnerOnly,
+    };
+
+    private static nashira_backend.Data.Models.McpServer PrivateServer(string name) => new()
+    {
+        McpServerId = LowId, Name = name, Transport = "http", Url = "https://private-mcp.example.test", IsActive = true,
+        Origin = nashira_backend.Data.Models.ConnectionOrigin.Hub, OwnerUserId = Guid.NewGuid(),
+        Visibility = nashira_backend.Data.Models.ConnectionVisibility.OwnerOnly,
+    };
+
+    // Export: someone else's owner-only integration or MCP server with the name a node uses is not in the
+    // bundle (no id, slug, name, URL, actions or transport), as one that does not exist; next to a visible
+    // one with the name, only the visible one is, and its slug is the one the node carries.
+    [Theory]
+    [InlineData("integration", false)]
+    [InlineData("integration", true)]
+    [InlineData("mcp", false)]
+    [InlineData("mcp", true)]
+    public async Task An_export_never_carries_a_connection_the_exporter_may_not_see(string kind, bool visibleToo)
+    {
+        async Task<(string Dependencies, string Overrides)> Export(bool withHidden)
+        {
+            var db = NewDb();
+            var step = kind == "integration" ? Snippet("call", "integration_action") : Snippet("ask", "mcp_call");
+            step.SnippetId = LowId;
+            db.Snippets.Add(step);
+            if (withHidden)
+            {
+                if (kind == "integration")
+                {
+                    db.Integrations.Add(PrivateIntegration("NetBox Bogota", "netbox-private"));
+                    db.IntegrationActions.Add(new nashira_backend.Data.Models.IntegrationAction
+                    {
+                        IntegrationActionId = Guid.NewGuid(), IntegrationId = LowId, Name = "private_action", OperationId = "private_action",
+                        Method = "DELETE", Path = "/private/", Enabled = true, IsActive = true,
+                    });
+                }
+                else db.McpServers.Add(PrivateServer("docs"));
+            }
+            if (visibleToo)
+            {
+                if (kind == "integration")
+                    db.Integrations.Add(new IntegrationEntity
+                    {
+                        IntegrationId = HighId, Name = "NetBox Bogota", Slug = "netbox", Type = "netbox", BaseUrl = "https://nb", IsActive = true, Enabled = true,
+                    });
+                else db.McpServers.Add(new nashira_backend.Data.Models.McpServer { McpServerId = HighId, Name = "docs", Transport = "sse", IsActive = true });
+            }
+            var wf = Workflow("audit", Raw(LowId, kind == "integration"
+                ? """{"integration":"NetBox Bogota","action":"list_devices"}"""
+                : """{"server":"docs","tool":"search"}"""), Chain);
+            wf.WorkflowId = LowId;
+            db.Workflows.Add(wf);
+            await db.SaveChangesAsync();
+            var bundle = await NewService(db).BuildAsync(wf.WorkflowId, default);
+            var deps = JsonSerializer.Serialize(kind == "integration" ? (object)bundle.Dependencies.Integrations : bundle.Dependencies.McpServers,
+                WorkflowBundleReader.SerializerOptions);
+            return (deps, Overrides(bundle.Nodes, "step").GetRawText());
+        }
+
+        var without = await Export(withHidden: false);
+        var with = await Export(withHidden: true);
+        Assert.Equal(without, with);
+        foreach (var leak in new[] { LowId.ToString(), "netbox-private", "private.example.test", "private_action", "private-mcp" })
+            Assert.DoesNotContain(leak, with.Dependencies + with.Overrides);
+        if (visibleToo && kind == "integration") Assert.Contains("\"netbox\"", with.Overrides);
+    }
+
+    private static WorkflowBundle McpBundle(string secretsJson) => WorkflowBundleReader.Parse($$$"""
+        {"kind":"flow_weaver.workflow_bundle","schema_version":"v3",
+         "requires":{"snippet_types":["mcp_call"],"capabilities":[],"secrets":{{{secretsJson}}}},
+         "workflow":{"name":"wf"},
+         "nodes":[{"id":"ask","snippet_id":"{{{LowId}}}","config_overrides":{"server":"docs","tool":"search"}}],
+         "edges":[],
+         "dependencies":{"snippets":[{"id":"{{{LowId}}}","name":"ask","type":"mcp_call","target_mode":"once"}],
+                         "mcp_servers":[{"id":"{{{Guid.NewGuid()}}}","name":"docs","transport":"http"}]}}
+        """);
+
+    private static async Task<string> ImportOutcome(AppDbContext db, WorkflowBundle bundle)
+    {
+        try
+        {
+            var imported = await NewService(db).ImportAsync(bundle, null, null, default);
+            return "imported: " + string.Join(" | ", imported.Notes.Where(n => n.Contains("secret", StringComparison.Ordinal)));
+        }
+        catch (nashira_backend.Exceptions.ValidationException e)
+        {
+            return "refused: " + e.Message;
+        }
+    }
+
+    // Import: the bundle's MCP server is found only among servers the importer may see.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task An_import_never_finds_an_mcp_server_the_importer_may_not_see(bool visibleToo)
+    {
+        async Task<string> Import(bool withHidden)
+        {
+            var db = NewDb();
+            if (withHidden) db.McpServers.Add(PrivateServer("docs"));
+            if (visibleToo) db.McpServers.Add(new nashira_backend.Data.Models.McpServer { McpServerId = Guid.NewGuid(), Name = "docs", Transport = "http", IsActive = true });
+            await db.SaveChangesAsync();
+            return await ImportOutcome(db, McpBundle("[]"));
+        }
+
+        var without = await Import(withHidden: false);
+        var with = await Import(withHidden: true);
+        Assert.Equal(without, with);
+        Assert.StartsWith(visibleToo ? "imported" : "refused: [bundle_dependencies_missing]", with);
+    }
+
+    // Import: an integration secret reference resolves only through an integration the importer may see;
+    // a hidden one leaves the same "does not resolve" note as a missing one (by name and by id).
+    [Theory]
+    [InlineData("name", false)]
+    [InlineData("name", true)]
+    [InlineData("id", false)]
+    public async Task An_integration_secret_reference_resolves_only_through_a_visible_integration(string by, bool visibleToo)
+    {
+        async Task<string> Import(bool withHidden)
+        {
+            var db = NewDb();
+            db.McpServers.Add(new nashira_backend.Data.Models.McpServer { McpServerId = Guid.NewGuid(), Name = "docs", Transport = "http", IsActive = true });
+            if (withHidden) db.Integrations.Add(PrivateIntegration("Private Box", "private-box"));
+            if (visibleToo)
+                db.Integrations.Add(new IntegrationEntity
+                {
+                    IntegrationId = Guid.NewGuid(), Name = "Private Box", Slug = "private-box-shared", Type = "generic", BaseUrl = "https://visible", IsActive = true, Enabled = true,
+                });
+            await db.SaveChangesAsync();
+            var key = by == "name" ? "Private Box" : LowId.ToString();
+            return await ImportOutcome(db, McpBundle("[{\"ref\":\"${secret:integration:" + key + ":token}\",\"used_by\":[\"ask\"]}]"));
+        }
+
+        var without = await Import(withHidden: false);
+        var with = await Import(withHidden: true);
+        Assert.Equal(without, with);
+        if (visibleToo) Assert.DoesNotContain("does not resolve", with);
+        else Assert.Contains("does not resolve", with);
+    }
+
     [Fact]
     public async Task A_legacy_key_without_a_mapping_is_refused_naming_the_node_and_the_key()
     {

@@ -73,12 +73,13 @@ public sealed class PostgresTests(PostgresDatabase pg) : IClassFixture<PostgresD
     private const string Phase23 = "20261206030000_Phase23_HybridP0";
     private const string Phase24 = "20261206203849_Phase24_HybridP1Enforcement";
     private const string Phase25 = "20261206230903_Phase25_HybridP1AdminBaseline";
+    private const string Phase26 = "20261209090000_Phase26_HybridP1ConnectionUniqueness";
 
     [PostgresFact]
     public async Task Every_migration_runs_and_the_p1_migrations_go_down_and_up_again()
     {
         await using var db = pg.NewContext();
-        Assert.Equal(Phase25, (await db.Database.GetAppliedMigrationsAsync()).Last());
+        Assert.Equal(Phase26, (await db.Database.GetAppliedMigrationsAsync()).Last());
         Assert.Empty(await db.Database.GetPendingMigrationsAsync());
 
         var migrator = db.GetService<IMigrator>();
@@ -88,6 +89,8 @@ public sealed class PostgresTests(PostgresDatabase pg) : IClassFixture<PostgresD
         Assert.Equal(Phase24, (await db.Database.GetAppliedMigrationsAsync()).Last());
         await migrator.MigrateAsync(Phase25);
         Assert.Equal(Phase25, (await db.Database.GetAppliedMigrationsAsync()).Last());
+        await migrator.MigrateAsync(Phase26);
+        Assert.Equal(Phase26, (await db.Database.GetAppliedMigrationsAsync()).Last());
 
         // Existing rows (and any insert that does not say) are legacy: the column default in the database.
         await using var conn = new NpgsqlConnection(pg.ConnectionString);
@@ -569,5 +572,378 @@ public sealed class PostgresTests(PostgresDatabase pg) : IClassFixture<PostgresD
             db.ToolGrants.Add(Grant(null));
             await Assert.ThrowsAsync<DbUpdateException>(() => db.SaveChangesAsync());
         }
+    }
+
+    // ── connection names and slugs: unique per audience ────────────────────
+
+    // Rows everyone can see are unique among themselves (names among live rows, slugs among all); an
+    // owner-only hub row is unique among its owner's own; a name or slug held privately is free to anyone
+    // else, and to the owner when the other row is visible to everyone.
+    [PostgresFact]
+    public async Task Connection_names_and_slugs_are_unique_per_audience()
+    {
+        var a = Guid.NewGuid();
+        var b = Guid.NewGuid();
+        var tag = Guid.NewGuid().ToString("N")[..8];
+        Data.Models.Integration Row(string name, string slug, string origin, string visibility, Guid? owner, bool active = true)
+        {
+            var row = new Data.Models.Integration
+            {
+                IntegrationId = Guid.NewGuid(), Name = name + tag, Slug = slug + tag, Type = "generic", BaseUrl = "https://x.example.test",
+                IsActive = active, Enabled = true, Origin = origin, OwnerUserId = owner, CreatedAt = DateTime.UtcNow, UpdatedAt = DateTime.UtcNow,
+            };
+            row.Visibility = visibility;
+            return row;
+        }
+        async Task<bool> Saves(params Data.Models.Integration[] rows)
+        {
+            await using var db = pg.NewContext();
+            db.Integrations.AddRange(rows);
+            try { await db.SaveChangesAsync(); return true; }
+            catch (DbUpdateException) { return false; }
+        }
+        const string hub = ConnectionOrigin.Hub, legacy = ConnectionOrigin.Legacy;
+        const string own = ConnectionVisibility.OwnerOnly, shared = ConnectionVisibility.Shared;
+        try
+        {
+
+        // Someone's private name and slug, then everyone else's row with the same name and slug: both stand.
+        Assert.True(await Saves(Row("Billing", "billing", hub, own, a)));
+        Assert.True(await Saves(Row("Billing", "billing", legacy, shared, b)));
+        // Another owner's private row with that name and slug: stands too.
+        Assert.True(await Saves(Row("Billing", "billing", hub, own, b)));
+        // The same owner twice, privately: refused (name, then slug).
+        Assert.False(await Saves(Row("Billing", "billing-2", hub, own, a)));
+        Assert.False(await Saves(Row("Billing 2", "billing", hub, own, a)));
+        // Twice for everyone (legacy, or a shared hub row): refused.
+        Assert.False(await Saves(Row("Billing", "billing-3", hub, shared, a)));
+        Assert.False(await Saves(Row("Billing 3", "billing", legacy, shared, null)));
+        // A deleted row frees its name but keeps its slug (an import matches on it).
+        Assert.True(await Saves(Row("Gone", "gone", legacy, shared, null, active: false)));
+        Assert.True(await Saves(Row("Gone", "gone-2", legacy, shared, null)));
+        Assert.False(await Saves(Row("Gone 2", "gone", legacy, shared, null)));
+
+        // MCP servers: names, the same way.
+        async Task<bool> Server(string name, string origin, string visibility, Guid? owner)
+        {
+            await using var db = pg.NewContext();
+            var row = new McpServer
+            {
+                McpServerId = Guid.NewGuid(), Name = name + tag, Transport = McpServer.TransportHttp, Url = "https://mcp.example.test", IsActive = true, Enabled = true,
+                Origin = origin, OwnerUserId = owner, CreatedAt = DateTime.UtcNow, UpdatedAt = DateTime.UtcNow,
+            };
+            row.Visibility = visibility;
+            db.McpServers.Add(row);
+            try { await db.SaveChangesAsync(); return true; }
+            catch (DbUpdateException) { return false; }
+        }
+        Assert.True(await Server("srv", hub, own, a));
+        Assert.True(await Server("srv", legacy, shared, null));
+        Assert.True(await Server("srv", hub, own, b));
+        Assert.False(await Server("srv", hub, own, a));
+        Assert.False(await Server("srv", hub, shared, b));
+        }
+        finally
+        {
+            // The rows shared across audiences would stop the migrations going down (by design), and the
+            // database is shared with the other tests here.
+            await using var db = pg.NewContext();
+            db.Integrations.RemoveRange(await db.Integrations.Where(i => i.Name.EndsWith(tag)).ToListAsync());
+            db.McpServers.RemoveRange(await db.McpServers.Where(s => s.Name.EndsWith(tag)).ToListAsync());
+            await db.SaveChangesAsync();
+        }
+    }
+
+    // ── a lost race on a name answers 409 with the caller's own name ───────
+
+    // Inserts a row (with another context) just before the controller's first save of a connection, as a
+    // concurrent request would, after the controller's own check passed.
+    private sealed class RaceOnSave(Func<Task> before) : Microsoft.EntityFrameworkCore.Diagnostics.SaveChangesInterceptor
+    {
+        private bool _fired;
+        public override async ValueTask<Microsoft.EntityFrameworkCore.Diagnostics.InterceptionResult<int>> SavingChangesAsync(
+            Microsoft.EntityFrameworkCore.Diagnostics.DbContextEventData eventData,
+            Microsoft.EntityFrameworkCore.Diagnostics.InterceptionResult<int> result, CancellationToken cancellationToken = default)
+        {
+            if (!_fired && eventData.Context!.ChangeTracker.Entries().Any(e =>
+                    e.Entity is Data.Models.Integration or McpServer && e.State is EntityState.Added or EntityState.Modified))
+            {
+                _fired = true;
+                await before();
+            }
+            return result;
+        }
+    }
+
+    private static T Proxy<T>() where T : class => System.Reflection.DispatchProxy.Create<T, HiddenConnectionReadsTests.Nothing>();
+
+    [PostgresFact]
+    public async Task A_lost_race_on_a_name_answers_409_with_the_callers_own_name_only()
+    {
+        var tag = Guid.NewGuid().ToString("N")[..8];
+        var admin = Kit.NewUser("admin");
+        async Task Other(string name, bool server)
+        {
+            await using var other = pg.NewContext();
+            if (server)
+                other.McpServers.Add(new McpServer
+                {
+                    McpServerId = Guid.NewGuid(), Name = name, Url = "https://other-mcp.example.test", IsActive = true, Enabled = true,
+                    CreatedAt = DateTime.UtcNow, UpdatedAt = DateTime.UtcNow,
+                });
+            else
+                other.Integrations.Add(new Data.Models.Integration
+                {
+                    IntegrationId = Guid.NewGuid(), Name = name, Slug = "other-" + Guid.NewGuid().ToString("N")[..8], Type = "generic",
+                    BaseUrl = "https://other.example.test", IsActive = true, Enabled = true, CreatedAt = DateTime.UtcNow, UpdatedAt = DateTime.UtcNow,
+                });
+            await other.SaveChangesAsync();
+        }
+        nashira_backend.Controllers.IntegrationController Integrations(AppDbContext db) => new(db, admin, Proxy<Services.Integration.IIntegrationHealthChecker>(),
+            null!, Proxy<Services.Integration.IIntegrationCatalog>(), Kit.Audit(db, admin), Proxy<Services.Integration.IIntegrationOAuthTokenService>());
+        nashira_backend.Controllers.McpServerController Servers(AppDbContext db) =>
+            new(db, admin, Proxy<Services.Security.ISecretProtector>(), Proxy<Services.Mcp.IMcpServerService>(), Kit.Audit(db, admin));
+        static void Only(nashira_backend.Exceptions.ConflictException e, string code, string message)
+        {
+            Assert.Equal(409, e.Status);
+            Assert.Equal(code, e.Code);
+            Assert.Equal(message, e.Message);
+        }
+
+        try
+        {
+            // Integration create.
+            var name = "Race A " + tag;
+            await using (var db = pg.NewContext(new RaceOnSave(() => Other(name, server: false))))
+            {
+                var e = await Assert.ThrowsAsync<nashira_backend.Exceptions.ConflictException>(() => Integrations(db).Post(
+                    new Data.DTos.Integration.CreateIntegration { Name = name, Type = "generic", BaseUrl = "https://mine.example.test" }, default));
+                Only(e, "integration_name_taken", $"an integration named '{name}' already exists");
+            }
+            // Integration rename (an update).
+            Guid mine;
+            await using (var db = pg.NewContext())
+            {
+                var made = await Integrations(db).Post(new Data.DTos.Integration.CreateIntegration { Name = "Mine " + tag, Type = "generic", BaseUrl = "https://mine.example.test" }, default);
+                mine = ((Data.DTos.Integration.IntegrationResponse)((Microsoft.AspNetCore.Mvc.ObjectResult)made.Result!).Value!).IntegrationId;
+            }
+            var renamed = "Race B " + tag;
+            await using (var db = pg.NewContext(new RaceOnSave(() => Other(renamed, server: false))))
+            {
+                var e = await Assert.ThrowsAsync<nashira_backend.Exceptions.ConflictException>(() => Integrations(db).Update(mine,
+                    new Data.DTos.Integration.UpdateIntegration { Name = renamed }, default));
+                Only(e, "integration_name_taken", $"an integration named '{renamed}' already exists");
+            }
+            // MCP server create.
+            var srv = "race-c-" + tag;
+            await using (var db = pg.NewContext(new RaceOnSave(() => Other(srv, server: true))))
+            {
+                var e = await Assert.ThrowsAsync<nashira_backend.Exceptions.ConflictException>(() => Servers(db).Post(
+                    new Data.DTos.Mcp.CreateMcpServer { Name = srv, Url = "https://mine-mcp.example.test" }, default));
+                Only(e, "mcp_server_name_taken", $"an MCP server named '{srv}' already exists");
+            }
+            // MCP server rename.
+            Guid mineServer;
+            await using (var db = pg.NewContext())
+            {
+                var made = await Servers(db).Post(new Data.DTos.Mcp.CreateMcpServer { Name = "mine-" + tag, Url = "https://mine-mcp.example.test" }, default);
+                mineServer = ((Data.DTos.Mcp.McpServerResponse)((Microsoft.AspNetCore.Mvc.ObjectResult)made.Result!).Value!).McpServerId;
+            }
+            var srv2 = "race-d-" + tag;
+            await using (var db = pg.NewContext(new RaceOnSave(() => Other(srv2, server: true))))
+            {
+                var e = await Assert.ThrowsAsync<nashira_backend.Exceptions.ConflictException>(() => Servers(db).Update(mineServer,
+                    new Data.DTos.Mcp.UpdateMcpServer { Name = srv2 }, default));
+                Only(e, "mcp_server_name_taken", $"an MCP server named '{srv2}' already exists");
+            }
+        }
+        finally
+        {
+            await using var db = pg.NewContext();
+            db.Integrations.RemoveRange(await db.Integrations.Where(i => i.Name.EndsWith(tag)).ToListAsync());
+            db.McpServers.RemoveRange(await db.McpServers.Where(s => s.Name.EndsWith(tag)).ToListAsync());
+            await db.SaveChangesAsync();
+        }
+    }
+
+    // ── owner-only hub rows always have an owner, in the database too ──────
+
+    [PostgresFact]
+    public async Task The_database_refuses_a_live_owner_only_hub_row_with_no_owner()
+    {
+        var tag = Guid.NewGuid().ToString("N")[..8];
+        Data.Models.Integration Row(Guid? owner, bool active) => new()
+        {
+            IntegrationId = Guid.NewGuid(), Name = "Ownerless " + tag + (active ? "" : " old"), Slug = "ownerless-" + tag + (active ? "" : "-old"),
+            Type = "generic", BaseUrl = "https://x.example.test", IsActive = active, Enabled = true, Origin = ConnectionOrigin.Hub, OwnerUserId = owner,
+            Visibility = ConnectionVisibility.OwnerOnly, CreatedAt = DateTime.UtcNow, UpdatedAt = DateTime.UtcNow,
+        };
+        async Task<bool> Saves(Action<AppDbContext> change)
+        {
+            await using var db = pg.NewContext(); // no interceptor: only the database decides
+            change(db);
+            try { await db.SaveChangesAsync(); return true; }
+            catch (DbUpdateException e) when (e.InnerException is Npgsql.PostgresException { SqlState: "23514" }) { return false; }
+        }
+        try
+        {
+            Assert.False(await Saves(db => db.Integrations.Add(Row(null, active: true))));
+            Assert.False(await Saves(db => db.McpServers.Add(new McpServer
+            {
+                McpServerId = Guid.NewGuid(), Name = "ownerless-" + tag, Url = "https://x.example.test", IsActive = true, Enabled = true,
+                Origin = ConnectionOrigin.Hub, OwnerUserId = null, Visibility = ConnectionVisibility.OwnerOnly, CreatedAt = DateTime.UtcNow, UpdatedAt = DateTime.UtcNow,
+            })));
+            // A deleted row is out of every live index and may keep no owner (what the migration leaves).
+            Assert.True(await Saves(db => db.Integrations.Add(Row(null, active: false))));
+            // An owned row may not lose its owner.
+            var owned = Row(Guid.NewGuid(), active: true);
+            Assert.True(await Saves(db => db.Integrations.Add(owned)));
+            Assert.False(await Saves(db =>
+            {
+                db.Integrations.Attach(owned);
+                owned.OwnerUserId = null;
+            }));
+        }
+        finally
+        {
+            await using var db = pg.NewContext();
+            db.Integrations.RemoveRange(await db.Integrations.Where(i => i.Name.StartsWith("Ownerless " + tag)).ToListAsync());
+            await db.SaveChangesAsync();
+        }
+    }
+
+    // ── someone else's deleted private slug does not show through the suffix ─
+
+    [PostgresFact]
+    public async Task A_create_next_to_a_deleted_private_slug_keeps_the_plain_slug()
+    {
+        var tag = Guid.NewGuid().ToString("N")[..8];
+        var slug = "deleted-" + tag;
+        try
+        {
+            await using (var db = pg.NewContext())
+            {
+                db.Integrations.Add(new Data.Models.Integration
+                {
+                    IntegrationId = Guid.NewGuid(), Name = "Private " + tag, Slug = slug, Type = "generic", BaseUrl = "https://private.example.test",
+                    IsActive = false, Enabled = true, Origin = ConnectionOrigin.Hub, OwnerUserId = Guid.NewGuid(), Visibility = ConnectionVisibility.OwnerOnly,
+                    CreatedAt = DateTime.UtcNow, UpdatedAt = DateTime.UtcNow,
+                });
+                await db.SaveChangesAsync();
+            }
+            var admin = Kit.NewUser("admin");
+            await using var mine = pg.NewContext();
+            var made = await new nashira_backend.Controllers.IntegrationController(mine, admin, Proxy<Services.Integration.IIntegrationHealthChecker>(),
+                    null!, Proxy<Services.Integration.IIntegrationCatalog>(), Kit.Audit(mine, admin), Proxy<Services.Integration.IIntegrationOAuthTokenService>())
+                .Post(new Data.DTos.Integration.CreateIntegration { Name = slug, Type = "generic", BaseUrl = "https://mine.example.test" }, default);
+            Assert.Equal(slug, ((Data.DTos.Integration.IntegrationResponse)((Microsoft.AspNetCore.Mvc.ObjectResult)made.Result!).Value!).Slug);
+        }
+        finally
+        {
+            await using var db = pg.NewContext();
+            db.Integrations.RemoveRange(await db.Integrations.Where(i => i.Slug == slug || i.Name.EndsWith(tag)).ToListAsync());
+            await db.SaveChangesAsync();
+        }
+    }
+}
+
+// Going down from Phase26 while a name is shared across audiences: on its own database, because the
+// rows that make it fail have to stay while it is tried.
+public sealed class ConnectionUniquenessDownPostgresTests(PostgresDatabase pg) : IClassFixture<PostgresDatabase>
+{
+    private const string Phase25 = "20261206230903_Phase25_HybridP1AdminBaseline";
+    private const string Phase26 = "20261209090000_Phase26_HybridP1ConnectionUniqueness";
+    private static readonly string[] Indexes =
+    [
+        "IX_integrations_Name", "IX_integrations_OwnerUserId_Name", "IX_integrations_Slug", "IX_integrations_OwnerUserId_Slug",
+        "IX_mcp_servers_Name", "IX_mcp_servers_OwnerUserId_Name",
+    ];
+    private static readonly string[] Checks = ["CK_integrations_owner_only_has_owner", "CK_mcp_servers_owner_only_has_owner"];
+
+    private async Task<(int Indexes, int Checks, string? FilterName)> SchemaAsync()
+    {
+        await using var conn = new NpgsqlConnection(pg.ConnectionString);
+        await conn.OpenAsync();
+        await using var ix = new NpgsqlCommand("SELECT count(*) FROM pg_indexes WHERE indexname = ANY(@n)", conn);
+        ix.Parameters.AddWithValue("n", Indexes);
+        await using var ck = new NpgsqlCommand("SELECT count(*) FROM pg_constraint WHERE conname = ANY(@n)", conn);
+        ck.Parameters.AddWithValue("n", Checks);
+        await using var def = new NpgsqlCommand("SELECT indexdef FROM pg_indexes WHERE indexname = 'IX_integrations_Name'", conn);
+        return ((int)(long)(await ix.ExecuteScalarAsync())!, (int)(long)(await ck.ExecuteScalarAsync())!, (string?)await def.ExecuteScalarAsync());
+    }
+
+    [PostgresFact]
+    public async Task Going_down_with_a_name_shared_across_audiences_fails_changes_nothing_and_succeeds_once_it_is_gone()
+    {
+        var privateId = Guid.NewGuid();
+        await using (var db = pg.NewContext())
+        {
+            db.Integrations.Add(new Data.Models.Integration
+            {
+                IntegrationId = Guid.NewGuid(), Name = "Dup", Slug = "dup", Type = "generic", BaseUrl = "https://a.example.test", IsActive = true,
+                Enabled = true, CreatedAt = DateTime.UtcNow, UpdatedAt = DateTime.UtcNow,
+            });
+            db.Integrations.Add(new Data.Models.Integration
+            {
+                IntegrationId = privateId, Name = "Dup", Slug = "dup", Type = "generic", BaseUrl = "https://b.example.test", IsActive = true, Enabled = true,
+                Origin = ConnectionOrigin.Hub, OwnerUserId = Guid.NewGuid(), Visibility = ConnectionVisibility.OwnerOnly,
+                CreatedAt = DateTime.UtcNow, UpdatedAt = DateTime.UtcNow,
+            });
+            await db.SaveChangesAsync();
+        }
+        var before = await SchemaAsync();
+        Assert.Equal((6, 2), (before.Indexes, before.Checks));
+
+        await using (var db = pg.NewContext())
+        {
+            var migrator = db.GetService<IMigrator>();
+            await Assert.ThrowsAsync<Npgsql.PostgresException>(() => migrator.MigrateAsync(Phase25));
+            Assert.Equal(Phase26, (await db.Database.GetAppliedMigrationsAsync()).Last());
+        }
+        // Rolled back as one: every Phase26 index (the filtered one as it was) and both checks are there.
+        Assert.Equal(before, await SchemaAsync());
+
+        await using (var db = pg.NewContext())
+        {
+            db.Integrations.Remove(await db.Integrations.SingleAsync(i => i.IntegrationId == privateId));
+            await db.SaveChangesAsync();
+            var migrator = db.GetService<IMigrator>();
+            await migrator.MigrateAsync(Phase25);
+            Assert.Equal(Phase25, (await db.Database.GetAppliedMigrationsAsync()).Last());
+            Assert.Equal((0, 0), ((await SchemaAsync()).Indexes - 3, (await SchemaAsync()).Checks));
+            await migrator.MigrateAsync(Phase26);
+            Assert.Equal(Phase26, (await db.Database.GetAppliedMigrationsAsync()).Last());
+        }
+        Assert.Equal(before, await SchemaAsync());
+    }
+
+    // Up holds for existing data: a live owner-only hub row with no owner (nobody could see or use it) is
+    // deactivated, then the check is added; the row stays, out of every live index.
+    [PostgresFact]
+    public async Task Going_up_deactivates_an_ownerless_owner_only_row_instead_of_failing()
+    {
+        var ownerless = Guid.NewGuid();
+        await using (var db = pg.NewContext())
+        {
+            await db.GetService<IMigrator>().MigrateAsync(Phase25);
+            db.Integrations.Add(new Data.Models.Integration
+            {
+                IntegrationId = ownerless, Name = "Ownerless", Slug = "ownerless", Type = "generic", BaseUrl = "https://x.example.test", IsActive = true,
+                Enabled = true, Origin = ConnectionOrigin.Hub, OwnerUserId = null, Visibility = ConnectionVisibility.OwnerOnly,
+                CreatedAt = DateTime.UtcNow, UpdatedAt = DateTime.UtcNow,
+            });
+            await db.SaveChangesAsync();
+            await db.GetService<IMigrator>().MigrateAsync(Phase26);
+            Assert.Equal(Phase26, (await db.Database.GetAppliedMigrationsAsync()).Last());
+        }
+        await using (var db = pg.NewContext())
+        {
+            var row = await db.Integrations.AsNoTracking().SingleAsync(i => i.IntegrationId == ownerless);
+            Assert.False(row.IsActive);
+            Assert.Null(row.OwnerUserId);
+            db.Integrations.Remove(await db.Integrations.SingleAsync(i => i.IntegrationId == ownerless));
+            await db.SaveChangesAsync();
+        }
+        Assert.Equal((6, 2), ((await SchemaAsync()).Indexes, (await SchemaAsync()).Checks));
     }
 }

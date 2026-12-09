@@ -66,8 +66,8 @@ public sealed class SetUserPermissionsHandler : IToolHandler
             if (!await _catalog.ExistsAsync(domain, ct))
                 return Err($"unknown tool_domain '{domain}' — call list_permission_domains for valid keys");
 
-            var row = existing.FirstOrDefault(p =>
-                string.Equals(p.ToolDomain, domain, StringComparison.OrdinalIgnoreCase));
+            // The guard's rule for which row this is: an API is its exact name.
+            var row = existing.FirstOrDefault(p => Permissions.PermissionCatalog.SameTarget(p.ToolDomain, domain));
 
             // Same three states as the HTTP endpoint: inherit removes the restriction,
             // which is not the same as granting nothing.

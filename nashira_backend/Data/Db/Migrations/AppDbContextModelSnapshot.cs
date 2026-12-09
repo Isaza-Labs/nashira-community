@@ -1297,14 +1297,26 @@ namespace nashira_backend.Data.Db.Migrations
 
                     b.HasIndex("Name")
                         .IsUnique()
-                        .HasFilter("\"IsActive\"");
+                        .HasFilter("\"IsActive\" AND NOT (\"Origin\" = 'hub' AND \"Visibility\" = 'owner_only')");
 
                     b.HasIndex("Slug")
-                        .IsUnique();
+                        .IsUnique()
+                        .HasFilter("NOT (\"Origin\" = 'hub' AND \"Visibility\" = 'owner_only')");
 
                     b.HasIndex("Type");
 
-                    b.ToTable("integrations", (string)null);
+                    b.HasIndex("OwnerUserId", "Name")
+                        .IsUnique()
+                        .HasFilter("\"IsActive\" AND \"Origin\" = 'hub' AND \"Visibility\" = 'owner_only'");
+
+                    b.HasIndex("OwnerUserId", "Slug")
+                        .IsUnique()
+                        .HasFilter("\"Origin\" = 'hub' AND \"Visibility\" = 'owner_only'");
+
+                    b.ToTable("integrations", null, t =>
+                        {
+                            t.HasCheckConstraint("CK_integrations_owner_only_has_owner", "NOT (\"IsActive\" AND \"Origin\" = 'hub' AND \"Visibility\" = 'owner_only' AND \"OwnerUserId\" IS NULL)");
+                        });
                 });
 
             modelBuilder.Entity("nashira_backend.Data.Models.IntegrationAction", b =>
@@ -1625,9 +1637,16 @@ namespace nashira_backend.Data.Db.Migrations
 
                     b.HasIndex("Name")
                         .IsUnique()
-                        .HasFilter("\"IsActive\"");
+                        .HasFilter("\"IsActive\" AND NOT (\"Origin\" = 'hub' AND \"Visibility\" = 'owner_only')");
 
-                    b.ToTable("mcp_servers", (string)null);
+                    b.HasIndex("OwnerUserId", "Name")
+                        .IsUnique()
+                        .HasFilter("\"IsActive\" AND \"Origin\" = 'hub' AND \"Visibility\" = 'owner_only'");
+
+                    b.ToTable("mcp_servers", null, t =>
+                        {
+                            t.HasCheckConstraint("CK_mcp_servers_owner_only_has_owner", "NOT (\"IsActive\" AND \"Origin\" = 'hub' AND \"Visibility\" = 'owner_only' AND \"OwnerUserId\" IS NULL)");
+                        });
                 });
 
             modelBuilder.Entity("nashira_backend.Data.Models.McpTool", b =>

@@ -1,3 +1,4 @@
+using nashira_backend.Services.Ai.Enforcement;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using Microsoft.EntityFrameworkCore;
@@ -159,8 +160,11 @@ public sealed class WorkflowBundleService : IWorkflowBundleService
 
         // Name or slug: a node authored here names its integration, one that arrived in
         // a bundle carries the slug the exporter wrote (§4). Both have to find the row.
+        // Only integrations the exporter may see: someone else's owner-only hub integration with the name or
+        // slug is not exported, as one that does not exist. Lowest id first (names are unique per audience).
         var integrations = await _db.Integrations.AsNoTracking()
-            .Where(i => i.IsActive && (integrationNames.Contains(i.Name) || integrationNames.Contains(i.Slug)))
+            .Where(i => i.IsActive && (integrationNames.Contains(i.Name) || integrationNames.Contains(i.Slug))).VisibleTo(_user)
+            .OrderBy(i => i.IntegrationId)
             .ToListAsync(ct);
 
         var bundleIntegrations = new List<BundleIntegration>();
@@ -194,7 +198,8 @@ public sealed class WorkflowBundleService : IWorkflowBundleService
         }
 
         var mcpServers = await _db.McpServers.AsNoTracking()
-            .Where(m => m.IsActive && serverNames.Contains(m.Name))
+            .Where(m => m.IsActive && serverNames.Contains(m.Name)).VisibleTo(_user)
+            .OrderBy(m => m.McpServerId)
             .Select(m => new BundleMcpServer { Id = m.McpServerId, Name = m.Name, Transport = m.Transport })
             .ToListAsync(ct);
 
@@ -223,8 +228,9 @@ public sealed class WorkflowBundleService : IWorkflowBundleService
         foreach (var i in integrations)
         {
             if (string.IsNullOrWhiteSpace(i.Slug)) continue;
-            integrationSlugs[i.Name] = i.Slug;
-            integrationSlugs[i.Slug] = i.Slug;
+            // The lowest id keeps a name or slug two visible integrations share.
+            integrationSlugs.TryAdd(i.Name, i.Slug);
+            integrationSlugs.TryAdd(i.Slug, i.Slug);
         }
         rootNodes = NodeReferences.WithPortableKeys(rootNodes, credentialNamesById, repositoryNamesById, integrationSlugs);
         foreach (var sub in subWorkflows)
@@ -420,8 +426,9 @@ public sealed class WorkflowBundleService : IWorkflowBundleService
             .Distinct(StringComparer.OrdinalIgnoreCase);
         foreach (var name in serverNames)
         {
+            // Only a server the importer may see: someone else's owner-only one is missing here.
             var exists = await _db.McpServers.AsNoTracking()
-                .AnyAsync(m => m.IsActive && m.Name.ToLower() == name.ToLower(), ct);
+                .Where(m => m.IsActive && m.Name.ToLower() == name.ToLower()).VisibleTo(_user).AnyAsync(ct);
             if (!exists) missing.Add($"MCP server '{name}'");
         }
 
@@ -699,9 +706,10 @@ public sealed class WorkflowBundleService : IWorkflowBundleService
             "ai_provider" => isGuid
                 ? await _db.AIProviders.AsNoTracking().AnyAsync(p => p.IsActive && p.AIProviderId == id, ct)
                 : await _db.AIProviders.AsNoTracking().AnyAsync(p => p.IsActive && p.Name == key, ct),
+            // As the resolver reads it: only an integration the importer may see.
             "integration" => isGuid
-                ? await _db.Integrations.AsNoTracking().AnyAsync(i => i.IsActive && i.IntegrationId == id, ct)
-                : await _db.Integrations.AsNoTracking().AnyAsync(i => i.IsActive && i.Name == key, ct),
+                ? await _db.Integrations.AsNoTracking().Where(i => i.IsActive && i.IntegrationId == id).VisibleTo(_user).AnyAsync(ct)
+                : await _db.Integrations.AsNoTracking().Where(i => i.IsActive && i.Name == key).VisibleTo(_user).AnyAsync(ct),
             "session" => true,
             _ => false,
         };
@@ -984,17 +992,18 @@ public sealed class WorkflowBundleService : IWorkflowBundleService
     private async Task<Data.Models.Integration?> ResolveIntegrationAsync(
         string? slug, string name, CancellationToken ct)
     {
+        // Only an integration the importer may see: someone else's owner-only hub integration is not a
+        // match, as one that does not exist (slugs and names are unique per audience; the lowest id wins).
+        var live = _db.Integrations.AsNoTracking().Where(i => i.IsActive).VisibleTo(_user);
         if (!string.IsNullOrWhiteSpace(slug))
         {
-            var bySlug = await _db.Integrations.AsNoTracking()
-                .FirstOrDefaultAsync(i => i.IsActive && i.Slug == slug, ct);
+            var bySlug = await live.Where(i => i.Slug == slug).OrderBy(i => i.IntegrationId).FirstOrDefaultAsync(ct);
             if (bySlug is not null) return bySlug;
         }
 
         // Exact, case-insensitive — never fuzzy. A near-miss here points a workflow at
         // the wrong system, with that system's credentials.
-        return await _db.Integrations.AsNoTracking()
-            .FirstOrDefaultAsync(i => i.IsActive && i.Name.ToLower() == name.ToLower(), ct);
+        return await live.Where(i => i.Name.ToLower() == name.ToLower()).OrderBy(i => i.IntegrationId).FirstOrDefaultAsync(ct);
     }
 
     private async Task<SnippetEntity?> ResolveSnippetAsync(BundleSnippet wanted, CancellationToken ct)

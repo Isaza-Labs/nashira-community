@@ -16,6 +16,7 @@ public class MigrationSnapshotTests
     private const string Phase23 = "20261206030000_Phase23_HybridP0";
     private const string Phase24 = "20261206203849_Phase24_HybridP1Enforcement";
     private const string Phase25 = "20261206230903_Phase25_HybridP1AdminBaseline";
+    private const string Phase26 = "20261209090000_Phase26_HybridP1ConnectionUniqueness";
 
     [Fact]
     public void The_model_has_no_changes_pending_against_the_snapshot()
@@ -25,13 +26,47 @@ public class MigrationSnapshotTests
     }
 
     [Fact]
-    public void Phase25_is_the_latest_migration_and_follows_Phase24_and_Phase23()
+    public void Phase26_is_the_latest_migration_and_follows_Phase25_Phase24_and_Phase23()
     {
         using var db = NpgsqlContext();
         var migrations = db.GetService<IMigrationsAssembly>().Migrations.Keys.Order(StringComparer.Ordinal).ToList();
-        Assert.Equal(Phase25, migrations[^1]);
-        Assert.Equal(Phase24, migrations[^2]);
-        Assert.Equal(Phase23, migrations[^3]);
+        Assert.Equal(Phase26, migrations[^1]);
+        Assert.Equal(Phase25, migrations[^2]);
+        Assert.Equal(Phase24, migrations[^3]);
+        Assert.Equal(Phase23, migrations[^4]);
+    }
+
+    // Connection names and slugs become unique per audience: the three old indexes are replaced, nothing
+    // else is touched, and going down restores them.
+    [Fact]
+    public void Phase26_replaces_only_the_connection_name_and_slug_indexes()
+    {
+        using var db = NpgsqlContext();
+        var migrator = db.GetService<IMigrator>();
+        var up = migrator.GenerateScript(fromMigration: Phase25, toMigration: Phase26);
+        const string own = "\"Origin\" = 'hub' AND \"Visibility\" = 'owner_only'";
+        Assert.Contains("CREATE UNIQUE INDEX \"IX_integrations_Name\" ON integrations (\"Name\") WHERE \"IsActive\" AND NOT (" + own + ");", up);
+        Assert.Contains("CREATE UNIQUE INDEX \"IX_integrations_OwnerUserId_Name\" ON integrations (\"OwnerUserId\", \"Name\") WHERE \"IsActive\" AND " + own + ";", up);
+        Assert.Contains("CREATE UNIQUE INDEX \"IX_integrations_Slug\" ON integrations (\"Slug\") WHERE NOT (" + own + ");", up);
+        Assert.Contains("CREATE UNIQUE INDEX \"IX_integrations_OwnerUserId_Slug\" ON integrations (\"OwnerUserId\", \"Slug\") WHERE " + own + ";", up);
+        Assert.Contains("CREATE UNIQUE INDEX \"IX_mcp_servers_Name\" ON mcp_servers (\"Name\") WHERE \"IsActive\" AND NOT (" + own + ");", up);
+        Assert.Contains("CREATE UNIQUE INDEX \"IX_mcp_servers_OwnerUserId_Name\" ON mcp_servers (\"OwnerUserId\", \"Name\") WHERE \"IsActive\" AND " + own + ";", up);
+        Assert.Equal(3, up.Split("DROP INDEX").Length - 1);
+        // A live owner-only hub row has an owner: rows without one are deactivated first, then the check.
+        const string check = "CHECK (NOT (\"IsActive\" AND " + own + " AND \"OwnerUserId\" IS NULL))";
+        foreach (var table in new[] { "integrations", "mcp_servers" })
+        {
+            Assert.Contains("UPDATE " + table + " SET \"IsActive\" = false WHERE \"IsActive\" AND " + own + " AND \"OwnerUserId\" IS NULL;", up);
+            Assert.Contains("ALTER TABLE " + table + " ADD CONSTRAINT \"CK_" + table + "_owner_only_has_owner\" " + check + ";", up);
+        }
+        Assert.True(up.IndexOf("UPDATE integrations", StringComparison.Ordinal) < up.IndexOf("ADD CONSTRAINT", StringComparison.Ordinal));
+        Assert.Equal(2, up.Split("ALTER TABLE").Length - 1);
+        var down = migrator.GenerateScript(fromMigration: Phase26, toMigration: Phase25);
+        Assert.Contains("ALTER TABLE integrations DROP CONSTRAINT \"CK_integrations_owner_only_has_owner\";", down);
+        Assert.Contains("ALTER TABLE mcp_servers DROP CONSTRAINT \"CK_mcp_servers_owner_only_has_owner\";", down);
+        Assert.Contains("CREATE UNIQUE INDEX \"IX_integrations_Slug\" ON integrations (\"Slug\");", down);
+        Assert.Contains("CREATE UNIQUE INDEX \"IX_integrations_Name\" ON integrations (\"Name\") WHERE \"IsActive\";", down);
+        Assert.Contains("CREATE UNIQUE INDEX \"IX_mcp_servers_Name\" ON mcp_servers (\"Name\") WHERE \"IsActive\";", down);
     }
 
     [Fact]

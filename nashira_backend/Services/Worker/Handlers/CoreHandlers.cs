@@ -684,9 +684,13 @@ public sealed class McpCallSnippetHandler : ISnippetHandler
         if (_gate is not null && !ArgumentText.Readable(request.Input))
             return SnippetResult.Fail(RestCallSnippetHandler.UnreadableInput, "bad_input");
 
-        var server = await _db.McpServers.AsNoTracking()
-            .FirstOrDefaultAsync(s => s.IsActive && s.Name == serverName, ct);
-        if (server is null)
+        // With the gate: the server its caller reaches by this name (one they may see first). Without it,
+        // the only live server with the name, as before.
+        var server = _gate is not null
+            ? await _gate.FindMcpServerAsync(serverName, ct)
+            : await _db.McpServers.AsNoTracking().FirstOrDefaultAsync(s => s.IsActive && s.Name == serverName, ct);
+        // Without the gate nothing could check a hub server: it is a missing one.
+        if (server is null || (_gate is null && server.Origin == Data.Models.ConnectionOrigin.Hub))
             return SnippetResult.Fail(UnknownServer, "not_found");
 
         var arguments = request.Input.TryGetProperty("arguments", out var a) && a.ValueKind == JsonValueKind.Object

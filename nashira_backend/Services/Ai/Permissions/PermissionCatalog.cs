@@ -81,13 +81,26 @@ public sealed class PermissionCatalog : IPermissionCatalog
         return result;
     }
 
-    // Keys are compared case-insensitively because an MCP server's name and an
-    // integration's slug are written by hand in two different screens.
     public async Task<bool> ExistsAsync(string key, CancellationToken ct)
     {
         var k = (key ?? string.Empty).Trim();
         if (k.Length == 0) return false;
         var all = await ListAsync(ct);
-        return all.Any(r => string.Equals(r.Key, k, StringComparison.OrdinalIgnoreCase));
+        return all.Any(r => SameTarget(r.Key, k));
+    }
+
+    /// <summary>
+    /// Whether two permission keys name the same target. An API is its exact name: two APIs whose names
+    /// differ only by case are two targets, each with its own row. Other keys (an MCP server's name, an
+    /// integration's slug, a capability domain) are written by hand in different screens and match
+    /// without regard to case. Used for validation, for updates and by the guard.
+    /// </summary>
+    public static bool SameTarget(string a, string b)
+    {
+        var aApi = a.StartsWith(ApiPrefix, StringComparison.OrdinalIgnoreCase);
+        var bApi = b.StartsWith(ApiPrefix, StringComparison.OrdinalIgnoreCase);
+        if (aApi || bApi)
+            return aApi && bApi && string.Equals(a[ApiPrefix.Length..], b[ApiPrefix.Length..], StringComparison.Ordinal);
+        return string.Equals(a, b, StringComparison.OrdinalIgnoreCase);
     }
 }

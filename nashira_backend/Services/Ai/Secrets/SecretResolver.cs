@@ -1,3 +1,4 @@
+using nashira_backend.Services.Ai.Enforcement;
 using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
@@ -309,10 +310,13 @@ public sealed partial class SecretResolver : ISecretResolver
     private async Task<string?> ResolveIntegrationAsync(
         Guid id, string name, bool isGuid, string field, CancellationToken ct)
     {
-        var q = _db.Integrations.AsNoTracking().Where(i => i.IsActive);
+        // Only an integration the caller may see: someone else's owner-only hub integration resolves to
+        // nothing, as one that does not exist, before its configuration is read. By name, the lowest id
+        // among the visible ones (names are unique per audience).
+        var q = _db.Integrations.AsNoTracking().Where(i => i.IsActive).VisibleTo(_user);
         var row = isGuid
             ? await q.FirstOrDefaultAsync(i => i.IntegrationId == id, ct)
-            : await q.FirstOrDefaultAsync(i => i.Name == name, ct);
+            : await q.Where(i => i.Name == name).OrderBy(i => i.IntegrationId).FirstOrDefaultAsync(ct);
         if (row is null || string.IsNullOrWhiteSpace(row.AuthConfig)) return null;
 
         JsonElement node;

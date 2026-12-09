@@ -30,6 +30,35 @@ public static class ConnectionVisibilityFilters
         s.Origin == ConnectionOrigin.Hub && !ConnectionAccess.CanSee(
             new ConnectionRef(ConnectionKind.Mcp, s.McpServerId, s.Name, s.OwnerUserId, s.Visibility, s.TrustState, s.Origin, s.Enabled), user);
 
+    /// <summary>
+    /// The live MCP server with this exact name for this caller. Names are unique per audience, so someone
+    /// else's owner-only server may share a name with one the caller sees: a server the caller may see wins
+    /// (lowest id first); someone else's owner-only one only when no visible server has the name, so the gate
+    /// records the refusal and the call is answered as for a missing server. No caller sees no hub server.
+    /// </summary>
+    public static async Task<McpServer?> McpServerByNameAsync(Data.Db.AppDbContext db, ICurrentUser? user, string name, CancellationToken ct)
+    {
+        var rows = await Microsoft.EntityFrameworkCore.EntityFrameworkQueryableExtensions.ToListAsync(
+            Microsoft.EntityFrameworkCore.EntityFrameworkQueryableExtensions.AsNoTracking(db.McpServers).Where(s => s.IsActive && s.Name == name), ct);
+        return rows
+            .OrderBy(s => user is null ? s.Origin == ConnectionOrigin.Hub : s.HiddenFrom(user))
+            .ThenBy(s => s.McpServerId)
+            .FirstOrDefault();
+    }
+
+    /// <summary>
+    /// A spec the caller must not reach by id or name: bound to someone else's owner-only hub integration, or
+    /// to an integration that is gone or inactive (then nothing says whose it was; absent, as the resolution
+    /// treats it). An unbound spec is seen as before.
+    /// </summary>
+    public static async Task<bool> SpecHiddenFromAsync(this Data.Db.AppDbContext db, AiApiSpec spec, ICurrentUser user, CancellationToken ct)
+    {
+        if (spec.IntegrationId is not { } id) return false;
+        var integration = await Microsoft.EntityFrameworkCore.EntityFrameworkQueryableExtensions.FirstOrDefaultAsync(
+            Microsoft.EntityFrameworkCore.EntityFrameworkQueryableExtensions.AsNoTracking(db.Integrations), i => i.IntegrationId == id, ct);
+        return integration is null || !integration.IsActive || integration.HiddenFrom(user);
+    }
+
     public static bool HiddenFrom(this IntegrationEntity i, ICurrentUser user) =>
         i.Origin == ConnectionOrigin.Hub && !ConnectionAccess.CanSee(
             new ConnectionRef(ConnectionKind.Api, i.IntegrationId, i.Name, i.OwnerUserId, i.Visibility, i.TrustState, i.Origin, i.Enabled), user);

@@ -53,6 +53,8 @@ public sealed class ToolAutonomyResolver : IToolAutonomyResolver
 
     public async Task<bool> IsReadOnlyCallAsync(string toolName, JsonElement args, CancellationToken ct)
     {
+        // Arguments that cannot be read name nothing that could be a known read.
+        if (!Enforcement.ArgumentText.Readable(args)) return false;
         switch (toolName)
         {
             case "execute_operation":
@@ -74,9 +76,12 @@ public sealed class ToolAutonomyResolver : IToolAutonomyResolver
                 if (Str(args, "server") is not { Length: > 0 } serverName) return false;
                 if (Str(args, "tool") is not { Length: > 0 } tool) return false;
 
-                var server = await _db.McpServers.AsNoTracking()
-                    .FirstOrDefaultAsync(s => s.IsActive && s.Name == serverName, ct);
+                // The server the name reaches for this caller (the gate's rule). Someone else's owner-only one
+                // is a missing one here too, whatever its hints say. No caller sees no hub server.
+                var server = await Enforcement.ConnectionVisibilityFilters.McpServerByNameAsync(_db, _user, serverName, ct);
                 if (server is null || !server.TrustToolHints) return false;
+                if (server.Origin == Data.Models.ConnectionOrigin.Hub && (_user is null || Enforcement.ConnectionVisibilityFilters.HiddenFrom(server, _user)))
+                    return false;
 
                 var readOnly = await _db.McpTools.AsNoTracking().AnyAsync(
                     t => t.McpServerId == server.McpServerId && t.Name == tool

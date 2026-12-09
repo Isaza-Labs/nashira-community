@@ -75,16 +75,17 @@ public sealed class ToolResourceGuard : IToolResourceGuard
 
         foreach (var key in await KeysForAsync(toolName, permission.Domain, args, resolve, ct))
         {
-            var row = grants.FirstOrDefault(g =>
-                string.Equals(g.ToolDomain, key, StringComparison.OrdinalIgnoreCase));
-            if (row is null) continue; // unrestricted for this key
+            // Every row that names this target must grant it: one that does not refuses, whichever
+            // order the rows come back in.
+            var rows = grants.Where(g => PermissionCatalog.SameTarget(g.ToolDomain, key)).ToList();
+            if (rows.Count == 0) continue; // unrestricted for this key
 
-            var granted = needed switch
+            var granted = rows.All(row => needed switch
             {
                 Capability.Read => row.CanRead,
                 Capability.Write => row.CanWrite,
                 _ => row.CanExecute,
-            };
+            });
             if (granted) continue;
 
             _logger.LogWarning(
@@ -167,12 +168,13 @@ public sealed class ToolResourceGuard : IToolResourceGuard
                 // contributes nothing, as one that does not exist.
                 if (resolve && Str(args, "name") is { Length: > 0 } name)
                 {
-                    var slug = await _db.Integrations.AsNoTracking()
+                    // Names are unique per audience, so the caller may see more than one: a deny on any refuses.
+                    var slugs = await _db.Integrations.AsNoTracking()
                         .Where(i => i.IsActive && i.Name == name).VisibleTo(_user)
                         .OrderBy(i => i.IntegrationId)
                         .Select(i => i.Slug)
-                        .FirstOrDefaultAsync(ct);
-                    if (!string.IsNullOrWhiteSpace(slug))
+                        .ToListAsync(ct);
+                    foreach (var slug in slugs.Where(s => !string.IsNullOrWhiteSpace(s)).Distinct(StringComparer.Ordinal))
                         keys.Add(PermissionCatalog.IntegrationPrefix + slug);
                 }
                 break;

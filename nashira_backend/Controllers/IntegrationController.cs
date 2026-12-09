@@ -89,7 +89,7 @@ public class IntegrationController : ControllerBase
     [HttpGet("{id:guid}")]
     public async Task<ActionResult<IntegrationResponse>> GetById(Guid id, CancellationToken ct)
     {
-        var row = await FindVisible(id, ct);
+        var row = await Find(id, ct);
         var specs = await _db.AiApiSpecs.CountAsync(s => s.IsActive && s.IntegrationId == id, ct);
         var actions = await _db.IntegrationActions.CountAsync(a => a.IsActive && a.IntegrationId == id, ct);
         var credentials = await CredentialRefsAsync(
@@ -199,10 +199,18 @@ public class IntegrationController : ControllerBase
             credential = await RequireCredentialAsync(credentialId, ct);
 
         var name = dto.Name.Trim();
-        if (await _db.Integrations.AnyAsync(i => i.Name == name && i.IsActive, ct))
+        // Only an integration the caller can see is a conflict: a name someone else holds privately is free
+        // (names are unique per audience), so the answer never shows that such an integration exists.
+        if (await _db.Integrations.Where(i => i.Name == name && i.IsActive).VisibleTo(_user).AnyAsync(ct))
             throw new ConflictException("an integration with this name already exists", "integration_name_taken");
 
-        var takenSlugs = await _db.Integrations.Select(i => i.Slug).ToListAsync(ct);
+        // Slugs taken in the new row's audience (everyone's, deleted rows included), and the caller's own
+        // private ones so they never see two rows with one slug; never someone else's private slug, which
+        // would show through the suffix.
+        var callerId = _user.IsAuthenticated ? _user.UserId : Guid.Empty;
+        var takenSlugs = await _db.Integrations
+            .Where(i => !(i.Origin == Data.Models.ConnectionOrigin.Hub && i.Visibility == Data.Models.ConnectionVisibility.OwnerOnly) || i.OwnerUserId == callerId)
+            .Select(i => i.Slug).ToListAsync(ct);
         var taken = new HashSet<string>(takenSlugs, StringComparer.OrdinalIgnoreCase);
 
         var now = DateTime.UtcNow;
@@ -244,7 +252,9 @@ public class IntegrationController : ControllerBase
         if (dto.Name is not null && dto.Name.Trim().Length > 0)
         {
             var name = dto.Name.Trim();
-            if (await _db.Integrations.AnyAsync(i => i.Name == name && i.IsActive && i.IntegrationId != id, ct))
+            // Keeping its own name is never a conflict (the caller may see another row with that name).
+            if (!string.Equals(name, row.Name, StringComparison.Ordinal)
+                && await _db.Integrations.Where(i => i.Name == name && i.IsActive && i.IntegrationId != id).VisibleTo(_user).AnyAsync(ct))
                 throw new ConflictException("an integration with this name already exists", "integration_name_taken");
             // Slug is deliberately not recomputed — see Integration.Slug.
             row.Name = name;
@@ -288,7 +298,7 @@ public class IntegrationController : ControllerBase
         if (dto.Enabled is not null) row.Enabled = dto.Enabled.Value;
         row.UpdatedAt = DateTime.UtcNow;
 
-        await _db.SaveChangesAsync(ct);
+        await SaveTranslatingNameCollisionAsync(row.Name, ct);
 
         // After the save, not before: dropping it first would let a call that still read
         // the old row cache a token under the old settings again. Any change is enough: a
@@ -385,7 +395,7 @@ public class IntegrationController : ControllerBase
     public async Task<ActionResult<IntegrationHealthResponse>> Check(Guid id, CancellationToken ct)
     {
         // Before any request goes out or any status changes.
-        var row = await FindVisible(id, ct);
+        var row = await Find(id, ct);
         var result = await _health.CheckAsync(row, ct);
 
         row.Status = result.Status;
@@ -427,7 +437,7 @@ public class IntegrationController : ControllerBase
     [HttpGet("{id:guid}/bundle")]
     public async Task<IntegrationBundleView> GetBundle(Guid id, CancellationToken ct)
     {
-        await FindVisible(id, ct);
+        await Find(id, ct);
         return await _catalog.GetBundleAsync(id, ct);
     }
 
@@ -521,14 +531,6 @@ public class IntegrationController : ControllerBase
         {
             throw new ValidationException($"{field} is not valid JSON");
         }
-    }
-
-    // A read: someone else's owner-only hub integration answers exactly as one that does not exist.
-    private async Task<IntegrationEntity> FindVisible(Guid id, CancellationToken ct)
-    {
-        var row = await Find(id, ct);
-        if (row.HiddenFrom(_user)) throw new NotFoundException("integration not found");
-        return row;
     }
 
     // Every route by id: someone else's owner-only hub integration is a missing one, before anything is

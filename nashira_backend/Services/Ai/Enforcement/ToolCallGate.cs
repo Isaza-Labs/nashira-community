@@ -65,6 +65,9 @@ public interface IToolCallGate
     /// <summary>The hub call for an MCP tool on a server, or null when the server is not a hub connection.</summary>
     Task<HubToolCall?> ResolveMcpAsync(McpServer server, string tool, JsonElement arguments, CancellationToken ct);
 
+    /// <summary>The live MCP server a name reaches for this caller (<see cref="ConnectionVisibilityFilters.McpServerByNameAsync"/>).</summary>
+    Task<McpServer?> FindMcpServerAsync(string name, CancellationToken ct);
+
     /// <summary>
     /// The hub call for an integration action, or null when the integration is not a hub connection.
     /// <paramref name="actionName"/> is the action the caller named, found or not.
@@ -165,7 +168,7 @@ public sealed class ToolCallGate : IToolCallGate
                 var serverName = CanonicalServerName(Str(args, "server"));
                 var tool = Str(args, "tool")?.Trim();
                 if (string.IsNullOrEmpty(serverName) || string.IsNullOrEmpty(tool)) return null;
-                var server = await _db.McpServers.AsNoTracking().FirstOrDefaultAsync(s => s.IsActive && s.Name == serverName, ct);
+                var server = await FindMcpServerAsync(serverName, ct);
                 if (server is null) return null;
                 var arguments = args.TryGetProperty("arguments", out var a) && a.ValueKind == JsonValueKind.Object ? a : EmptyObject;
                 return await ResolveMcpAsync(server, tool, arguments, ct);
@@ -190,6 +193,9 @@ public sealed class ToolCallGate : IToolCallGate
         var gateArgs = JsonSerializer.SerializeToElement(new { server = server.Name, tool, arguments = args });
         return Task.FromResult<HubToolCall?>(new HubToolCall(connection, tool, args, "mcp_call", gateArgs));
     }
+
+    public Task<McpServer?> FindMcpServerAsync(string name, CancellationToken ct) =>
+        ConnectionVisibilityFilters.McpServerByNameAsync(_db, _user, name, ct);
 
     public async Task<HubToolCall?> ResolveOperationAsync(string operationId, string? source, JsonElement args, CancellationToken ct)
     {
@@ -576,7 +582,7 @@ public sealed class ToolCallGate : IToolCallGate
     /// spec's own auth type and material. Rotating, replacing or removing any of them changes it, which
     /// voids an approval given under the old one.
     /// </summary>
-    private async Task<string> CredentialBindingAsync(HubToolCall call, CancellationToken ct)
+    internal async Task<string> CredentialBindingAsync(HubToolCall call, CancellationToken ct)
     {
         var c = call.Connection;
         var parts = new List<string?> { c.Kind };

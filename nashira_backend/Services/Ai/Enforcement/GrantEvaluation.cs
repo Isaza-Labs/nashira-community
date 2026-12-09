@@ -30,7 +30,7 @@ public static class ToolCallRefusal
         ManifestMismatch => "This tool is not in the connection's current tool list; sync the connection.",
         ToolDisabled => "An administrator disabled this tool.",
         ToolBlocked => "This tool is blocked.",
-        ToolQuarantined => "This tool is quarantined and cannot be used until an administrator reviews it.",
+        ToolQuarantined => "This tool is quarantined and cannot be used until an administrator releases it.",
         NotGranted => "This tool is not enabled for you on this connection. Ask the connection's owner to enable it.",
         ResourceDenied => "You may not use this connection.",
         ScreenRefused => "The call's arguments were refused by screening; no approval can be issued for them.",

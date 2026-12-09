@@ -47,9 +47,11 @@ public class HiddenConnectionReadsTests
             Checks++;
             throw new NotFoundException("mcp server not found");
         }
+        public List<Guid> CalledServers { get; } = [];
         public Task<McpCallResult> CallAsync(Guid serverId, string toolName, JsonElement arguments, CancellationToken ct)
         {
             Calls++;
+            CalledServers.Add(serverId);
             return Task.FromResult(new McpCallResult("ok", null, false));
         }
     }
@@ -302,7 +304,7 @@ public class HiddenConnectionReadsTests
         new Index([new ApiOperation { OperationId = "get_status", Api = "hidden-billing-api", Method = "GET", Path = "/s" }]);
 
     private static nashira_backend.Services.Ai.Tools.ToolDispatcher Dispatcher(AppDbContext db, ICurrentUser user, IApiSpecIndex index,
-        nashira_backend.Services.Ai.Tools.IToolHandler handler)
+        nashira_backend.Services.Ai.Tools.IToolHandler handler, IToolAutonomyResolver? autonomy = null)
     {
         var registry = new nashira_backend.Services.Ai.Tools.ToolRegistry(NullLogger<nashira_backend.Services.Ai.Tools.ToolRegistry>.Instance);
         registry.Register(handler);
@@ -313,7 +315,7 @@ public class HiddenConnectionReadsTests
             NullLogger<ToolCallGate>.Instance, new CallApprovalService(db, user, Kit.Audit(db, user), TimeProvider.System));
         return new nashira_backend.Services.Ai.Tools.ToolDispatcher(registry,
             Microsoft.Extensions.DependencyInjection.ServiceCollectionContainerBuilderExtensions.BuildServiceProvider(services), user,
-            new PermissionClassifier(NullLogger<PermissionClassifier>.Instance), guard, new NoAutonomy(), Kit.Audit(db, user),
+            new PermissionClassifier(NullLogger<PermissionClassifier>.Instance), guard, autonomy ?? new NoAutonomy(), Kit.Audit(db, user),
             new nashira_backend.Services.Ai.SelfCorrection.SelfCorrectionEngine(new NoLearnings(),
                 NullLogger<nashira_backend.Services.Ai.SelfCorrection.SelfCorrectionEngine>.Instance),
             NullLogger<nashira_backend.Services.Ai.Tools.ToolDispatcher>.Instance, new NoTrace(), gate);
@@ -675,5 +677,671 @@ public class HiddenConnectionReadsTests
         Assert.Equal(readable, ArgumentText.Readable(element));
         var written = Record.Exception(() => JsonSerializer.SerializeToElement(element));
         Assert.Equal(readable, written is null);
+    }
+
+    // ── spec tools: an API is its exact name; someone else's owner-only spec is missing ──
+
+    private static async Task<(AppDbContext Db, AiApiSpec Upper, AiApiSpec Lower, AiApiSpec Hidden)> SpecWorldAsync()
+    {
+        var db = Kit.NewDb();
+        AiApiSpec Spec(string api, string url, Guid? integrationId) => new()
+        {
+            AiApiSpecId = Guid.NewGuid(), Api = api, Content = "openapi: 3.1.0\ninfo:\n  title: " + api + "\n  version: \"1\"\npaths: {}\n",
+            BaseUrl = url, IntegrationId = integrationId, AuthType = "none", IsActive = true, CreatedAt = DateTime.UtcNow, UpdatedAt = DateTime.UtcNow,
+        };
+        var hub = new IntegrationEntity
+        {
+            IntegrationId = Guid.NewGuid(), Name = "Hidden Specs", Slug = "hidden-specs", Type = "generic", BaseUrl = "https://hidden.example.test",
+            IsActive = true, Enabled = true, Origin = ConnectionOrigin.Hub, OwnerUserId = Guid.NewGuid(), Visibility = ConnectionVisibility.OwnerOnly,
+        };
+        db.Integrations.Add(hub);
+        var upper = Spec("Public-Api", "https://upper.example.test", null);
+        var lower = Spec("public-api", "https://lower.example.test", null);
+        var hidden = Spec("hidden-specs-api", "https://hidden.example.test", hub.IntegrationId);
+        db.AiApiSpecs.AddRange(upper, lower, hidden);
+        await db.SaveChangesAsync();
+        return (db, upper, lower, hidden);
+    }
+
+    private static JsonElement ArgsOf(object value) => JsonSerializer.SerializeToElement(value);
+
+    [Theory]
+    [InlineData("Public-Api")]
+    [InlineData("public-api")]
+    public async Task Spec_tools_read_update_and_delete_exactly_the_named_api(string named)
+    {
+        var world = await SpecWorldAsync();
+        await using var owned = world.Db;
+        var admin = Kit.NewUser("admin");
+        var (target, other) = named == "Public-Api" ? (world.Upper, world.Lower) : (world.Lower, world.Upper);
+
+        var read = await new GetSpecHandler(world.Db, admin, nashira_backend.Configuration.Modules.ModuleSelection.Parse(null))
+            .ExecuteAsync(ArgsOf(new { api = named }), default);
+        Assert.Equal(target.AiApiSpecId, read.GetProperty("ai_api_spec_id").GetGuid());
+
+        var updated = await new UpdateSpecHandler(world.Db, admin, new Index([]), null!, null!)
+            .ExecuteAsync(ArgsOf(new { api = named, base_url = "https://changed.example.test" }), default);
+        Assert.Equal(target.AiApiSpecId, updated.GetProperty("ai_api_spec_id").GetGuid());
+
+        var deleted = await new DeleteSpecHandler(world.Db, admin, new Index([]))
+            .ExecuteAsync(ArgsOf(new { api = named }), default);
+        Assert.Equal(target.AiApiSpecId, deleted.GetProperty("ai_api_spec_id").GetGuid());
+
+        var targetRow = await world.Db.AiApiSpecs.AsNoTracking().SingleAsync(x => x.AiApiSpecId == target.AiApiSpecId);
+        var otherRow = await world.Db.AiApiSpecs.AsNoTracking().SingleAsync(x => x.AiApiSpecId == other.AiApiSpecId);
+        Assert.Equal("https://changed.example.test", targetRow.BaseUrl);
+        Assert.False(targetRow.IsActive);
+        Assert.Equal(other.BaseUrl, otherRow.BaseUrl);
+        Assert.True(otherRow.IsActive);
+
+        // A spelling that is neither name finds nothing.
+        var neither = await new GetSpecHandler(world.Db, admin, nashira_backend.Configuration.Modules.ModuleSelection.Parse(null))
+            .ExecuteAsync(ArgsOf(new { api = "PUBLIC-API" }), default);
+        Assert.True(neither.TryGetProperty("error", out _));
+    }
+
+    [Theory]
+    [InlineData("name")]
+    [InlineData("id")]
+    public async Task Spec_tools_answer_someone_elses_owner_only_spec_as_a_missing_one(string by)
+    {
+        var world = await SpecWorldAsync();
+        await using var owned = world.Db;
+        var admin = Kit.NewUser("admin");
+        JsonElement Hidden(object? extra = null) => by == "name"
+            ? ArgsOf(new { api = "hidden-specs-api", base_url = "https://changed.example.test" })
+            : ArgsOf(new { spec_id = world.Hidden.AiApiSpecId.ToString(), base_url = "https://changed.example.test" });
+        JsonElement Missing() => by == "name"
+            ? ArgsOf(new { api = "nowhere-api", base_url = "https://changed.example.test" })
+            : ArgsOf(new { spec_id = Guid.NewGuid().ToString(), base_url = "https://changed.example.test" });
+        var get = new GetSpecHandler(world.Db, admin, nashira_backend.Configuration.Modules.ModuleSelection.Parse(null));
+        var update = new UpdateSpecHandler(world.Db, admin, new Index([]), null!, null!);
+        var delete = new DeleteSpecHandler(world.Db, admin, new Index([]));
+
+        Assert.Equal((await get.ExecuteAsync(Missing(), default)).GetRawText(), (await get.ExecuteAsync(Hidden(), default)).GetRawText());
+        Assert.Equal((await update.ExecuteAsync(Missing(), default)).GetRawText(), (await update.ExecuteAsync(Hidden(), default)).GetRawText());
+        Assert.Equal((await delete.ExecuteAsync(Missing(), default)).GetRawText(), (await delete.ExecuteAsync(Hidden(), default)).GetRawText());
+
+        var row = await world.Db.AiApiSpecs.AsNoTracking().SingleAsync(x => x.AiApiSpecId == world.Hidden.AiApiSpecId);
+        Assert.Equal("https://hidden.example.test", row.BaseUrl);
+        Assert.True(row.IsActive);
+    }
+
+    // ── permission targets: an API is its exact name ───────────────────────
+
+    private static UserToolPermission Row(Guid userId, string domain, bool allow) => new()
+    {
+        UserToolPermissionId = Guid.NewGuid(), UserId = userId, ToolDomain = domain,
+        CanRead = allow, CanWrite = allow, CanExecute = allow, IsActive = true,
+    };
+
+    // A deny on one spelling of an API and an allow on the other: each applies to its own API only, in
+    // both row orders.
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task Each_spelling_of_an_api_has_its_own_permission(bool denyFirst)
+    {
+        await using var db = Kit.NewDb();
+        var user = Kit.NewUser("operator");
+        var deny = Row(user.UserId, PermissionCatalog.ApiPrefix + "Public-Api", false);
+        var allow = Row(user.UserId, PermissionCatalog.ApiPrefix + "public-api", true);
+        db.UserToolPermissions.AddRange(denyFirst ? [deny, allow] : [allow, deny]);
+        await db.SaveChangesAsync();
+        var guard = new ToolResourceGuard(db, user, new Index([]), new PermissionClassifier(NullLogger<PermissionClassifier>.Instance),
+            NullLogger<ToolResourceGuard>.Instance);
+
+        Assert.NotNull(await guard.DenyReasonAsync("discover_operations", ArgsOf(new { api = "Public-Api" }), default));
+        Assert.Null(await guard.DenyReasonAsync("discover_operations", ArgsOf(new { api = "public-api" }), default));
+    }
+
+    // Other targets still match without regard to case, and every row that names one must grant it.
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task A_deny_on_another_targets_spelling_refuses_whatever_the_row_order(bool denyFirst)
+    {
+        await using var db = Kit.NewDb();
+        var user = Kit.NewUser("operator");
+        var deny = Row(user.UserId, PermissionCatalog.McpPrefix + "Splunk", false);
+        var allow = Row(user.UserId, PermissionCatalog.McpPrefix + "splunk", true);
+        db.UserToolPermissions.AddRange(denyFirst ? [deny, allow] : [allow, deny]);
+        await db.SaveChangesAsync();
+        var guard = new ToolResourceGuard(db, user, new Index([]), new PermissionClassifier(NullLogger<PermissionClassifier>.Instance),
+            NullLogger<ToolResourceGuard>.Instance);
+
+        Assert.NotNull(await guard.DenyReasonAsync("mcp_call", ArgsOf(new { server = "splunk", tool = "search" }), default));
+        Assert.NotNull(await guard.DenyReasonAsync("mcp_call", ArgsOf(new { server = "Splunk", tool = "search" }), default));
+    }
+
+    // Setting an allow on one spelling (HTTP and chat) writes its own row: the deny on the other stays.
+    [Theory]
+    [InlineData("http")]
+    [InlineData("chat")]
+    public async Task Setting_one_spelling_leaves_the_other_spellings_permission(string surface)
+    {
+        await using var db = Kit.NewDb();
+        var target = Guid.NewGuid();
+        db.Users.Add(new User
+        {
+            UserId = target, Username = "target-user", Email = "target@example.test", PasswordHash = "x", IsActive = true,
+            CreatedAt = DateTime.UtcNow, UpdatedAt = DateTime.UtcNow,
+        });
+        foreach (var api in new[] { "Public-Api", "public-api" })
+            db.AiApiSpecs.Add(new AiApiSpec
+            {
+                AiApiSpecId = Guid.NewGuid(), Api = api, Content = "openapi: 3.1.0", AuthType = "none", IsActive = true,
+                CreatedAt = DateTime.UtcNow, UpdatedAt = DateTime.UtcNow,
+            });
+        db.UserToolPermissions.Add(Row(target, PermissionCatalog.ApiPrefix + "Public-Api", false));
+        await db.SaveChangesAsync();
+        var admin = Kit.NewUser("admin");
+        var catalog = new PermissionCatalog(db);
+
+        if (surface == "http")
+            await new PermissionsController(db, admin, catalog, Kit.Audit(db, admin)).UpsertForUser(target,
+                new nashira_backend.Data.DTos.Permission.UpdatePermissionsRequest
+                {
+                    Permissions = [new nashira_backend.Data.DTos.Permission.PermissionItem
+                    {
+                        ToolDomain = PermissionCatalog.ApiPrefix + "public-api", CanRead = true, CanWrite = true, CanExecute = true,
+                    }],
+                }, default);
+        else
+        {
+            var result = await new SetUserPermissionsHandler(db, admin, catalog).ExecuteAsync(ArgsOf(new
+            {
+                user_id = target.ToString(),
+                permissions = new[] { new { tool_domain = PermissionCatalog.ApiPrefix + "public-api", can_read = true, can_write = true, can_execute = true } },
+            }), default);
+            Assert.False(result.TryGetProperty("error", out _), result.GetRawText());
+        }
+
+        // A spelling that is neither API's name is not a target.
+        var neither = new nashira_backend.Data.DTos.Permission.PermissionItem { ToolDomain = PermissionCatalog.ApiPrefix + "PUBLIC-API", CanRead = true };
+        if (surface == "http")
+            await Assert.ThrowsAsync<ValidationException>(() => new PermissionsController(db, admin, catalog, Kit.Audit(db, admin)).UpsertForUser(target,
+                new nashira_backend.Data.DTos.Permission.UpdatePermissionsRequest { Permissions = [neither] }, default));
+        else
+            Assert.True((await new SetUserPermissionsHandler(db, admin, catalog).ExecuteAsync(ArgsOf(new
+            {
+                user_id = target.ToString(),
+                permissions = new[] { new { tool_domain = neither.ToolDomain, can_read = true, can_write = false, can_execute = false } },
+            }), default)).TryGetProperty("error", out _));
+
+        var rows = await db.UserToolPermissions.AsNoTracking().Where(p => p.UserId == target).OrderBy(p => p.ToolDomain).ToListAsync();
+        Assert.Equal(2, rows.Count);
+        var upper = Assert.Single(rows, r => r.ToolDomain == PermissionCatalog.ApiPrefix + "Public-Api");
+        Assert.False(upper.CanExecute);
+        Assert.True(Assert.Single(rows, r => r.ToolDomain == PermissionCatalog.ApiPrefix + "public-api").CanExecute);
+    }
+
+    // ── names held privately are free; a lookup by name prefers a visible row ──
+
+    private static string Ids(string json) => System.Text.RegularExpressions.Regex.Replace(json,
+        "[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}|\\d{4}-\\d{2}-\\d{2}T[0-9:.]+Z?", "<x>");
+
+    // Creating or renaming to the name (and, for an integration, the slug) of someone else's owner-only
+    // connection answers exactly as when no such connection exists: the same result, the same slug.
+    [Theory]
+    [InlineData("integration-create")]
+    [InlineData("integration-rename")]
+    [InlineData("mcp-create")]
+    [InlineData("mcp-rename")]
+    public async Task Creating_or_renaming_to_a_hidden_connections_name_answers_as_for_a_free_name(string action)
+    {
+        async Task<string> Run(bool hidden)
+        {
+            var world = await HiddenAsync();
+            await using var owned = world.Db;
+            if (!hidden)
+            {
+                world.Db.Integrations.Remove(world.Integration);
+                world.Db.McpServers.Remove(world.Server);
+                await world.Db.SaveChangesAsync();
+            }
+            var admin = Kit.NewUser("admin");
+            var integrations = new IntegrationController(world.Db, admin, new CountingHealth(), null!,
+                System.Reflection.DispatchProxy.Create<IIntegrationCatalog, Nothing>(), Kit.Audit(world.Db, admin),
+                System.Reflection.DispatchProxy.Create<IIntegrationOAuthTokenService, Nothing>());
+            var servers = new McpServerController(world.Db, admin, new PlainProtector(), new CountingMcp(), Kit.Audit(world.Db, admin));
+            try
+            {
+                switch (action)
+                {
+                    case "integration-create":
+                    {
+                        var made = await integrations.Post(new nashira_backend.Data.DTos.Integration.CreateIntegration
+                        {
+                            Name = "Hidden Billing", Type = "generic", BaseUrl = "https://mine.example.test",
+                        }, default);
+                        return Ids(JsonSerializer.Serialize(((ObjectResult)made.Result!).Value));
+                    }
+                    case "integration-rename":
+                    {
+                        var mine = await integrations.Post(new nashira_backend.Data.DTos.Integration.CreateIntegration
+                        {
+                            Name = "Mine", Type = "generic", BaseUrl = "https://mine.example.test",
+                        }, default);
+                        var id = ((nashira_backend.Data.DTos.Integration.IntegrationResponse)((ObjectResult)mine.Result!).Value!).IntegrationId;
+                        var renamed = await integrations.Update(id, new nashira_backend.Data.DTos.Integration.UpdateIntegration { Name = "Hidden Billing" }, default);
+                        return Ids(JsonSerializer.Serialize(renamed.Value ?? ((ObjectResult)renamed.Result!).Value));
+                    }
+                    case "mcp-create":
+                    {
+                        var made = await servers.Post(new CreateMcpServer { Name = "hidden-srv", Url = "https://mcp.mine.example.test" }, default);
+                        return Ids(JsonSerializer.Serialize(((ObjectResult)made.Result!).Value));
+                    }
+                    default:
+                    {
+                        var mine = await servers.Post(new CreateMcpServer { Name = "mine-srv", Url = "https://mcp.mine.example.test" }, default);
+                        var id = ((McpServerResponse)((ObjectResult)mine.Result!).Value!).McpServerId;
+                        var renamed = await servers.Update(id, new UpdateMcpServer { Name = "hidden-srv" }, default);
+                        return Ids(JsonSerializer.Serialize(renamed.Value ?? ((ObjectResult)renamed.Result!).Value));
+                    }
+                }
+            }
+            catch (ConflictException e)
+            {
+                return "conflict: " + e.Message;
+            }
+        }
+
+        var missing = await Run(hidden: false);
+        var hidden = await Run(hidden: true);
+        Assert.Equal(missing, hidden);
+        Assert.DoesNotContain("conflict", hidden);
+    }
+
+    // Someone else's owner-only MCP server with the same name as a visible one (and a lower id) never
+    // shadows it: the chat call, the workflow step and the read-only check all reach the visible server.
+    [Fact]
+    public async Task A_hidden_server_never_shadows_a_visible_one_with_the_same_name()
+    {
+        await using var db = Kit.NewDb();
+        // The hidden one sorts first by id: only the visibility rule puts the visible one ahead.
+        var visible = new McpServer
+        {
+            McpServerId = new Guid("ffffffff-ffff-ffff-ffff-ffffffffffff"), Name = "srv", Url = "https://visible.example.test", IsActive = true,
+            Enabled = true, Origin = ConnectionOrigin.Legacy, Visibility = ConnectionVisibility.Shared, TrustToolHints = true,
+        };
+        db.McpServers.Add(new McpServer
+        {
+            McpServerId = new Guid("00000000-0000-0000-0000-000000000001"), Name = "srv", Url = "https://hidden.example.test", IsActive = true,
+            Enabled = true, Origin = ConnectionOrigin.Hub, OwnerUserId = Guid.NewGuid(), Visibility = ConnectionVisibility.OwnerOnly, TrustToolHints = true,
+        });
+        db.McpServers.Add(visible);
+        db.McpTools.Add(new McpTool { McpToolId = Guid.NewGuid(), McpServerId = visible.McpServerId, Name = "list_vms", Enabled = true, IsActive = true, ReadOnlyHint = true });
+        await db.SaveChangesAsync();
+        var user = Kit.NewUser("operator");
+
+        Assert.Equal(visible.McpServerId, (await ConnectionVisibilityFilters.McpServerByNameAsync(db, user, visible.Name, default))!.McpServerId);
+        Assert.Equal(visible.McpServerId, (await GateFor(db, user, new Index([])).FindMcpServerAsync(visible.Name, default))!.McpServerId);
+
+        var mcp = new CountingMcp();
+        var chat = await new nashira_backend.Services.Ai.Tools.Handlers.McpCallHandler(db, user, mcp, NullLogger<nashira_backend.Services.Ai.Tools.Handlers.McpCallHandler>.Instance)
+            .ExecuteAsync(JsonSerializer.SerializeToElement(new { server = visible.Name, tool = "list_vms", arguments = new { } }), default);
+        var step = await new McpCallSnippetHandler(db, mcp, GateFor(db, user, new Index([])))
+            .ExecuteAsync(StepOf("mcp_call", new { server = visible.Name, tool = "list_vms", arguments = new { } }), default);
+        Assert.Equal([visible.McpServerId, visible.McpServerId], mcp.CalledServers);
+        Assert.True(await new ToolAutonomyResolver(db, new Index([]), NullLogger<ToolAutonomyResolver>.Instance, user)
+            .IsReadOnlyCallAsync("mcp_call", JsonSerializer.SerializeToElement(new { server = visible.Name, tool = "list_vms" }), default));
+    }
+
+    // Direct dispatch (messaging, or any caller that does not come through the model's stream), with the
+    // real read-only check: arguments that cannot be read are decided before anything is asked or looked
+    // up, the same for someone else's owner-only server (which trusts its hints, with a read-only tool) as
+    // for a missing one. Readable arguments are the control: both are asked about.
+    [Theory]
+    [InlineData("value")]
+    [InlineData("server")]
+    [InlineData("readable")]
+    public async Task Direct_dispatch_decides_unreadable_arguments_before_anything_is_asked(string kind)
+    {
+        var raw = (kind switch
+        {
+            "value" => "{\"server\":\"hidden-srv\",\"tool\":\"list_vms\",\"arguments\":{\"x\":\"@U@d800\"}}",
+            "server" => "{\"server\":\"@U@d800\",\"tool\":\"list_vms\",\"arguments\":{}}",
+            _ => "{\"server\":\"hidden-srv\",\"tool\":\"list_vms\",\"arguments\":{}}",
+        }).Replace("@U@", "\\u");
+        var args = JsonDocument.Parse(raw).RootElement.Clone();
+
+        async Task<string> Run(bool hidden)
+        {
+            var world = await HiddenAsync();
+            await using var owned = world.Db;
+            world.Server.TrustToolHints = true;
+            world.Db.McpTools.Add(new McpTool
+            {
+                McpToolId = Guid.NewGuid(), McpServerId = world.Server.McpServerId, Name = "list_vms", Enabled = true, IsActive = true, ReadOnlyHint = true,
+            });
+            await world.Db.SaveChangesAsync();
+            if (!hidden)
+            {
+                world.Db.McpServers.Remove(world.Server);
+                await world.Db.SaveChangesAsync();
+            }
+            var user = Kit.NewUser("operator");
+            var index = new Index([]);
+            var mcp = new CountingMcp();
+            var dispatcher = Dispatcher(world.Db, user, index,
+                new nashira_backend.Services.Ai.Tools.Handlers.McpCallHandler(world.Db, user, mcp, NullLogger<nashira_backend.Services.Ai.Tools.Handlers.McpCallHandler>.Instance),
+                new ToolAutonomyResolver(world.Db, index, NullLogger<ToolAutonomyResolver>.Instance, user));
+            var tier = await dispatcher.RequiresConfirmationAsync("mcp_call", args, default);
+            var output = await dispatcher.DispatchAsync("mcp_call", args, default);
+            return $"{tier}|{output.Success}|{output.Result.GetRawText()}|{mcp.Calls}";
+        }
+
+        var missing = await Run(hidden: false);
+        var hidden = await Run(hidden: true);
+        Assert.Equal(missing, hidden);
+        if (kind == "readable")
+            Assert.StartsWith(PermissionClassifier.TierSingleConfirm + "|", hidden);
+        else
+        {
+            Assert.StartsWith("|", hidden);
+            Assert.Contains(nashira_backend.Services.Ai.Tools.ToolDispatcher.UnreadableArgumentsMessage, hidden);
+        }
+    }
+
+    // The caller may see two integrations with one name (their own owner-only one and one everyone sees):
+    // a deny on either one's slug refuses a lookup by that name, whichever has the lower id.
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task A_deny_on_any_visible_integration_with_the_name_refuses_the_lookup(bool denyLowerId)
+    {
+        await using var db = Kit.NewDb();
+        var user = Kit.NewUser("operator");
+        db.Integrations.Add(new IntegrationEntity
+        {
+            IntegrationId = new Guid("00000000-0000-0000-0000-000000000001"), Name = "Billing", Slug = "billing-mine", Type = "generic",
+            BaseUrl = "https://mine.example.test", IsActive = true, Enabled = true, Origin = ConnectionOrigin.Hub, OwnerUserId = user.UserId,
+            Visibility = ConnectionVisibility.OwnerOnly,
+        });
+        db.Integrations.Add(new IntegrationEntity
+        {
+            IntegrationId = new Guid("ffffffff-ffff-ffff-ffff-ffffffffffff"), Name = "Billing", Slug = "billing", Type = "generic",
+            BaseUrl = "https://everyone.example.test", IsActive = true, Enabled = true,
+        });
+        db.UserToolPermissions.Add(Row(user.UserId, PermissionCatalog.IntegrationPrefix + (denyLowerId ? "billing-mine" : "billing"), false));
+        await db.SaveChangesAsync();
+        var guard = new ToolResourceGuard(db, user, new Index([]), new PermissionClassifier(NullLogger<PermissionClassifier>.Instance),
+            NullLogger<ToolResourceGuard>.Instance);
+
+        Assert.NotNull(await guard.DenyReasonAsync("list_integrations", ArgsOf(new { name = "Billing" }), default));
+    }
+
+    // ── the chat MCP handler never runs a server the caller may not see ──
+
+    private static McpServer Server(Guid id, string origin, string visibility, Guid? owner, bool active = true) => new()
+    {
+        McpServerId = id, Name = "srv", Url = "https://" + id.ToString("N")[..6] + ".example.test", IsActive = active, Enabled = true,
+        Origin = origin, OwnerUserId = owner, Visibility = visibility,
+    };
+
+    private static readonly Guid Low = new("00000000-0000-0000-0000-000000000001");
+    private static readonly Guid High = new("ffffffff-ffff-ffff-ffff-ffffffffffff");
+
+    private static nashira_backend.Services.Ai.Tools.Handlers.McpCallHandler McpHandler(AppDbContext db, ICurrentUser user, CountingMcp mcp) =>
+        new(db, user, mcp, NullLogger<nashira_backend.Services.Ai.Tools.Handlers.McpCallHandler>.Instance);
+
+    private static JsonElement SrvCall() => JsonSerializer.SerializeToElement(new { server = "srv", tool = "list_vms", arguments = new { } });
+
+    // Only someone else's owner-only server has the name: the handler, called directly, answers as for a
+    // name nobody has, and calls nothing.
+    [Fact]
+    public async Task The_chat_handler_answers_a_hidden_only_name_as_a_missing_one_and_calls_nothing()
+    {
+        async Task<(string Text, int Calls)> Run(bool hidden)
+        {
+            await using var db = Kit.NewDb();
+            if (hidden) db.McpServers.Add(Server(Low, ConnectionOrigin.Hub, ConnectionVisibility.OwnerOnly, Guid.NewGuid()));
+            await db.SaveChangesAsync();
+            var mcp = new CountingMcp();
+            var result = await McpHandler(db, Kit.NewUser("operator"), mcp).ExecuteAsync(SrvCall(), default);
+            return (result.GetRawText(), mcp.Calls);
+        }
+
+        var missing = await Run(hidden: false);
+        var hidden = await Run(hidden: true);
+        Assert.Equal(missing, hidden);
+        Assert.Equal(0, hidden.Calls);
+        Assert.Contains("no MCP server named \\u0027srv\\u0027", hidden.Text);
+    }
+
+    // The visible server the dispatcher classified is deactivated or renamed before the handler runs: the
+    // handler refuses, and never runs someone else's owner-only server that has the same name. Through the
+    // dispatcher (a legacy server, no hub gate) and on the hub path (by the id the gate allowed).
+    [Theory]
+    [InlineData("legacy", "deactivated")]
+    [InlineData("legacy", "renamed")]
+    [InlineData("hub", "deactivated")]
+    [InlineData("hub", "renamed")]
+    public async Task A_server_gone_between_the_dispatcher_and_the_handler_is_refused_never_replaced(string kind, string change)
+    {
+        await using var db = Kit.NewDb();
+        var owner = Guid.NewGuid();
+        var visible = kind == "legacy"
+            ? Server(High, ConnectionOrigin.Legacy, ConnectionVisibility.Shared, null)
+            : Server(High, ConnectionOrigin.Hub, ConnectionVisibility.Shared, owner);
+        db.McpServers.Add(visible);
+        db.McpServers.Add(Server(Low, ConnectionOrigin.Hub, ConnectionVisibility.OwnerOnly, Guid.NewGuid()));
+        await db.SaveChangesAsync();
+        var user = Kit.NewUser("operator");
+        var mcp = new CountingMcp();
+        async Task Change()
+        {
+            var row = await db.McpServers.SingleAsync(s => s.McpServerId == High);
+            if (change == "deactivated") row.IsActive = false; else row.Name = "srv-renamed";
+            await db.SaveChangesAsync();
+        }
+
+        JsonElement result;
+        if (kind == "legacy")
+        {
+            // As the dispatcher does: it saw a visible legacy server (no hub call), then runs the handler.
+            Assert.Null(await GateFor(db, user, new Index([])).ResolveChatCallAsync("mcp_call", SrvCall(), default));
+            await Change();
+            result = await McpHandler(db, user, mcp).ExecuteAsync(SrvCall(), default);
+        }
+        else
+        {
+            var call = (await GateFor(db, user, new Index([])).ResolveChatCallAsync("mcp_call", SrvCall(), default))!;
+            Assert.Equal(High, call.Connection.Id);
+            await Change();
+            result = await McpHandler(db, user, mcp).ExecuteOnServerAsync(call.Connection.Id, SrvCall(), default);
+        }
+
+        Assert.Equal("no MCP server named 'srv' is registered", result.GetProperty("error").GetString());
+        Assert.Empty(mcp.CalledServers);
+    }
+
+    // On the ordinary path a hub server never runs (only the gate's path runs one), whoever may see it; the
+    // hub path runs exactly the allowed id, and refuses an id the caller may not see.
+    [Fact]
+    public async Task A_hub_server_runs_only_by_the_id_the_gate_allowed()
+    {
+        await using var db = Kit.NewDb();
+        var user = Kit.NewUser("operator");
+        db.McpServers.Add(Server(High, ConnectionOrigin.Hub, ConnectionVisibility.Shared, Guid.NewGuid()));
+        // Someone else's owner-only server under the same name: only its visibility tells it apart.
+        db.McpServers.Add(Server(Low, ConnectionOrigin.Hub, ConnectionVisibility.OwnerOnly, Guid.NewGuid()));
+        await db.SaveChangesAsync();
+        var mcp = new CountingMcp();
+
+        Assert.Equal("no MCP server named 'srv' is registered", (await McpHandler(db, user, mcp).ExecuteAsync(SrvCall(), default)).GetProperty("error").GetString());
+        Assert.Empty(mcp.CalledServers);
+        Assert.Equal("no MCP server named 'srv' is registered", (await McpHandler(db, user, mcp).ExecuteOnServerAsync(Low, SrvCall(), default)).GetProperty("error").GetString());
+        Assert.Empty(mcp.CalledServers);
+        await McpHandler(db, user, mcp).ExecuteOnServerAsync(High, SrvCall(), default);
+        Assert.Equal([High], mcp.CalledServers);
+    }
+
+    // The workflow step with no gate (nothing could check a hub server) answers one as missing.
+    [Fact]
+    public async Task A_workflow_step_without_the_gate_never_runs_a_hub_server()
+    {
+        await using var db = Kit.NewDb();
+        db.McpServers.Add(Server(Low, ConnectionOrigin.Hub, ConnectionVisibility.OwnerOnly, Guid.NewGuid()));
+        await db.SaveChangesAsync();
+        var mcp = new CountingMcp();
+        var step = await new McpCallSnippetHandler(db, mcp).ExecuteAsync(StepOf("mcp_call", new { server = "srv", tool = "list_vms", arguments = new { } }), default);
+        Assert.False(step.Success);
+        Assert.Equal("not_found", step.ErrorCode);
+        Assert.Equal(0, mcp.Calls);
+    }
+
+    // ── owner-only rows always have an owner ───────────────────────────────
+
+    [Theory]
+    [InlineData("integration")]
+    [InlineData("mcp")]
+    public async Task An_owner_only_hub_row_cannot_lose_its_owner(string kind)
+    {
+        var interceptor = new nashira_backend.Services.Integration.ConnectionOwnershipInterceptor(
+            new nashira_backend.Configuration.IntegrationsOptions { Hub = true });
+        await using var db = new AppDbContext(new DbContextOptionsBuilder<AppDbContext>()
+            .UseInMemoryDatabase($"owner-{Guid.NewGuid()}").AddInterceptors(interceptor).Options);
+        var owner = Guid.NewGuid();
+        if (kind == "integration")
+            db.Integrations.Add(new IntegrationEntity
+            {
+                IntegrationId = Low, Name = "Mine", Slug = "mine", Type = "generic", BaseUrl = "https://mine.example.test", IsActive = true,
+                Enabled = true, Origin = ConnectionOrigin.Hub, OwnerUserId = owner, Visibility = ConnectionVisibility.OwnerOnly,
+            });
+        else db.McpServers.Add(Server(Low, ConnectionOrigin.Hub, ConnectionVisibility.OwnerOnly, owner));
+        await db.SaveChangesAsync();
+
+        if (kind == "integration") (await db.Integrations.SingleAsync()).OwnerUserId = null;
+        else (await db.McpServers.SingleAsync()).OwnerUserId = null;
+        await Assert.ThrowsAsync<InvalidOperationException>(() => db.SaveChangesAsync());
+    }
+
+    // ── a soft-deleted private slug does not show through the suffix ───────
+
+    [Fact]
+    public async Task A_deleted_private_integration_with_the_slug_does_not_change_the_new_slug()
+    {
+        async Task<string> Create(bool withDeleted)
+        {
+            await using var db = Kit.NewDb();
+            if (withDeleted)
+                db.Integrations.Add(new IntegrationEntity
+                {
+                    IntegrationId = Low, Name = "Old Billing", Slug = "billing", Type = "generic", BaseUrl = "https://old.example.test",
+                    IsActive = false, Enabled = true, Origin = ConnectionOrigin.Hub, OwnerUserId = Guid.NewGuid(),
+                    Visibility = ConnectionVisibility.OwnerOnly,
+                });
+            await db.SaveChangesAsync();
+            var admin = Kit.NewUser("admin");
+            var made = await new IntegrationController(db, admin, new CountingHealth(), null!,
+                    System.Reflection.DispatchProxy.Create<IIntegrationCatalog, Nothing>(), Kit.Audit(db, admin),
+                    System.Reflection.DispatchProxy.Create<IIntegrationOAuthTokenService, Nothing>())
+                .Post(new nashira_backend.Data.DTos.Integration.CreateIntegration { Name = "Billing", Type = "generic", BaseUrl = "https://new.example.test" }, default);
+            return ((nashira_backend.Data.DTos.Integration.IntegrationResponse)((ObjectResult)made.Result!).Value!).Slug;
+        }
+
+        Assert.Equal("billing", await Create(withDeleted: false));
+        Assert.Equal("billing", await Create(withDeleted: true));
+    }
+
+    // ── a spec whose integration is gone or inactive is missing ────────────
+
+    [Theory]
+    [InlineData("gone")]
+    [InlineData("inactive")]
+    public async Task Spec_tools_answer_a_spec_whose_integration_is_gone_or_inactive_as_missing(string state)
+    {
+        await using var db = Kit.NewDb();
+        var integrationId = Guid.NewGuid();
+        if (state == "inactive")
+            db.Integrations.Add(new IntegrationEntity
+            {
+                IntegrationId = integrationId, Name = "Old", Slug = "old", Type = "generic", BaseUrl = "https://old.example.test", IsActive = false,
+                Enabled = true, Origin = ConnectionOrigin.Legacy, Visibility = ConnectionVisibility.Shared,
+            });
+        db.AiApiSpecs.Add(new AiApiSpec
+        {
+            AiApiSpecId = Guid.NewGuid(), Api = "orphan-api", Content = "openapi: 3.1.0", IntegrationId = integrationId, AuthType = "none", IsActive = true,
+        });
+        await db.SaveChangesAsync();
+        var admin = Kit.NewUser("admin");
+        var get = new GetSpecHandler(db, admin, nashira_backend.Configuration.Modules.ModuleSelection.Parse(null));
+
+        Assert.Equal((await get.ExecuteAsync(ArgsOf(new { api = "nowhere-api" }), default)).GetRawText(),
+            (await get.ExecuteAsync(ArgsOf(new { api = "orphan-api" }), default)).GetRawText());
+        var deleted = await new DeleteSpecHandler(db, admin, new Index([])).ExecuteAsync(ArgsOf(new { api = "orphan-api" }), default);
+        Assert.True(deleted.TryGetProperty("error", out _));
+        Assert.True((await db.AiApiSpecs.AsNoTracking().SingleAsync()).IsActive);
+    }
+
+    // An update that keeps a connection's own name is not a conflict, even when the caller sees another
+    // connection with that name (their own owner-only one and one everyone sees).
+    [Theory]
+    [InlineData("integration")]
+    [InlineData("mcp")]
+    public async Task An_update_that_keeps_its_own_name_is_never_a_conflict(string kind)
+    {
+        await using var db = Kit.NewDb();
+        var owner = Kit.NewUser("admin");
+        if (kind == "integration")
+        {
+            db.Integrations.Add(new IntegrationEntity
+            {
+                IntegrationId = Low, Name = "Billing", Slug = "billing-mine", Type = "generic", BaseUrl = "https://mine.example.test", IsActive = true,
+                Enabled = true, Origin = ConnectionOrigin.Hub, OwnerUserId = owner.UserId, Visibility = ConnectionVisibility.OwnerOnly,
+            });
+            db.Integrations.Add(new IntegrationEntity
+            {
+                IntegrationId = High, Name = "Billing", Slug = "billing", Type = "generic", BaseUrl = "https://everyone.example.test", IsActive = true, Enabled = true,
+            });
+        }
+        else
+        {
+            db.McpServers.Add(Server(Low, ConnectionOrigin.Hub, ConnectionVisibility.OwnerOnly, owner.UserId));
+            db.McpServers.Add(Server(High, ConnectionOrigin.Legacy, ConnectionVisibility.Shared, null));
+        }
+        await db.SaveChangesAsync();
+
+        if (kind == "integration")
+        {
+            var updated = await new IntegrationController(db, owner, new CountingHealth(), null!,
+                    System.Reflection.DispatchProxy.Create<IIntegrationCatalog, Nothing>(), Kit.Audit(db, owner),
+                    System.Reflection.DispatchProxy.Create<IIntegrationOAuthTokenService, Nothing>())
+                .Update(Low, new nashira_backend.Data.DTos.Integration.UpdateIntegration { Name = "Billing", Description = "changed" }, default);
+            Assert.Equal("changed", (await db.Integrations.AsNoTracking().SingleAsync(i => i.IntegrationId == Low)).Description);
+        }
+        else
+        {
+            await new McpServerController(db, owner, new PlainProtector(), new CountingMcp(), Kit.Audit(db, owner))
+                .Update(Low, new UpdateMcpServer { Name = "srv", Description = "changed" }, default);
+            Assert.Equal("changed", (await db.McpServers.AsNoTracking().SingleAsync(s => s.McpServerId == Low)).Description);
+        }
+    }
+
+    // Through the dispatcher, an allowed call on a visible hub server runs on exactly that server (the id the
+    // gate allowed), with the real handler.
+    [Fact]
+    public async Task An_allowed_hub_call_runs_on_the_server_the_gate_allowed()
+    {
+        await using var db = Kit.NewDb();
+        var owner = Kit.NewUser("admin");
+        var server = Server(High, ConnectionOrigin.Hub, ConnectionVisibility.Shared, owner.UserId);
+        db.McpServers.Add(server);
+        db.McpServers.Add(Server(Low, ConnectionOrigin.Hub, ConnectionVisibility.OwnerOnly, Guid.NewGuid()));
+        db.McpTools.Add(new McpTool { McpToolId = Guid.NewGuid(), McpServerId = High, Name = "list_vms", Enabled = true, IsActive = true });
+        await db.SaveChangesAsync();
+        await Kit.PinAsync(db, ConnectionKind.Mcp, High, ("list_vms", null, ToolRiskTier.Read));
+        await new ToolGrantService(db, owner, Kit.Audit(db, owner)).SetGrantAsync(High, "list_vms", null, true, default);
+        var user = Kit.NewUser("operator");
+        var mcp = new CountingMcp();
+        var dispatcher = Dispatcher(db, user, new Index([]), McpHandler(db, user, mcp));
+        dispatcher.ApproveTools(["mcp_call"]);
+
+        var output = await dispatcher.DispatchAsync("mcp_call", SrvCall(), default);
+
+        Assert.True(output.Success, output.Result.GetRawText());
+        Assert.Equal([High], mcp.CalledServers);
     }
 }

@@ -57,6 +57,20 @@ public sealed class ConnectionOwnershipInterceptor : SaveChangesInterceptor
                         $"refusing to save a {entry.Metadata.ClrType.Name} with an unknown origin");
             }
 
+            // An existing row may not become owner_only with no owner either (nobody could see it, and the
+            // per-owner name and slug indexes treat a missing owner as distinct). A legacy row is checked only
+            // when its visibility or owner is what changed, so a legacy save stays as it was.
+            if (entry.State == EntityState.Modified && entry.Entity is IOwnedConnection changed
+                && changed.Visibility == ConnectionVisibility.OwnerOnly && changed.OwnerUserId is null)
+            {
+                var hub = entry.Entity is McpServer ms ? ms.Origin == ConnectionOrigin.Hub
+                    : entry.Entity is Data.Models.Integration ig && ig.Origin == ConnectionOrigin.Hub;
+                if (hub || entry.Property(nameof(IOwnedConnection.OwnerUserId)).IsModified
+                        || entry.Property(nameof(IOwnedConnection.Visibility)).IsModified)
+                    throw new InvalidOperationException(
+                        $"refusing to save an owner_only {entry.Metadata.ClrType.Name} with no owner");
+            }
+
             if (entry.State != EntityState.Added || entry.Entity is not IOwnedConnection row) continue;
 
             row.OwnerUserId ??= row.CreatedBy;

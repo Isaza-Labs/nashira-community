@@ -1,4 +1,5 @@
 using System.Text.Json;
+using nashira_backend.Services.Ai.Enforcement;
 using Microsoft.EntityFrameworkCore;
 using nashira_backend.Configuration.Modules;
 using nashira_backend.Services.Ai.Seed;
@@ -62,13 +63,16 @@ public sealed class GetSpecHandler : IToolHandler
 
     private async Task<SpecEntity?> ResolveAsync(JsonElement args, CancellationToken ct)
     {
+        SpecEntity? row = null;
         if (Str(args, "spec_id")?.Trim() is { Length: > 0 } sid && Guid.TryParse(sid, out var id))
-            return await _db.AiApiSpecs.AsNoTracking().FirstOrDefaultAsync(
+            row = await _db.AiApiSpecs.AsNoTracking().FirstOrDefaultAsync(
                 s => s.AiApiSpecId == id && s.IsActive, ct);
-        if (Str(args, "api")?.Trim().ToLowerInvariant() is { Length: > 0 } api)
-            return await _db.AiApiSpecs.AsNoTracking().FirstOrDefaultAsync(
+        // An API is its exact name: two names that differ only by case are two APIs.
+        else if (Str(args, "api")?.Trim() is { Length: > 0 } api)
+            row = await _db.AiApiSpecs.AsNoTracking().FirstOrDefaultAsync(
                 s => s.Api == api && s.IsActive, ct);
-        return null;
+        // Someone else's owner-only hub spec is a missing one.
+        return row is not null && await _db.SpecHiddenFromAsync(row, _user, ct) ? null : row;
     }
 
     private static string? Str(JsonElement a, string k) =>

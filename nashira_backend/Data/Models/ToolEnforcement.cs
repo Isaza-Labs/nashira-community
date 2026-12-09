@@ -92,7 +92,7 @@ public class ToolManifestEntry
     public string ToolSha256 { get; set; } = string.Empty;
 }
 
-/// <summary>Nashira's review of one tool: its tier, and whether it is quarantined.</summary>
+/// <summary>Nashira's assessment of one tool: its tier, and whether it is quarantined.</summary>
 public class ToolPolicy
 {
     public string ConnectionKind { get; set; } = Models.ConnectionKind.Mcp;

@@ -32,6 +32,15 @@ public interface IHubOperationHandler
     Task<JsonElement> ExecuteOperationAsync(string operationId, string source, JsonElement parts, CancellationToken ct);
 }
 
+/// <summary>
+/// A handler that can run an MCP tool on exactly the server the gate resolved and allowed (the hub path),
+/// by its id: never another server that has, or has since taken, the same name.
+/// </summary>
+public interface IHubMcpHandler
+{
+    Task<JsonElement> ExecuteOnServerAsync(Guid serverId, JsonElement args, CancellationToken ct);
+}
+
 public sealed class ToolDispatcher
 {
     public const int DefaultMutationBudget = 20;
@@ -134,6 +143,9 @@ public sealed class ToolDispatcher
         string toolName, JsonElement args, CancellationToken ct)
     {
         toolName = CanonicalName(toolName);
+        // Arguments that cannot be read are refused by dispatch before anything else, whatever the call
+        // would reach: nothing about them is looked up here either, and nothing is asked first.
+        if (!ArgumentText.Readable(args)) return null;
         // A hub call is approved per exact call by the gate, never by name. A hidden one is asked about
         // exactly as a call to a missing connection is.
         var (visible, hidden) = await HubTargetAsync(toolName, args, ct);
@@ -338,7 +350,10 @@ public sealed class ToolDispatcher
         var (result, error, _) = hubCall.Source is { } source && handler is IHubOperationHandler operations
             ? await RunAsync(toolName, (parts, token) => operations.ExecuteOperationAsync(hubCall.ToolName["operation:".Length..], source, parts, token),
                 canonical, ct)
-            : await RunAsync(handler, ToolCallGate.ExecutionArgs(hubCall, canonical), ct);
+            : hubCall.Connection.Kind == ConnectionKind.Mcp && handler is IHubMcpHandler servers
+                ? await RunAsync(toolName, (parts, token) => servers.ExecuteOnServerAsync(hubCall.Connection.Id, parts, token),
+                    ToolCallGate.ExecutionArgs(hubCall, canonical), ct)
+                : await RunAsync(handler, ToolCallGate.ExecutionArgs(hubCall, canonical), ct);
         if (error is null) trace.Complete(new { tool = toolName, mutating });
         else trace.Fail("the hub tool reported an error", new { tool = toolName, mutating });
         if (mutating) _mutationsUsed++;

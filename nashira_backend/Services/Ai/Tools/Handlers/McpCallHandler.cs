@@ -14,7 +14,7 @@ namespace nashira_backend.Services.Ai.Tools.Handlers;
 // arbitrary external program, and neither Nashira nor the model can know whether a
 // given tool reads or writes. Treating the whole surface as state-changing is the
 // only safe default when the blast radius is defined by someone else's server.
-public sealed class McpCallHandler : IToolHandler
+public sealed class McpCallHandler : IToolHandler, IHubMcpHandler
 {
     private static readonly JsonElement Schema = JsonDocument.Parse("""
         {"type":"object","properties":{
@@ -46,7 +46,11 @@ public sealed class McpCallHandler : IToolHandler
         "first to get the server name, the tool name and the argument schema.";
     public JsonElement ParametersSchema => Schema;
 
-    public async Task<JsonElement> ExecuteAsync(JsonElement args, CancellationToken ct)
+    public Task<JsonElement> ExecuteAsync(JsonElement args, CancellationToken ct) => RunAsync(args, null, ct);
+
+    public Task<JsonElement> ExecuteOnServerAsync(Guid serverId, JsonElement args, CancellationToken ct) => RunAsync(args, serverId, ct);
+
+    private async Task<JsonElement> RunAsync(JsonElement args, Guid? gateServerId, CancellationToken ct)
     {
         var serverName = Str(args, "server")?.Trim();
         if (string.IsNullOrWhiteSpace(serverName)) return Err("server is required");
@@ -58,9 +62,27 @@ public sealed class McpCallHandler : IToolHandler
             ? a
             : EmptyArgs;
 
-        var server = await _db.McpServers.AsNoTracking()
-            .FirstOrDefaultAsync(s => s.IsActive && s.Name == serverName, ct);
-        if (server is null) return UnknownServer(serverName);
+        Data.Models.McpServer? server;
+        if (gateServerId is { } id)
+        {
+            // The hub path: exactly the server the gate resolved and allowed, by its id, still live and still
+            // one the caller may see, under the name the call used. Gone, renamed or hidden since: a missing
+            // server, never another one by name.
+            server = await _db.McpServers.AsNoTracking().FirstOrDefaultAsync(s => s.McpServerId == id && s.IsActive, ct);
+            // Renamed since, it is no longer the server the call named.
+            if (server is null || server.Origin != Data.Models.ConnectionOrigin.Hub || server.Name != serverName
+                || Enforcement.ConnectionVisibilityFilters.HiddenFrom(server, _user))
+                return UnknownServer(serverName);
+        }
+        else
+        {
+            // Every other call runs a legacy server only. A hub server runs only through the gate (above), so
+            // here one is a missing server, whoever may see it: never someone else's owner-only server, and
+            // never one that took the name after the dispatcher looked (a visible server deactivated or
+            // renamed in between).
+            server = await Enforcement.ConnectionVisibilityFilters.McpServerByNameAsync(_db, _user, serverName, ct);
+            if (server is null || server.Origin == Data.Models.ConnectionOrigin.Hub) return UnknownServer(serverName);
+        }
 
         try
         {

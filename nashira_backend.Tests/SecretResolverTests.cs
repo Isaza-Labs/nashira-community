@@ -299,6 +299,35 @@ public class SecretResolverTests
 
     // Grammar/field-map tests run as an authorized caller. Denied identities are
     // covered with the real resolver in SecretAuthorizationTests.
+    // Someone else's owner-only hub integration: its credentials resolve to nothing, by id or by name, as
+    // for one that does not exist; by name a visible integration with the same name is the one read.
+    [Fact]
+    public async Task An_integration_the_caller_may_not_see_resolves_no_secret()
+    {
+        var resolver = Build(out var db);
+        var hiddenId = Guid.NewGuid();
+        db.Integrations.Add(new Integration
+        {
+            IntegrationId = hiddenId, Name = "Private Box", Slug = "private-box", Type = "generic", BaseUrl = "https://hidden.example",
+            AuthConfig = """{"token":"hidden_tok"}""", IsActive = true, Origin = ConnectionOrigin.Hub, OwnerUserId = Guid.NewGuid(),
+            Visibility = ConnectionVisibility.OwnerOnly,
+        });
+        await db.SaveChangesAsync();
+
+        Assert.Null(await resolver.ResolveAsync("integration", hiddenId.ToString(), "token", default));
+        Assert.Null(await resolver.ResolveAsync("integration", "Private Box", "token", default));
+
+        db.Integrations.Add(new Integration
+        {
+            IntegrationId = Guid.NewGuid(), Name = "Private Box", Slug = "private-box-shared", Type = "generic", BaseUrl = "https://visible.example",
+            AuthConfig = """{"token":"visible_tok"}""", IsActive = true, Origin = ConnectionOrigin.Hub, OwnerUserId = Guid.NewGuid(),
+            Visibility = ConnectionVisibility.Shared,
+        });
+        await db.SaveChangesAsync();
+        Assert.Equal("visible_tok", await resolver.ResolveAsync("integration", "Private Box", "token", default));
+        Assert.Null(await resolver.ResolveAsync("integration", hiddenId.ToString(), "token", default));
+    }
+
     private sealed class AdminUser : ICurrentUser
     {
         public Guid UserId { get; } = Guid.NewGuid();

@@ -93,7 +93,9 @@ public class McpServerController : ControllerBase
             credential = await RequireCredentialAsync(credentialId, ct);
 
         var name = dto.Name.Trim();
-        if (await _db.McpServers.AnyAsync(s => s.Name == name && s.IsActive, ct))
+        // Only a server the caller can see is a conflict: a name someone else holds privately is free (names
+        // are unique per audience), so the answer never shows that such a server exists.
+        if (await _db.McpServers.Where(s => s.Name == name && s.IsActive).VisibleTo(_user).AnyAsync(ct))
             throw new ConflictException("an MCP server with this name already exists", "mcp_server_name_taken");
 
         var now = DateTime.UtcNow;
@@ -119,7 +121,7 @@ public class McpServerController : ControllerBase
             UpdatedAt = now,
         };
         _db.McpServers.Add(row);
-        await _db.SaveChangesAsync(ct);
+        await SaveTranslatingNameCollisionAsync(row.Name, ct);
 
         await _audit.LogAsync("mcp_server", row.McpServerId, "create", after: Snapshot(row), ct: ct);
 
@@ -139,7 +141,9 @@ public class McpServerController : ControllerBase
         if (dto.Name is not null && dto.Name.Trim().Length > 0)
         {
             var name = dto.Name.Trim();
-            if (await _db.McpServers.AnyAsync(s => s.Name == name && s.IsActive && s.McpServerId != id, ct))
+            // Keeping its own name is never a conflict (the caller may see another server with that name).
+            if (!string.Equals(name, row.Name, StringComparison.Ordinal)
+                && await _db.McpServers.Where(s => s.Name == name && s.IsActive && s.McpServerId != id).VisibleTo(_user).AnyAsync(ct))
                 throw new ConflictException("an MCP server with this name already exists", "mcp_server_name_taken");
             row.Name = name;
         }
@@ -184,7 +188,7 @@ public class McpServerController : ControllerBase
         if (dto.Enabled is not null) row.Enabled = dto.Enabled.Value;
         row.UpdatedAt = DateTime.UtcNow;
 
-        await _db.SaveChangesAsync(ct);
+        await SaveTranslatingNameCollisionAsync(row.Name, ct);
 
         // trust_tool_hints is the one to be able to point at afterwards: it decides
         // whether a remote server gets to tell us its tools are read-only, which in
@@ -469,6 +473,24 @@ public class McpServerController : ControllerBase
         catch (JsonException)
         {
             throw new ValidationException($"{field} is not valid JSON");
+        }
+    }
+
+    // A save that loses a race on the per-audience name index answers 409 with the caller's own name, as
+    // integrations do. Only 23505 on an index of this table is translated: anything else is another fault.
+    // The other row is always one the caller may see (a hidden one is in another index), so its existence
+    // was already known; nothing about it is said.
+    private async Task SaveTranslatingNameCollisionAsync(string name, CancellationToken ct)
+    {
+        try
+        {
+            await _db.SaveChangesAsync(ct);
+        }
+        catch (DbUpdateException ex)
+            when (ex.InnerException is Npgsql.PostgresException { SqlState: "23505" } pg
+                  && pg.ConstraintName?.StartsWith("IX_mcp_servers_", StringComparison.Ordinal) == true)
+        {
+            throw new ConflictException($"an MCP server named '{name}' already exists", "mcp_server_name_taken");
         }
     }
 

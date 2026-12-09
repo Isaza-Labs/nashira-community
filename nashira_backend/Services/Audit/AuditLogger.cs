@@ -160,14 +160,23 @@ public sealed class AuditLogger : ITransactionalAuditLogger
         var at = AuditChain.ToStorageResolution(DateTime.UtcNow);
 
         BeforeChainLock?.Invoke();
-        Interlocked.Increment(ref _waitingForChain);
-        try
+        var acquiring = Gate.WaitAsync(ct);
+        if (!acquiring.IsCompleted)
         {
-            await Gate.WaitAsync(ct);
+            // Counted only while the lock is actually held by someone else.
+            Interlocked.Increment(ref _waitingForChain);
+            try
+            {
+                await acquiring;
+            }
+            finally
+            {
+                Interlocked.Decrement(ref _waitingForChain);
+            }
         }
-        finally
+        else
         {
-            Interlocked.Decrement(ref _waitingForChain);
+            await acquiring;
         }
         // Declared outside the try so the catch can detach it. Null until it is built,
         // which is also how the catch knows whether anything reached the tracker.
