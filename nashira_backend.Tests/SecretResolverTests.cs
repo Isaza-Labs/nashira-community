@@ -328,6 +328,30 @@ public class SecretResolverTests
         Assert.Null(await resolver.ResolveAsync("integration", hiddenId.ToString(), "token", default));
     }
 
+    // Two integrations the caller may see share the name: the reference is ambiguous and resolves nothing
+    // (an id still resolves its own integration).
+    [Fact]
+    public async Task An_integration_name_two_visible_integrations_share_resolves_nothing()
+    {
+        var resolver = Build(out var db);
+        var firstId = Guid.NewGuid();
+        db.Integrations.Add(new Integration
+        {
+            IntegrationId = firstId, Name = "Dup Box", Slug = "dup-box", Type = "generic", BaseUrl = "https://a.example",
+            AuthConfig = """{"token":"tok_a"}""", IsActive = true,
+        });
+        db.Integrations.Add(new Integration
+        {
+            IntegrationId = Guid.NewGuid(), Name = "Dup Box", Slug = "dup-box-2", Type = "generic", BaseUrl = "https://b.example",
+            AuthConfig = """{"token":"tok_b"}""", IsActive = true, Origin = ConnectionOrigin.Hub, OwnerUserId = Guid.NewGuid(),
+            Visibility = ConnectionVisibility.Shared,
+        });
+        await db.SaveChangesAsync();
+
+        Assert.Null(await resolver.ResolveAsync("integration", "Dup Box", "token", default));
+        Assert.Equal("tok_a", await resolver.ResolveAsync("integration", firstId.ToString(), "token", default));
+    }
+
     private sealed class AdminUser : ICurrentUser
     {
         public Guid UserId { get; } = Guid.NewGuid();

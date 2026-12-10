@@ -18,10 +18,13 @@ public sealed class GetUserPermissionsHandler : IToolHandler
     private readonly AppDbContext _db;
     private readonly ICurrentUser _user;
 
-    public GetUserPermissionsHandler(AppDbContext db, ICurrentUser user)
+    private readonly Permissions.IPermissionCatalog _catalog;
+
+    public GetUserPermissionsHandler(AppDbContext db, ICurrentUser user, Permissions.IPermissionCatalog catalog)
     {
         _db = db;
         _user = user;
+        _catalog = catalog;
     }
 
     public string Name => "get_user_permissions";
@@ -36,7 +39,9 @@ public sealed class GetUserPermissionsHandler : IToolHandler
         var exists = await _db.Users.AnyAsync(u => u.UserId == id && u.IsActive, ct);
         if (!exists) return Err("user not found");
 
-        var perms = await _db.UserToolPermissions.AsNoTracking()
+        // Rows on targets the caller cannot see are left out (they stay in force for the user).
+        var hidden = await _catalog.HiddenTargetTestAsync(ct);
+        var perms = (await _db.UserToolPermissions.AsNoTracking()
             .Where(p => p.UserId == id)
             .Select(p => new
             {
@@ -45,7 +50,9 @@ public sealed class GetUserPermissionsHandler : IToolHandler
                 can_write = p.CanWrite,
                 can_execute = p.CanExecute,
             })
-            .ToListAsync(ct);
+            .ToListAsync(ct))
+            .Where(p => !hidden(p.tool_domain))
+            .ToList();
         return JsonSerializer.SerializeToElement(new { user_id = id, permissions = perms });
     }
 

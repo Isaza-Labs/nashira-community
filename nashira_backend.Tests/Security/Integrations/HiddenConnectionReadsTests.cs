@@ -836,7 +836,7 @@ public class HiddenConnectionReadsTests
         db.UserToolPermissions.Add(Row(target, PermissionCatalog.ApiPrefix + "Public-Api", false));
         await db.SaveChangesAsync();
         var admin = Kit.NewUser("admin");
-        var catalog = new PermissionCatalog(db);
+        var catalog = new PermissionCatalog(db, admin);
 
         if (surface == "http")
             await new PermissionsController(db, admin, catalog, Kit.Audit(db, admin)).UpsertForUser(target,

@@ -151,22 +151,26 @@ public class HiddenAdminRoutesTests
     [Theory]
     [InlineData("integration")]
     [InlineData("mcp")]
+    [InlineData("spec")]
     public async Task An_update_to_an_unknown_visibility_is_refused_and_an_unrelated_update_saves(string kind)
     {
         var interceptor = new ConnectionOwnershipInterceptor(new nashira_backend.Configuration.IntegrationsOptions { Hub = true });
         await using var db = new AppDbContext(new DbContextOptionsBuilder<AppDbContext>()
             .UseInMemoryDatabase($"visibility-{Guid.NewGuid()}").AddInterceptors(interceptor).Options);
         if (kind == "integration") db.Integrations.Add(Integration(Low, "Legacy", "legacy", hidden: false));
-        else db.McpServers.Add(Server(Low, "legacy-srv", ConnectionOrigin.Legacy, ConnectionVisibility.Shared, null));
+        else if (kind == "mcp") db.McpServers.Add(Server(Low, "legacy-srv", ConnectionOrigin.Legacy, ConnectionVisibility.Shared, null));
+        else db.AiApiSpecs.Add(new AiApiSpec { AiApiSpecId = Low, Api = "legacy-api", Content = Yaml, AuthType = "none", IsActive = true });
         await db.SaveChangesAsync();
 
         // Unrelated: saves as before.
         if (kind == "integration") (await db.Integrations.SingleAsync()).Description = "changed";
-        else (await db.McpServers.SingleAsync()).Description = "changed";
+        else if (kind == "mcp") (await db.McpServers.SingleAsync()).Description = "changed";
+        else (await db.AiApiSpecs.SingleAsync()).BaseUrl = "https://changed.example.test";
         await db.SaveChangesAsync();
 
         if (kind == "integration") (await db.Integrations.SingleAsync()).Visibility = "team";
-        else (await db.McpServers.SingleAsync()).Visibility = "team";
+        else if (kind == "mcp") (await db.McpServers.SingleAsync()).Visibility = "team";
+        else (await db.AiApiSpecs.SingleAsync()).Visibility = "team";
         await Assert.ThrowsAsync<InvalidOperationException>(() => db.SaveChangesAsync());
     }
 
@@ -190,7 +194,7 @@ public class HiddenAdminRoutesTests
             });
         await db.SaveChangesAsync();
         var admin = Kit.NewUser("admin");
-        var catalog = new PermissionCatalog(db);
+        var catalog = new PermissionCatalog(db, admin);
 
         if (surface == "http")
             await new PermissionsController(db, admin, catalog, Kit.Audit(db, admin)).UpsertForUser(target, new UpdatePermissionsRequest
@@ -352,21 +356,35 @@ public class HiddenAdminRoutesTests
     [Theory]
     [InlineData("integration")]
     [InlineData("ai_api_spec")]
+    [InlineData("mcp_server")]
+    [InlineData("integration_action")]
+    [InlineData("ai_prompt_skill")]
     public async Task A_restore_answers_a_hidden_record_as_a_missing_one_and_changes_nothing(string type)
     {
         await using var db = Kit.NewDb();
+        var (specId, serverId, actionId, skillId) = (High, Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid());
         db.Integrations.Add(Integration(Low, "Hidden", "hidden", hidden: true, active: type != "integration"));
-        var spec = new AiApiSpec { AiApiSpecId = High, Api = "hidden-api", Content = Yaml, IntegrationId = Low, AuthType = "none", IsActive = false };
-        db.AiApiSpecs.Add(spec);
+        db.AiApiSpecs.Add(new AiApiSpec { AiApiSpecId = specId, Api = "hidden-api", Content = Yaml, IntegrationId = Low, AuthType = "none", IsActive = false });
+        var server = Server(serverId, "hidden-srv", ConnectionOrigin.Hub, ConnectionVisibility.OwnerOnly, Guid.NewGuid());
+        server.IsActive = false;
+        db.McpServers.Add(server);
+        db.IntegrationActions.Add(new IntegrationAction { IntegrationActionId = actionId, IntegrationId = Low, Name = "get", Method = "GET", Path = "/g", Enabled = true, IsActive = false });
+        db.AiPromptSkills.Add(new AiPromptSkill { AiPromptSkillId = skillId, Name = "hidden-guide", Content = "# Guide\nPrivate.", IntegrationId = Low, IsActive = false });
         await db.SaveChangesAsync();
         var restore = new EntityRestoreService(db, Kit.NewUser("admin"));
-        var id = type == "integration" ? Low : High;
+        var id = type switch { "integration" => Low, "ai_api_spec" => specId, "mcp_server" => serverId, "integration_action" => actionId, _ => skillId };
 
         var missing = await NotFound(() => restore.RestoreAsync(type, Guid.NewGuid(), default));
         Assert.Equal(missing, await NotFound(() => restore.RestoreAsync(type, id, default)));
-        Assert.False(type == "integration"
-            ? (await db.Integrations.AsNoTracking().SingleAsync()).IsActive
-            : (await db.AiApiSpecs.AsNoTracking().SingleAsync()).IsActive);
+        var active = type switch
+        {
+            "integration" => (await db.Integrations.AsNoTracking().SingleAsync()).IsActive,
+            "ai_api_spec" => (await db.AiApiSpecs.AsNoTracking().SingleAsync()).IsActive,
+            "mcp_server" => (await db.McpServers.AsNoTracking().SingleAsync()).IsActive,
+            "integration_action" => (await db.IntegrationActions.AsNoTracking().SingleAsync()).IsActive,
+            _ => (await db.AiPromptSkills.AsNoTracking().SingleAsync()).IsActive,
+        };
+        Assert.False(active);
     }
 
     // ── list_integrations: the deny rows see what the tool lists ───────────
@@ -479,5 +497,410 @@ public class HiddenAdminRoutesTests
         Assert.False(step.Success);
         Assert.Equal("bad_input", step.ErrorCode);
         Assert.Equal(RestCallSnippetHandler.UnreadableInput, step.Error);
+    }
+
+    // ── 1. one skip body for a skill import, whoever holds the name ─────────
+
+    [Fact]
+    public async Task Every_skill_import_skip_is_one_body_whoever_holds_the_name()
+    {
+        await using var db = Kit.NewDb();
+        db.Integrations.Add(Integration(Low, "Hidden", "hidden", hidden: true));
+        db.AiPromptSkills.Add(new AiPromptSkill { AiPromptSkillId = Guid.NewGuid(), Name = "hidden-guide", Content = "# Guide\nPrivate.", IntegrationId = Low, IsActive = true });
+        db.AiPromptSkills.Add(new AiPromptSkill { AiPromptSkillId = Guid.NewGuid(), Name = "visible-guide", Content = "# Guide\nShared.", IsActive = true });
+        await db.SaveChangesAsync();
+        var admin = Kit.NewUser("admin");
+        async Task<ImportSkillResult> Import(string name, bool overwrite) =>
+            Assert.Single((await Skills(db, admin).Import(new ImportSkillsRequest
+            {
+                Files = [new ImportSkillFile { Name = name, Content = "# Guide\nNew." }], Overwrite = overwrite,
+            }, default)).Value!.Results);
+        string Body(ImportSkillResult r, string name) => JsonSerializer.Serialize(r).Replace(name, "<name>");
+
+        var visibleSkip = Body(await Import("visible-guide", overwrite: false), "visible-guide");
+        var hiddenSkip = Body(await Import("hidden-guide", overwrite: false), "hidden-guide");
+        var hiddenOverwrite = Body(await Import("hidden-guide", overwrite: true), "hidden-guide");
+
+        Assert.Equal(visibleSkip, hiddenSkip);
+        Assert.Equal(visibleSkip, hiddenOverwrite);
+        var skip = await Import("visible-guide", overwrite: false);
+        Assert.Equal("skipped", skip.Status);
+        Assert.Null(skip.AiPromptSkillId);
+        Assert.Equal("a skill with this name already exists", skip.Error);
+        // A visible holder with overwrite is still updated.
+        Assert.Equal("updated", (await Import("visible-guide", overwrite: true)).Status);
+        Assert.Equal("# Guide\nPrivate.", (await db.AiPromptSkills.AsNoTracking().SingleAsync(x => x.Name == "hidden-guide")).Content);
+    }
+
+    // ── 2a. the gateless step: two legacy servers with one name, lowest id ──
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task The_gateless_step_takes_the_lowest_id_of_two_legacy_servers(bool lowFirst)
+    {
+        await using var db = Kit.NewDb();
+        var rows = new[] { Server(Low, "srv", ConnectionOrigin.Legacy, ConnectionVisibility.Shared, null),
+                           Server(High, "srv", ConnectionOrigin.Legacy, ConnectionVisibility.Shared, null) };
+        db.McpServers.AddRange(lowFirst ? rows : rows.Reverse());
+        await db.SaveChangesAsync();
+        var mcp = new Mcp();
+        await new McpCallSnippetHandler(db, mcp).ExecuteAsync(Step("mcp_call", new { server = "srv", tool = "list_vms", arguments = new { } }), default);
+        Assert.Equal([Low], mcp.Calls);
+    }
+
+    // ── 2d. the spec admin update route ────────────────────────────────────
+
+    [Fact]
+    public async Task The_spec_admin_update_answers_a_hidden_integrations_spec_as_missing_and_saves_nothing()
+    {
+        await using var db = Kit.NewDb();
+        db.Integrations.Add(Integration(Low, "Hidden", "hidden", hidden: true));
+        db.AiApiSpecs.Add(new AiApiSpec { AiApiSpecId = High, Api = "hidden-api", Content = Yaml, IntegrationId = Low, AuthType = "none", IsActive = true });
+        await db.SaveChangesAsync();
+        var admin = Kit.NewUser("admin");
+        var change = new UpdateAiApiSpec { BaseUrl = "https://changed.example.test" };
+
+        Assert.Equal(await NotFound(() => Specs(db, admin).Update(Guid.NewGuid(), change, default)),
+            await NotFound(() => Specs(db, admin).Update(High, change, default)));
+        Assert.Null((await db.AiApiSpecs.AsNoTracking().SingleAsync()).BaseUrl);
+    }
+
+    // ── 2e. which case-variant permission row survives ─────────────────────
+
+    [Theory]
+    [InlineData("http", "mcp:splunk", "mcp:splunk")]
+    [InlineData("http", "mcp:SPLUNK", "mcp:Splunk")]
+    [InlineData("chat", "mcp:splunk", "mcp:splunk")]
+    [InlineData("chat", "mcp:SPLUNK", "mcp:Splunk")]
+    public async Task The_row_spelled_as_requested_survives_else_the_lowest_id(string surface, string requested, string kept)
+    {
+        await using var db = Kit.NewDb();
+        var target = Guid.NewGuid();
+        db.Users.Add(new User { UserId = target, Username = "t", Email = "t@example.test", PasswordHash = "x", IsActive = true, CreatedAt = DateTime.UtcNow, UpdatedAt = DateTime.UtcNow });
+        db.McpServers.Add(Server(Low, "Splunk", ConnectionOrigin.Legacy, ConnectionVisibility.Shared, null));
+        // "mcp:Splunk" has the lower id; "mcp:splunk" the higher one.
+        db.UserToolPermissions.Add(new UserToolPermission { UserToolPermissionId = Low, UserId = target, ToolDomain = "mcp:Splunk", IsActive = true });
+        db.UserToolPermissions.Add(new UserToolPermission { UserToolPermissionId = High, UserId = target, ToolDomain = "mcp:splunk", IsActive = true });
+        await db.SaveChangesAsync();
+        var admin = Kit.NewUser("admin");
+        if (surface == "http")
+            await new PermissionsController(db, admin, new PermissionCatalog(db, admin), Kit.Audit(db, admin)).UpsertForUser(target, new UpdatePermissionsRequest
+            {
+                Permissions = [new PermissionItem { ToolDomain = requested, CanRead = true }],
+            }, default);
+        else
+            await new SetUserPermissionsHandler(db, admin, new PermissionCatalog(db, admin)).ExecuteAsync(JsonSerializer.SerializeToElement(new
+            {
+                user_id = target.ToString(), permissions = new[] { new { tool_domain = requested, can_read = true } },
+            }), default);
+
+        Assert.Equal(kept, Assert.Single(await db.UserToolPermissions.AsNoTracking().Where(p => p.UserId == target).ToListAsync()).ToolDomain);
+    }
+
+    // ── 2 (optional): nothing of a hidden row is read before the decision ──
+
+    private sealed class Reads : IMaterializationInterceptor
+    {
+        public int Specs, Skills, Servers, Integrations;
+        public object InitializedInstance(MaterializationInterceptionData materializationData, object entity)
+        {
+            switch (entity)
+            {
+                case AiApiSpec: Specs++; break;
+                case AiPromptSkill: Skills++; break;
+                case McpServer: Servers++; break;
+                case IntegrationEntity: Integrations++; break;
+            }
+            return entity;
+        }
+    }
+
+    [Fact]
+    public async Task Admin_routes_and_restore_read_nothing_of_a_hidden_row()
+    {
+        var reads = new Reads();
+        await using var db = new AppDbContext(new DbContextOptionsBuilder<AppDbContext>()
+            .UseInMemoryDatabase($"reads-{Guid.NewGuid()}").AddInterceptors(reads).Options);
+        db.Integrations.Add(Integration(Low, "Hidden", "hidden", hidden: true));
+        db.AiApiSpecs.Add(new AiApiSpec { AiApiSpecId = High, Api = "hidden-api", Content = Yaml, IntegrationId = Low, AuthType = "none", IsActive = true });
+        var skillId = Guid.NewGuid();
+        db.AiPromptSkills.Add(new AiPromptSkill { AiPromptSkillId = skillId, Name = "hidden-guide", Content = "# Guide\nPrivate.", IntegrationId = Low, IsActive = true });
+        var serverId = Guid.NewGuid();
+        db.McpServers.Add(Server(serverId, "hidden-srv", ConnectionOrigin.Hub, ConnectionVisibility.OwnerOnly, Guid.NewGuid()));
+        await db.SaveChangesAsync();
+        db.ChangeTracker.Clear();
+        var admin = Kit.NewUser("admin");
+
+        await NotFound(() => Specs(db, admin).GetById(High, default));
+        await NotFound(() => Skills(db, admin).GetById(skillId, default));
+        await NotFound(() => Servers(db, admin, new Mcp()).GetById(serverId, default));
+        var restore = new EntityRestoreService(db, admin);
+        await NotFound(() => restore.RestoreAsync("integration", Low, default));
+        await NotFound(() => restore.RestoreAsync("mcp_server", serverId, default));
+
+        Assert.Equal((0, 0, 0, 0), (reads.Specs, reads.Skills, reads.Servers, reads.Integrations));
+    }
+
+    // ── 2 (optional): one 409 sentence for a taken API name ────────────────
+
+    [Fact]
+    public async Task A_taken_api_name_reads_the_same_whoever_holds_it()
+    {
+        async Task<string> Attempt(bool hiddenOwner)
+        {
+            await using var db = Kit.NewDb();
+            db.Integrations.Add(Integration(Low, "Owner", "owner", hidden: hiddenOwner));
+            db.Integrations.Add(Integration(High, "Mine", "mine", hidden: false));
+            db.AiApiSpecs.Add(new AiApiSpec { AiApiSpecId = Guid.NewGuid(), Api = "w-api", Content = Yaml, IntegrationId = Low, AuthType = "none", IsActive = true });
+            await db.SaveChangesAsync();
+            return (await Assert.ThrowsAsync<ConflictException>(() => Catalog(db, Kit.NewUser("admin"))
+                .AttachSpecAsync(High, new AttachSpecRequest { Api = "w-api", Content = Yaml }, default))).Message;
+        }
+        Assert.Equal(await Attempt(hiddenOwner: false), await Attempt(hiddenOwner: true));
+        Assert.DoesNotContain("Owner", await Attempt(hiddenOwner: false));
+    }
+
+    // ── 2 (optional): a revived skill belongs to whoever revives it ────────
+
+    [Fact]
+    public async Task A_revived_skill_does_not_keep_or_show_its_old_author()
+    {
+        await using var db = Kit.NewDb();
+        db.Integrations.Add(Integration(High, "Mine", "mine", hidden: false));
+        var oldAuthor = Guid.NewGuid();
+        db.AiPromptSkills.Add(new AiPromptSkill { AiPromptSkillId = Guid.NewGuid(), Name = "guide", Content = "# Old\nGone.", CreatedBy = oldAuthor, IsActive = false });
+        await db.SaveChangesAsync();
+        var admin = Kit.NewUser("admin");
+
+        var revived = await Catalog(db, admin).AttachSkillAsync(High, new AttachSkillRequest { Name = "guide", Content = "# Guide\nRead first." }, default);
+        Assert.Equal(admin.UserId, revived.CreatedBy);
+        Assert.Equal(admin.UserId, (await db.AiPromptSkills.AsNoTracking().SingleAsync()).CreatedBy);
+    }
+
+    // A live skill with the name is found before a deleted one: attaching the name elsewhere is a conflict,
+    // not a revival of the deleted row next to the live one.
+    [Fact]
+    public async Task A_live_skill_is_found_before_a_deleted_one_with_its_name()
+    {
+        await using var db = Kit.NewDb();
+        db.Integrations.Add(Integration(High, "Mine", "mine", hidden: false));
+        var other = Guid.NewGuid();
+        db.Integrations.Add(Integration(other, "Other", "other", hidden: false));
+        // The deleted one sorts first by id.
+        db.AiPromptSkills.Add(new AiPromptSkill { AiPromptSkillId = Low, Name = "guide", Content = "# Old\nGone.", IsActive = false });
+        db.AiPromptSkills.Add(new AiPromptSkill { AiPromptSkillId = Guid.NewGuid(), Name = "guide", Content = "# Live\nHere.", IntegrationId = other, IsActive = true });
+        await db.SaveChangesAsync();
+
+        await Assert.ThrowsAsync<ConflictException>(() => Catalog(db, Kit.NewUser("admin"))
+            .AttachSkillAsync(High, new AttachSkillRequest { Name = "guide", Content = "# Guide\nRead first." }, default));
+        Assert.False((await db.AiPromptSkills.AsNoTracking().SingleAsync(x => x.AiPromptSkillId == Low)).IsActive);
+    }
+
+    // ── 2 (optional): the slug query counts a caller's own rows only when signed in ──
+
+    private sealed class Anonymous : ICurrentUser
+    {
+        public Guid UserId => Guid.Empty;
+        public string? Username => null;
+        public IReadOnlyList<string> Roles => [];
+        public bool IsAuthenticated => false;
+    }
+
+    [Fact]
+    public async Task A_caller_who_is_not_signed_in_owns_no_private_slug()
+    {
+        await using var db = Kit.NewDb();
+        var row = Integration(Low, "Old Billing", "billing", hidden: true);
+        row.OwnerUserId = Guid.Empty;
+        db.Integrations.Add(row);
+        await db.SaveChangesAsync();
+        var anonymous = new Anonymous();
+        var made = await new IntegrationController(db, anonymous, Proxy<IIntegrationHealthChecker>(), null!, Catalog(db, anonymous), Kit.Audit(db, anonymous),
+            Proxy<IIntegrationOAuthTokenService>()).Post(new CreateIntegration { Name = "Billing", Type = "generic", BaseUrl = "https://new.example.test" }, default);
+        Assert.Equal("billing", ((IntegrationResponse)((ObjectResult)made.Result!).Value!).Slug);
+    }
+
+    // ── 3. F3: an admin works only on permission targets they can see ──────
+
+    private static async Task<(AppDbContext Db, Guid Target, Kit.User Owner)> PermissionWorldAsync()
+    {
+        var db = Kit.NewDb();
+        var owner = Kit.NewUser("operator");
+        var target = owner.UserId;
+        db.Users.Add(new User { UserId = target, Username = "owner", Email = "o@example.test", PasswordHash = "x", IsActive = true, CreatedAt = DateTime.UtcNow, UpdatedAt = DateTime.UtcNow });
+        var hidden = Integration(Low, "Private Billing", "private-billing", hidden: true);
+        hidden.OwnerUserId = owner.UserId;
+        db.Integrations.Add(hidden);
+        db.McpServers.Add(Server(High, "private-srv", ConnectionOrigin.Hub, ConnectionVisibility.OwnerOnly, owner.UserId));
+        db.AiApiSpecs.Add(new AiApiSpec { AiApiSpecId = Guid.NewGuid(), Api = "private-api", Content = Yaml, IntegrationId = Low, AuthType = "none", IsActive = true });
+        db.Integrations.Add(Integration(Guid.NewGuid(), "Shared Billing", "shared-billing", hidden: false));
+        // A restriction the owner's own admin set earlier, on the owner's private integration.
+        db.UserToolPermissions.Add(new UserToolPermission { UserToolPermissionId = Guid.NewGuid(), UserId = target, ToolDomain = "integration:private-billing", IsActive = true });
+        db.UserToolPermissions.Add(new UserToolPermission { UserToolPermissionId = Guid.NewGuid(), UserId = target, ToolDomain = "integration:shared-billing", IsActive = true });
+        await db.SaveChangesAsync();
+        return (db, target, owner);
+    }
+
+    [Fact]
+    public async Task Permission_lists_leave_out_targets_the_admin_cannot_see()
+    {
+        var (db, _, _) = await PermissionWorldAsync();
+        await using var owned = db;
+        var admin = Kit.NewUser("admin");
+        var catalog = new PermissionCatalog(db, admin);
+
+        var http = JsonSerializer.Serialize(((OkObjectResult)(await new PermissionsController(db, admin, catalog, Kit.Audit(db, admin)).GetDomains(default)).Result!).Value);
+        var chat = (await new ListPermissionDomainsHandler(catalog).ExecuteAsync(JsonSerializer.SerializeToElement(new { }), default)).GetRawText();
+        foreach (var text in new[] { http, chat })
+        {
+            Assert.DoesNotContain("private-billing", text);
+            Assert.DoesNotContain("private-srv", text);
+            Assert.DoesNotContain("private-api", text);
+            Assert.Contains("shared-billing", text);
+        }
+        foreach (var key in new[] { "integration:private-billing", "mcp:private-srv", "api:private-api" })
+            Assert.False(await catalog.ExistsAsync(key, default));
+    }
+
+    [Theory]
+    [InlineData("http", false)]
+    [InlineData("http", true)]
+    [InlineData("chat", false)]
+    [InlineData("chat", true)]
+    public async Task Setting_or_clearing_a_hidden_target_answers_as_for_an_unknown_one(string surface, bool inherit)
+    {
+        async Task<string> Attempt(string key)
+        {
+            var (db, target, _) = await PermissionWorldAsync();
+            await using var owned = db;
+            var admin = Kit.NewUser("admin");
+            var catalog = new PermissionCatalog(db, admin);
+            string answer;
+            if (surface == "http")
+            {
+                var e = await Assert.ThrowsAsync<ValidationException>(() => new PermissionsController(db, admin, catalog, Kit.Audit(db, admin)).UpsertForUser(target,
+                    new UpdatePermissionsRequest { Permissions = [new PermissionItem { ToolDomain = key, Inherit = inherit ? true : null }] }, default));
+                answer = $"{e.Status}|{e.Code}|{e.Message}";
+            }
+            else
+                answer = (await new SetUserPermissionsHandler(db, admin, catalog).ExecuteAsync(JsonSerializer.SerializeToElement(new
+                {
+                    user_id = target.ToString(), permissions = new[] { new { tool_domain = key, can_read = true, inherit } },
+                }), default)).GetRawText();
+            // The stored rows did not change.
+            Assert.Equal(2, await db.UserToolPermissions.CountAsync(p => p.UserId == target));
+            return answer.Replace(key, "<key>");
+        }
+
+        Assert.Equal(await Attempt("integration:nowhere-billing"), await Attempt("integration:private-billing"));
+        Assert.Equal(await Attempt("mcp:nowhere-srv"), await Attempt("mcp:private-srv"));
+        Assert.Equal(await Attempt("api:nowhere-api"), await Attempt("api:private-api"));
+    }
+
+    // Reading a user's permissions (HTTP, chat, and the update's own response and audit record) leaves out
+    // rows on targets the admin cannot see; the guard still enforces them for the user.
+    [Fact]
+    public async Task Rows_on_hidden_targets_are_not_shown_and_stay_enforced()
+    {
+        var (db, target, owner) = await PermissionWorldAsync();
+        await using var owned = db;
+        var admin = Kit.NewUser("admin");
+        var catalog = new PermissionCatalog(db, admin);
+        var controller = new PermissionsController(db, admin, catalog, Kit.Audit(db, admin));
+
+        var read = JsonSerializer.Serialize(((OkObjectResult)(await controller.GetForUser(target, default)).Result!).Value);
+        var chatRead = (await new GetUserPermissionsHandler(db, admin, catalog).ExecuteAsync(JsonSerializer.SerializeToElement(new { user_id = target.ToString() }), default)).GetRawText();
+        var written = JsonSerializer.Serialize(((OkObjectResult)(await controller.UpsertForUser(target, new UpdatePermissionsRequest
+        {
+            Permissions = [new PermissionItem { ToolDomain = "integration:shared-billing", CanRead = true }],
+        }, default)).Result!).Value);
+        var chatWritten = (await new SetUserPermissionsHandler(db, admin, catalog).ExecuteAsync(JsonSerializer.SerializeToElement(new
+        {
+            user_id = target.ToString(), permissions = new[] { new { tool_domain = "integration:shared-billing", can_read = true } },
+        }), default)).GetRawText();
+        var audit = string.Join("\n", await db.AuditEvents.AsNoTracking().Select(e => (e.BeforeJson ?? "") + (e.AfterJson ?? "")).ToListAsync());
+        foreach (var text in new[] { read, chatRead, written, chatWritten, audit })
+        {
+            Assert.DoesNotContain("private-billing", text);
+            Assert.Contains("shared-billing", text);
+        }
+
+        // Still in force for the user it restricts (the owner, who can see the integration).
+        Assert.Equal(2, await db.UserToolPermissions.CountAsync(p => p.UserId == target));
+        var guard = new ToolResourceGuard(db, owner, new Index([]), new PermissionClassifier(NullLogger<PermissionClassifier>.Instance), NullLogger<ToolResourceGuard>.Instance);
+        Assert.NotNull(await guard.DenyReasonAsync("list_integrations", JsonSerializer.SerializeToElement(new { name = "Private Billing" }), default));
+    }
+
+    // ── 4. F5: two visible connections with one name are ambiguous ─────────
+
+    [Fact]
+    public async Task Two_visible_servers_with_one_name_are_ambiguous_and_a_hidden_one_never_is()
+    {
+        var me = Kit.NewUser("operator");
+        async Task<(string Chat, SnippetResult Step, bool ReadOnly, List<Guid> Calls)> Run(bool secondVisible)
+        {
+            await using var db = Kit.NewDb();
+            var shared = Server(High, "srv", ConnectionOrigin.Legacy, ConnectionVisibility.Shared, null);
+            shared.TrustToolHints = true;
+            db.McpServers.Add(shared);
+            db.McpServers.Add(Server(Low, "srv", ConnectionOrigin.Hub, ConnectionVisibility.OwnerOnly, secondVisible ? me.UserId : Guid.NewGuid()));
+            db.McpTools.Add(new McpTool { McpToolId = Guid.NewGuid(), McpServerId = High, Name = "list_vms", Enabled = true, IsActive = true, ReadOnlyHint = true });
+            await db.SaveChangesAsync();
+            var mcp = new Mcp();
+            var args = JsonSerializer.SerializeToElement(new { server = "srv", tool = "list_vms", arguments = new { } });
+            var chat = (await new McpCallHandler(db, me, mcp, NullLogger<McpCallHandler>.Instance).ExecuteAsync(args, default)).GetRawText();
+            var gate = new ToolCallGate(db, me, new PermissionClassifier(NullLogger<PermissionClassifier>.Instance), new AllowAll(), Kit.Audit(db, me),
+                new Index([]), NullLogger<ToolCallGate>.Instance, new CallApprovalService(db, me, Kit.Audit(db, me), TimeProvider.System));
+            var step = await new McpCallSnippetHandler(db, mcp, gate).ExecuteAsync(Step("mcp_call", new { server = "srv", tool = "list_vms", arguments = new { } }), default);
+            var readOnly = await new ToolAutonomyResolver(db, new Index([]), NullLogger<ToolAutonomyResolver>.Instance, me).IsReadOnlyCallAsync("mcp_call", args, default);
+            return (chat, step, readOnly, mcp.Calls);
+        }
+
+        var ambiguous = await Run(secondVisible: true);
+        var message = "MCP server reference 'srv' is ambiguous: more than one visible MCP server matches";
+        Assert.Equal(message, JsonDocument.Parse(ambiguous.Chat).RootElement.GetProperty("error").GetString());
+        Assert.Equal(message, ambiguous.Step.Error);
+        Assert.Equal("ambiguous_reference", ambiguous.Step.ErrorCode);
+        Assert.False(ambiguous.ReadOnly);
+        Assert.Empty(ambiguous.Calls);
+
+        var single = await Run(secondVisible: false);
+        Assert.DoesNotContain("ambiguous", single.Chat);
+        Assert.True(single.Step.Success, single.Step.Error);
+        Assert.True(single.ReadOnly);
+        Assert.Equal([High, High], single.Calls);
+    }
+
+    [Theory]
+    [InlineData("slug")]
+    [InlineData("name")]
+    public async Task Two_visible_integrations_for_one_reference_are_ambiguous_in_a_step_and_a_hidden_one_never_is(string by)
+    {
+        var me = Kit.NewUser("operator");
+        async Task<SnippetResult> Run(bool secondVisible)
+        {
+            await using var db = Kit.NewDb();
+            // By slug: both carry the slug "billing". By name: both are named "billing" (any case) and neither
+            // slug is "billing", so the name step decides.
+            var shared = Integration(High, "Billing", by == "slug" ? "billing" : "billing-shared", hidden: false);
+            var other = Integration(Low, by == "name" ? "billing" : "Other", by == "slug" ? "billing" : "billing-mine", hidden: true);
+            other.OwnerUserId = secondVisible ? me.UserId : Guid.NewGuid();
+            db.Integrations.AddRange(shared, other);
+            db.IntegrationActions.Add(new IntegrationAction { IntegrationActionId = Guid.NewGuid(), IntegrationId = High, Name = "get", Method = "GET", Path = "/g", Enabled = true, IsActive = true });
+            await db.SaveChangesAsync();
+            var gate = new ToolCallGate(db, me, new PermissionClassifier(NullLogger<PermissionClassifier>.Instance), new AllowAll(), Kit.Audit(db, me),
+                new Index([]), NullLogger<ToolCallGate>.Instance, new CallApprovalService(db, me, Kit.Audit(db, me), TimeProvider.System));
+            return await new IntegrationActionSnippetHandler(db, new RedirectRefusalMappingTests.NoAuth(), new RedirectRefusalMappingTests.PassthroughSecrets(),
+                    new RedirectRefusalMappingTests.AllowAllGuard(), new RedirectRefusalMappingTests.RedirectingFactory(), NullLogger<IntegrationActionSnippetHandler>.Instance, gate)
+                .ExecuteAsync(Step("integration_action", new { integration = "billing", action = "get" }), default);
+        }
+
+        var ambiguous = await Run(secondVisible: true);
+        Assert.Equal("integration reference 'billing' is ambiguous: more than one visible integration matches", ambiguous.Error);
+        Assert.Equal("ambiguous_reference", ambiguous.ErrorCode);
+        var single = await Run(secondVisible: false);
+        Assert.DoesNotContain("ambiguous", single.Error ?? "");
+        Assert.NotEqual("not_found", single.ErrorCode);
     }
 }

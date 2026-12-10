@@ -693,8 +693,12 @@ public sealed class McpCallSnippetHandler : ISnippetHandler
         // With the gate: the server its caller reaches by this name (one they may see first). Without it
         // (tests only), a legacy server with the name, lowest id first: never a hub server, which nothing
         // here could check.
-        var server = _gate is not null
-            ? await _gate.FindMcpServerAsync(serverName, ct)
+        // Two servers the caller may see with the name: refused as ambiguous, never guessed.
+        var lookup = _gate is not null ? await _gate.LookupMcpServerAsync(serverName, ct) : null;
+        if (lookup is { Ambiguous: true })
+            return SnippetResult.Fail(ConnectionVisibilityFilters.AmbiguousMcpServer(serverName), ConnectionVisibilityFilters.AmbiguousCode);
+        var server = lookup is not null
+            ? lookup.Server
             : await _db.McpServers.AsNoTracking()
                 .Where(s => s.IsActive && s.Name == serverName && s.Origin != Data.Models.ConnectionOrigin.Hub)
                 .OrderBy(s => s.McpServerId)

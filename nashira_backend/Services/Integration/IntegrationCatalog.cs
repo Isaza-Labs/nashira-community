@@ -284,14 +284,9 @@ public sealed class IntegrationCatalog : IIntegrationCatalog
             // today.
             if (spec.IntegrationId is not null && ownerIsLive)
             {
-                // Named only when the caller may see it.
-                var ownerName = await _db.Integrations
-                    .Where(i => i.IntegrationId == spec.IntegrationId && i.IsActive).VisibleTo(_user)
-                    .Select(i => i.Name)
-                    .FirstOrDefaultAsync(ct);
+                // One sentence whoever holds it (no integration is named, so a hidden owner reads the same).
                 throw new ConflictException(
-                    $"the api name '{api}' belongs to the spec of integration "
-                    + $"'{ownerName ?? "another integration"}' — rename this one, or unlink that spec first",
+                    $"the api name '{api}' belongs to another integration's spec — rename this one, or unlink that spec first",
                     CatalogConflicts.SpecApiTaken);
             }
 
@@ -409,7 +404,11 @@ public sealed class IntegrationCatalog : IIntegrationCatalog
         if (!result.Ok)
             throw new ValidationException($"skill '{name}' failed validation: " + Errors(result));
 
-        var skill = await _db.AiPromptSkills.FirstOrDefaultAsync(s => s.Name == name, ct);
+        // A live skill with the name first; a deleted one only when none is live.
+        var skill = await _db.AiPromptSkills.Where(s => s.Name == name)
+            .OrderByDescending(s => s.IsActive).ThenBy(s => s.AiPromptSkillId).FirstOrDefaultAsync(ct);
+        // Reviving a deleted skill makes it the caller's: its old author is not kept (nor shown).
+        if (skill is not null && !skill.IsActive) skill.CreatedBy = _user.IsAuthenticated ? _user.UserId : null;
 
         // A skill is not silently annexed by whoever uploads next: the name is already
         // merged into every conversation's prompt, and re-scoping it changes what the

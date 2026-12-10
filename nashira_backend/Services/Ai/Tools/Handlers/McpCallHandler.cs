@@ -80,7 +80,10 @@ public sealed class McpCallHandler : IToolHandler, IHubMcpHandler
             // here one is a missing server, whoever may see it: never someone else's owner-only server, and
             // never one that took the name after the dispatcher looked (a visible server deactivated or
             // renamed in between).
-            server = await Enforcement.ConnectionVisibilityFilters.McpServerByNameAsync(_db, _user, serverName, ct);
+            // Two servers the caller may see with the name: refused as ambiguous, never guessed.
+            var lookup = await Enforcement.ConnectionVisibilityFilters.LookupMcpServerAsync(_db, _user, serverName, ct);
+            if (lookup.Ambiguous) return Err(Enforcement.ConnectionVisibilityFilters.AmbiguousMcpServer(serverName));
+            server = lookup.Server;
             if (server is null || server.Origin == Data.Models.ConnectionOrigin.Hub) return UnknownServer(serverName);
         }
 

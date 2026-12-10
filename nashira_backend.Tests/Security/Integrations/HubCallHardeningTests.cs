@@ -1244,6 +1244,7 @@ public class HubCallHardeningTests
         public Task<HubToolCall?> ResolveChatCallAsync(string dispatcherTool, JsonElement args, CancellationToken ct) => inner.ResolveChatCallAsync(dispatcherTool, args, ct);
         public Task<HubToolCall?> ResolveMcpAsync(McpServer server, string tool, JsonElement arguments, CancellationToken ct) => inner.ResolveMcpAsync(server, tool, arguments, ct);
         public Task<McpServer?> FindMcpServerAsync(string name, CancellationToken ct) => inner.FindMcpServerAsync(name, ct);
+        public Task<ConnectionVisibilityFilters.McpLookup> LookupMcpServerAsync(string name, CancellationToken ct) => inner.LookupMcpServerAsync(name, ct);
         public Task<HubToolCall?> ResolveActionAsync(IntegrationEntity integration, string actionName, string? operationId, JsonElement arguments, CancellationToken ct) =>
             inner.ResolveActionAsync(integration, actionName, operationId, arguments, ct);
         public Task<HubToolCall?> ResolveOperationAsync(string operationId, string? source, JsonElement args, CancellationToken ct) =>

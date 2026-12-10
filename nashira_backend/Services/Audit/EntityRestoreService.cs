@@ -67,8 +67,11 @@ public sealed class EntityRestoreService
 
         // FindAsync resolves the primary key from EF metadata, so one call covers
         // every mapped type without a per-entity key-name switch.
+        // Whose first, from the ownership columns only; the record is loaded only once the caller may reach it.
+        if (await HiddenAsync(entityType, entityId, ct))
+            throw new NotFoundException("record not found — it may have been permanently removed");
         var entity = await _db.FindAsync(clr, [entityId], ct);
-        if (entity is not BaseModel row || await HiddenAsync(entity, ct))
+        if (entity is not BaseModel row)
             throw new NotFoundException("record not found — it may have been permanently removed");
         if (row.IsActive)
             throw new ConflictException("the record is already active; nothing to restore");
@@ -110,19 +113,23 @@ public sealed class EntityRestoreService
 
     // Someone else's owner-only hub connection, or an action, spec or skill bound to one: answered exactly
     // as a record that does not exist, before anything changes.
-    private async Task<bool> HiddenAsync(object entity, CancellationToken ct)
+    private async Task<bool> HiddenAsync(string entityType, Guid id, CancellationToken ct)
     {
-        var integrationId = entity switch
+        switch (entityType.ToLowerInvariant())
         {
-            McpServer server => server.HiddenFrom(_user) ? Guid.Empty : (Guid?)null,
-            Data.Models.Integration integration => integration.HiddenFrom(_user) ? Guid.Empty : (Guid?)null,
-            IntegrationAction action => action.IntegrationId,
-            AiApiSpec spec => spec.IntegrationId,
-            AiPromptSkill skill => skill.IntegrationId,
+            case "mcp_server":
+                return await _db.McpServerHiddenFromAsync(id, _user, ct);
+            case "integration":
+                return await _db.IntegrationHiddenFromAsync(id, _user, ct);
+        }
+        Guid? owner = entityType.ToLowerInvariant() switch
+        {
+            "integration_action" => await _db.IntegrationActions.Where(a => a.IntegrationActionId == id).Select(a => (Guid?)a.IntegrationId).FirstOrDefaultAsync(ct),
+            "ai_api_spec" => await _db.AiApiSpecs.Where(s => s.AiApiSpecId == id).Select(s => s.IntegrationId).FirstOrDefaultAsync(ct),
+            "ai_prompt_skill" => await _db.AiPromptSkills.Where(s => s.AiPromptSkillId == id).Select(s => s.IntegrationId).FirstOrDefaultAsync(ct),
             _ => null,
         };
-        if (integrationId is not { } id) return false;
-        return id == Guid.Empty || await _db.IntegrationHiddenFromAsync(id, _user, ct);
+        return owner is { } integrationId && await _db.IntegrationHiddenFromAsync(integrationId, _user, ct);
     }
 
     // Best-effort display name for the toast and the audit row; each entity names

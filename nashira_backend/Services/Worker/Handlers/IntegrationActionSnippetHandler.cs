@@ -90,7 +90,9 @@ public sealed class IntegrationActionSnippetHandler : ISnippetHandler
         if (_gate is not null && !ArgumentText.Readable(request.Input))
             return SnippetResult.Fail(RestCallSnippetHandler.UnreadableInput, "bad_input");
 
-        var integration = await ResolveIntegrationAsync(integrationRef!, ct);
+        var (integration, ambiguous) = await ResolveIntegrationAsync(integrationRef!, ct);
+        if (ambiguous)
+            return SnippetResult.Fail(ConnectionVisibilityFilters.AmbiguousIntegration(integrationRef!), ConnectionVisibilityFilters.AmbiguousCode);
         if (integration is null)
             return SnippetResult.Fail($"no integration with the slug or name '{integrationRef}'", "not_found");
 
@@ -313,17 +315,24 @@ public sealed class IntegrationActionSnippetHandler : ISnippetHandler
     // the caller may see win, by slug, then name, then id (ordinal); someone else's owner-only hub
     // integration is the answer only when nothing visible matches, so the gate records the refusal and the
     // step answers as for a missing one. It never shadows an integration the caller can see.
-    private async Task<Data.Models.Integration?> ResolveIntegrationAsync(string reference, CancellationToken ct)
+    // Slug first, then name. Only integrations the caller may see count: two at the same step are
+    // ambiguous, never guessed; one is the answer. With none, someone else's owner-only integration (lowest
+    // id) is returned so the gate records its refusal and the step answers as for a missing one; it never
+    // makes a reference ambiguous.
+    private async Task<(Data.Models.Integration? Integration, bool Ambiguous)> ResolveIntegrationAsync(string reference, CancellationToken ct)
     {
         var lowered = reference.ToLowerInvariant();
         var bySlug = await _db.Integrations.AsNoTracking().Where(i => i.IsActive && i.Slug.ToLower() == lowered).ToListAsync(ct);
         var byName = await _db.Integrations.AsNoTracking().Where(i => i.IsActive && i.Name.ToLower() == lowered).ToListAsync(ct);
-        static IEnumerable<Data.Models.Integration> Ordered(IEnumerable<Data.Models.Integration> rows) =>
-            rows.OrderBy(i => i.Slug, StringComparer.Ordinal).ThenBy(i => i.Name, StringComparer.Ordinal).ThenBy(i => i.IntegrationId);
-        var candidates = Ordered(bySlug).Concat(Ordered(byName)).ToList();
-        foreach (var candidate in candidates)
-            if (!await HiddenAsync(candidate, ct)) return candidate;
-        return candidates.FirstOrDefault();
+        foreach (var matches in new[] { bySlug, byName })
+        {
+            var visible = new List<Data.Models.Integration>();
+            foreach (var row in matches)
+                if (!await HiddenAsync(row, ct)) visible.Add(row);
+            if (visible.Count > 1) return (null, true);
+            if (visible.Count == 1) return (visible[0], false);
+        }
+        return (bySlug.Concat(byName).OrderBy(i => i.IntegrationId).FirstOrDefault(), false);
     }
 
     // Asked of the gate, which knows the caller (no gate: tests where no hub connection exists).

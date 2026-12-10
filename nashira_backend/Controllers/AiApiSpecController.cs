@@ -267,12 +267,15 @@ public class AiApiSpecController : ControllerBase
 
     private async Task<AiApiSpecEntity> Find(Guid id, CancellationToken ct)
     {
-        var row = await _db.AiApiSpecs
-            .FirstOrDefaultAsync(s => s.AiApiSpecId == id && s.IsActive, ct);
-        if (row is null || !ModuleContentCatalog.IsSpecAvailable(row.Api, _modules)
-            || (row.IntegrationId is { } iid && await _db.IntegrationHiddenFromAsync(iid, _user, ct)))
+        // Which spec and whose first; the row (its content included) is loaded only once the caller may
+        // reach it. Someone else's owner-only hub integration's spec is a missing one.
+        var key = await _db.AiApiSpecs.AsNoTracking().Where(s => s.AiApiSpecId == id && s.IsActive)
+            .Select(s => new { s.Api, s.IntegrationId }).FirstOrDefaultAsync(ct);
+        if (key is null || !ModuleContentCatalog.IsSpecAvailable(key.Api, _modules)
+            || (key.IntegrationId is { } iid && await _db.IntegrationHiddenFromAsync(iid, _user, ct)))
             throw new NotFoundException("api spec not found");
-        return row;
+        return await _db.AiApiSpecs.FirstOrDefaultAsync(s => s.AiApiSpecId == id && s.IsActive, ct)
+               ?? throw new NotFoundException("api spec not found");
     }
 
     private AiApiSpecResponse ToResponse(AiApiSpecEntity s) => new()

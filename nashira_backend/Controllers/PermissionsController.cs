@@ -71,9 +71,11 @@ public class PermissionsController : ControllerBase
         var perms = await _db.UserToolPermissions.AsNoTracking()
             .Where(p => p.UserId == userId)
             .ToListAsync(ct);
+        // Rows on targets the caller cannot see are left out (they stay in force for the user).
+        var hidden = await _catalog.HiddenTargetTestAsync(ct);
         // Materialized, not deferred: a Select evaluated during serialization fails
         // after the 200 is already on the wire. Same call as SecretsController.Get.
-        return new OkObjectResult(perms.Select(ToItem).ToList());
+        return new OkObjectResult(perms.Where(p => !hidden(p.ToolDomain)).Select(ToItem).ToList());
     }
 
     [SkipAudit] // self-audits below, with a real before/after
@@ -92,7 +94,10 @@ public class PermissionsController : ControllerBase
         // grant, and this is the one entity type where "what was taken away, and by
         // whom" is the entire question — with only the resulting set recorded, a
         // revocation appears nowhere in the trail at all.
-        var before = Grants(existing);
+        // Rows on targets the caller cannot see are neither changed nor shown, in the response or the audit
+        // record (they are the same before and after, so the record of this change loses nothing).
+        var hidden = await _catalog.HiddenTargetTestAsync(ct);
+        var before = Grants(existing.Where(p => !hidden(p.ToolDomain)));
 
         var now = DateTime.UtcNow;
         foreach (var item in request.Permissions)
@@ -107,7 +112,11 @@ public class PermissionsController : ControllerBase
 
             // Every row that names the target (older rows may differ only by case): inherit removes them all;
             // a setting keeps the first and removes the rest, so no leftover row keeps deciding.
-            var rows = existing.Where(p => PermissionCatalog.SameTarget(p.ToolDomain, domain)).ToList();
+            // The row kept is the one spelled exactly as requested, else the lowest id.
+            var rows = existing.Where(p => PermissionCatalog.SameTarget(p.ToolDomain, domain))
+                .OrderBy(p => string.Equals(p.ToolDomain, domain, StringComparison.Ordinal) ? 0 : 1)
+                .ThenBy(p => p.UserToolPermissionId)
+                .ToList();
             var row = rows.FirstOrDefault();
             foreach (var extra in item.Inherit == true ? rows : rows.Skip(1))
             {
@@ -141,10 +150,10 @@ public class PermissionsController : ControllerBase
         // payloads is exactly the work an audit trail exists to save.
         await _audit.LogAsync("permission", userId, "set",
             before: new { user_id = userId, grants = before },
-            after: new { user_id = userId, grants = Grants(existing) },
+            after: new { user_id = userId, grants = Grants(existing.Where(p => !hidden(p.ToolDomain))) },
             ct: ct);
 
-        return new OkObjectResult(existing.Select(ToItem).ToList());
+        return new OkObjectResult(existing.Where(p => !hidden(p.ToolDomain)).Select(ToItem).ToList());
     }
 
     // The whole grant set, not a delta: a PUT replaces what a user may reach, and

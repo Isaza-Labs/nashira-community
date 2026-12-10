@@ -166,6 +166,10 @@ public sealed class WorkflowBundleService : IWorkflowBundleService
             .Where(i => i.IsActive && (integrationNames.Contains(i.Name) || integrationNames.Contains(i.Slug))).VisibleTo(_user)
             .OrderBy(i => i.IntegrationId)
             .ToListAsync(ct);
+        // A reference two visible integrations answer to is ambiguous: refused, never guessed.
+        foreach (var reference in integrationNames)
+            if (integrations.Count(i => i.Name == reference || i.Slug == reference) > 1)
+                throw new ValidationException(ConnectionVisibilityFilters.AmbiguousIntegration(reference), ConnectionVisibilityFilters.AmbiguousCode);
 
         var bundleIntegrations = new List<BundleIntegration>();
         foreach (var integration in integrations)
@@ -202,6 +206,9 @@ public sealed class WorkflowBundleService : IWorkflowBundleService
             .OrderBy(m => m.McpServerId)
             .Select(m => new BundleMcpServer { Id = m.McpServerId, Name = m.Name, Transport = m.Transport })
             .ToListAsync(ct);
+        foreach (var reference in serverNames)
+            if (mcpServers.Count(m => m.Name == reference) > 1)
+                throw new ValidationException(ConnectionVisibilityFilters.AmbiguousMcpServer(reference), ConnectionVisibilityFilters.AmbiguousCode);
 
         // Identity only (§5.3): the name a node uses to find it, plus what a human
         // needs to recognise which one to create. No material.
@@ -426,10 +433,13 @@ public sealed class WorkflowBundleService : IWorkflowBundleService
             .Distinct(StringComparer.OrdinalIgnoreCase);
         foreach (var name in serverNames)
         {
-            // Only a server the importer may see: someone else's owner-only one is missing here.
-            var exists = await _db.McpServers.AsNoTracking()
-                .Where(m => m.IsActive && m.Name.ToLower() == name.ToLower()).VisibleTo(_user).AnyAsync(ct);
-            if (!exists) missing.Add($"MCP server '{name}'");
+            // Only servers the importer may see: someone else's owner-only one is missing here; two visible
+            // ones with the name are ambiguous.
+            var visibleCount = await _db.McpServers.AsNoTracking()
+                .Where(m => m.IsActive && m.Name.ToLower() == name.ToLower()).VisibleTo(_user).CountAsync(ct);
+            if (visibleCount > 1)
+                throw new ValidationException(ConnectionVisibilityFilters.AmbiguousMcpServer(name), ConnectionVisibilityFilters.AmbiguousCode);
+            if (visibleCount == 0) missing.Add($"MCP server '{name}'");
         }
 
         // ── credentials (§5.3) ──────────────────────────────────────────
@@ -709,7 +719,7 @@ public sealed class WorkflowBundleService : IWorkflowBundleService
             // As the resolver reads it: only an integration the importer may see.
             "integration" => isGuid
                 ? await _db.Integrations.AsNoTracking().Where(i => i.IsActive && i.IntegrationId == id).VisibleTo(_user).AnyAsync(ct)
-                : await _db.Integrations.AsNoTracking().Where(i => i.IsActive && i.Name == key).VisibleTo(_user).AnyAsync(ct),
+                : await VisibleIntegrationNamedAsync(key, ct),
             "session" => true,
             _ => false,
         };
@@ -993,17 +1003,32 @@ public sealed class WorkflowBundleService : IWorkflowBundleService
         string? slug, string name, CancellationToken ct)
     {
         // Only an integration the importer may see: someone else's owner-only hub integration is not a
-        // match, as one that does not exist (slugs and names are unique per audience; the lowest id wins).
+        // match, as one that does not exist. Two visible ones at the same step are ambiguous: refused.
         var live = _db.Integrations.AsNoTracking().Where(i => i.IsActive).VisibleTo(_user);
         if (!string.IsNullOrWhiteSpace(slug))
         {
-            var bySlug = await live.Where(i => i.Slug == slug).OrderBy(i => i.IntegrationId).FirstOrDefaultAsync(ct);
-            if (bySlug is not null) return bySlug;
+            var bySlug = await live.Where(i => i.Slug == slug).Take(2).ToListAsync(ct);
+            if (bySlug.Count > 1)
+                throw new ValidationException(ConnectionVisibilityFilters.AmbiguousIntegration(slug), ConnectionVisibilityFilters.AmbiguousCode);
+            if (bySlug.Count == 1) return bySlug[0];
         }
 
         // Exact, case-insensitive — never fuzzy. A near-miss here points a workflow at
         // the wrong system, with that system's credentials.
-        return await live.Where(i => i.Name.ToLower() == name.ToLower()).OrderBy(i => i.IntegrationId).FirstOrDefaultAsync(ct);
+        var byName = await live.Where(i => i.Name.ToLower() == name.ToLower()).Take(2).ToListAsync(ct);
+        if (byName.Count > 1)
+            throw new ValidationException(ConnectionVisibilityFilters.AmbiguousIntegration(name), ConnectionVisibilityFilters.AmbiguousCode);
+        return byName.FirstOrDefault();
+    }
+
+    // An integration secret reference by name: exactly one integration the importer may see; two are
+    // ambiguous (refused, as the resolver will not pick one either).
+    private async Task<bool> VisibleIntegrationNamedAsync(string name, CancellationToken ct)
+    {
+        var count = await _db.Integrations.AsNoTracking().Where(i => i.IsActive && i.Name == name).VisibleTo(_user).CountAsync(ct);
+        if (count > 1)
+            throw new ValidationException(ConnectionVisibilityFilters.AmbiguousIntegration(name), ConnectionVisibilityFilters.AmbiguousCode);
+        return count == 1;
     }
 
     private async Task<SnippetEntity?> ResolveSnippetAsync(BundleSnippet wanted, CancellationToken ct)

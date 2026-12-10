@@ -503,6 +503,11 @@ public class McpServerController : ControllerBase
     // changed or called.
     private async Task<McpServerEntity> Find(Guid id, CancellationToken ct)
     {
+        // Whose first (ownership columns only); the row, configuration included, is loaded only once the
+        // caller may reach it.
+        if (!await _db.McpServers.AnyAsync(s => s.McpServerId == id && s.IsActive, ct)
+            || await _db.McpServerHiddenFromAsync(id, _user, ct))
+            throw new NotFoundException("mcp server not found");
         var row = await _db.McpServers.FirstOrDefaultAsync(s => s.McpServerId == id && s.IsActive, ct);
         if (row is null || row.HiddenFrom(_user)) throw new NotFoundException("mcp server not found");
         return row;

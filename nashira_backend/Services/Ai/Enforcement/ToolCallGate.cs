@@ -68,6 +68,9 @@ public interface IToolCallGate
     /// <summary>The live MCP server a name reaches for this caller (<see cref="ConnectionVisibilityFilters.McpServerByNameAsync"/>).</summary>
     Task<McpServer?> FindMcpServerAsync(string name, CancellationToken ct);
 
+    /// <summary>The same lookup, saying when the name is ambiguous for this caller.</summary>
+    Task<ConnectionVisibilityFilters.McpLookup> LookupMcpServerAsync(string name, CancellationToken ct);
+
     /// <summary>
     /// The hub call for an integration action, or null when the integration is not a hub connection.
     /// <paramref name="actionName"/> is the action the caller named, found or not.
@@ -193,6 +196,9 @@ public sealed class ToolCallGate : IToolCallGate
         var gateArgs = JsonSerializer.SerializeToElement(new { server = server.Name, tool, arguments = args });
         return Task.FromResult<HubToolCall?>(new HubToolCall(connection, tool, args, "mcp_call", gateArgs));
     }
+
+    public Task<ConnectionVisibilityFilters.McpLookup> LookupMcpServerAsync(string name, CancellationToken ct) =>
+        ConnectionVisibilityFilters.LookupMcpServerAsync(_db, _user, name, ct);
 
     public Task<McpServer?> FindMcpServerAsync(string name, CancellationToken ct) =>
         ConnectionVisibilityFilters.McpServerByNameAsync(_db, _user, name, ct);

@@ -314,9 +314,19 @@ public sealed partial class SecretResolver : ISecretResolver
         // nothing, as one that does not exist, before its configuration is read. By name, the lowest id
         // among the visible ones (names are unique per audience).
         var q = _db.Integrations.AsNoTracking().Where(i => i.IsActive).VisibleTo(_user);
-        var row = isGuid
-            ? await q.FirstOrDefaultAsync(i => i.IntegrationId == id, ct)
-            : await q.Where(i => i.Name == name).OrderBy(i => i.IntegrationId).FirstOrDefaultAsync(ct);
+        Data.Models.Integration? row;
+        if (isGuid) row = await q.FirstOrDefaultAsync(i => i.IntegrationId == id, ct);
+        else
+        {
+            // Two visible integrations with the name: ambiguous, so nothing resolves (never a guess).
+            var named = await q.Where(i => i.Name == name).Take(2).ToListAsync(ct);
+            if (named.Count > 1)
+            {
+                _logger.LogWarning("secret.resolve.ambiguous source=integration name={Name}", name);
+                return null;
+            }
+            row = named.FirstOrDefault();
+        }
         if (row is null || string.IsNullOrWhiteSpace(row.AuthConfig)) return null;
 
         JsonElement node;

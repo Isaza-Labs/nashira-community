@@ -68,7 +68,11 @@ public sealed class SetUserPermissionsHandler : IToolHandler
 
             // The guard's rule for which row this is: an API is its exact name.
             // Every row that names it (older rows may differ only by case), as the HTTP endpoint does.
-            var rows = existing.Where(p => Permissions.PermissionCatalog.SameTarget(p.ToolDomain, domain)).ToList();
+            // The row kept is the one spelled exactly as requested, else the lowest id.
+            var rows = existing.Where(p => Permissions.PermissionCatalog.SameTarget(p.ToolDomain, domain))
+                .OrderBy(p => string.Equals(p.ToolDomain, domain, StringComparison.Ordinal) ? 0 : 1)
+                .ThenBy(p => p.UserToolPermissionId)
+                .ToList();
             var row = rows.FirstOrDefault();
 
             // Same three states as the HTTP endpoint: inherit removes the restriction,
@@ -100,7 +104,9 @@ public sealed class SetUserPermissionsHandler : IToolHandler
         }
 
         await _db.SaveChangesAsync(ct);
-        var result = existing.Select(p => new
+        // Rows on targets the caller cannot see are not shown (they stay in force for the user).
+        var hidden = await _catalog.HiddenTargetTestAsync(ct);
+        var result = existing.Where(p => !hidden(p.ToolDomain)).Select(p => new
         {
             tool_domain = p.ToolDomain, can_read = p.CanRead, can_write = p.CanWrite, can_execute = p.CanExecute,
         });

@@ -182,17 +182,12 @@ public class AiPromptSkillController : ControllerBase
                 // shown (skill names are unique, so the name stays taken).
                 var hiddenExisting = existing?.IntegrationId is { } eid && await _db.IntegrationHiddenFromAsync(eid, _user, ct);
 
-                if (existing is not null && hiddenExisting)
+                // Every skip is one body, whoever holds the name: no id, no hint about overwriting (which a
+                // hidden holder would never allow).
+                if (existing is not null && (hiddenExisting || !overwrite))
                 {
                     result.Status = "skipped";
-                    result.Error = "a skill with this name already exists; re-run with overwrite to replace it";
-                    response.Skipped++;
-                }
-                else if (existing is not null && !overwrite)
-                {
-                    result.Status = "skipped";
-                    result.Error = "a skill with this name already exists; re-run with overwrite to replace it";
-                    result.AiPromptSkillId = existing.AiPromptSkillId;
+                    result.Error = SkillNameExists;
                     response.Skipped++;
                 }
                 else if (existing is not null)
@@ -334,14 +329,18 @@ public class AiPromptSkillController : ControllerBase
         }
     }
 
+    internal const string SkillNameExists = "a skill with this name already exists";
+
     private async Task<SkillEntity> Find(Guid id, CancellationToken ct)
     {
-        var row = await _db.AiPromptSkills.FirstOrDefaultAsync(
-            s => s.AiPromptSkillId == id && s.IsActive, ct);
-        // Someone else's owner-only hub integration's skill is a missing one.
-        if (row is null || (row.IntegrationId is { } iid && await _db.IntegrationHiddenFromAsync(iid, _user, ct)))
+        // Whose first; the row (its content included) is loaded only once the caller may reach it. Someone
+        // else's owner-only hub integration's skill is a missing one.
+        var key = await _db.AiPromptSkills.AsNoTracking().Where(s => s.AiPromptSkillId == id && s.IsActive)
+            .Select(s => new { s.IntegrationId }).FirstOrDefaultAsync(ct);
+        if (key is null || (key.IntegrationId is { } iid && await _db.IntegrationHiddenFromAsync(iid, _user, ct)))
             throw new NotFoundException("skill not found");
-        return row;
+        return await _db.AiPromptSkills.FirstOrDefaultAsync(s => s.AiPromptSkillId == id && s.IsActive, ct)
+               ?? throw new NotFoundException("skill not found");
     }
 
     // A skill may be bound only to an integration that exists and that the caller may see: someone else's

@@ -36,15 +36,36 @@ public static class ConnectionVisibilityFilters
     /// (lowest id first); someone else's owner-only one only when no visible server has the name, so the gate
     /// records the refusal and the call is answered as for a missing server. No caller sees no hub server.
     /// </summary>
-    public static async Task<McpServer?> McpServerByNameAsync(Data.Db.AppDbContext db, ICurrentUser? user, string name, CancellationToken ct)
+    public static async Task<McpServer?> McpServerByNameAsync(Data.Db.AppDbContext db, ICurrentUser? user, string name, CancellationToken ct) =>
+        (await LookupMcpServerAsync(db, user, name, ct)).Server;
+
+    /// <summary>What a name reaches: a server, or ambiguous (two servers the caller may see share it: never guessed).</summary>
+    public sealed record McpLookup(McpServer? Server, bool Ambiguous);
+
+    /// <summary>
+    /// The lookup behind <see cref="McpServerByNameAsync"/>. Only servers the caller may see count: two of them
+    /// with the name are ambiguous (no server); one is the answer; with none, someone else's owner-only server
+    /// with the name (lowest id) is returned so the gate can record its refusal, and it never makes a name
+    /// ambiguous.
+    /// </summary>
+    public static async Task<McpLookup> LookupMcpServerAsync(Data.Db.AppDbContext db, ICurrentUser? user, string name, CancellationToken ct)
     {
         var rows = await Microsoft.EntityFrameworkCore.EntityFrameworkQueryableExtensions.ToListAsync(
             Microsoft.EntityFrameworkCore.EntityFrameworkQueryableExtensions.AsNoTracking(db.McpServers).Where(s => s.IsActive && s.Name == name), ct);
-        return rows
-            .OrderBy(s => user is null ? s.Origin == ConnectionOrigin.Hub : s.HiddenFrom(user))
-            .ThenBy(s => s.McpServerId)
-            .FirstOrDefault();
+        var visible = rows.Where(s => user is null ? s.Origin != ConnectionOrigin.Hub : !s.HiddenFrom(user)).ToList();
+        if (visible.Count > 1) return new McpLookup(null, Ambiguous: true);
+        if (visible.Count == 1) return new McpLookup(visible[0], Ambiguous: false);
+        return new McpLookup(rows.OrderBy(s => s.McpServerId).FirstOrDefault(), Ambiguous: false);
     }
+
+    /// <summary>The answer for an ambiguous reference: it names only what the caller gave.</summary>
+    public static string AmbiguousMcpServer(string reference) =>
+        $"MCP server reference '{reference}' is ambiguous: more than one visible MCP server matches";
+
+    public static string AmbiguousIntegration(string reference) =>
+        $"integration reference '{reference}' is ambiguous: more than one visible integration matches";
+
+    public const string AmbiguousCode = "ambiguous_reference";
 
     /// <summary>
     /// A spec the caller must not reach by id or name: bound to someone else's owner-only hub integration, or
@@ -58,10 +79,21 @@ public static class ConnectionVisibilityFilters
     public static async Task<bool> SpecHiddenFromAsync(this Data.Db.AppDbContext db, Guid? integrationId, ICurrentUser user, CancellationToken ct)
     {
         if (integrationId is not { } id) return false;
-        var integration = await Microsoft.EntityFrameworkCore.EntityFrameworkQueryableExtensions.FirstOrDefaultAsync(
-            Microsoft.EntityFrameworkCore.EntityFrameworkQueryableExtensions.AsNoTracking(db.Integrations), i => i.IntegrationId == id, ct);
-        return integration is null || !integration.IsActive || integration.HiddenFrom(user);
+        var integration = await OwnershipAsync(db, id, ct);
+        return integration is null || !integration.IsActive || Hidden(integration, user);
     }
+
+    // Only the columns a visibility decision needs (never the configuration or the credentials).
+    private sealed record Ownership(bool IsActive, string Origin, Guid? OwnerUserId, string Visibility);
+
+    private static Task<Ownership?> OwnershipAsync(Data.Db.AppDbContext db, Guid integrationId, CancellationToken ct) =>
+        Microsoft.EntityFrameworkCore.EntityFrameworkQueryableExtensions.FirstOrDefaultAsync(
+            db.Integrations.Where(i => i.IntegrationId == integrationId)
+                .Select(i => new Ownership(i.IsActive, i.Origin, i.OwnerUserId, i.Visibility)), ct);
+
+    private static bool Hidden(Ownership o, ICurrentUser user) =>
+        o.Origin == ConnectionOrigin.Hub
+        && !(user.IsAuthenticated && (o.Visibility == ConnectionVisibility.Shared || o.OwnerUserId == user.UserId));
 
     /// <summary>
     /// Whether this integration id names someone else's owner-only hub integration (active or not). A row
@@ -69,9 +101,17 @@ public static class ConnectionVisibilityFilters
     /// </summary>
     public static async Task<bool> IntegrationHiddenFromAsync(this Data.Db.AppDbContext db, Guid integrationId, ICurrentUser user, CancellationToken ct)
     {
-        var integration = await Microsoft.EntityFrameworkCore.EntityFrameworkQueryableExtensions.FirstOrDefaultAsync(
-            Microsoft.EntityFrameworkCore.EntityFrameworkQueryableExtensions.AsNoTracking(db.Integrations), i => i.IntegrationId == integrationId, ct);
-        return integration is not null && integration.HiddenFrom(user);
+        var integration = await OwnershipAsync(db, integrationId, ct);
+        return integration is not null && Hidden(integration, user);
+    }
+
+    /// <summary>Whether this MCP server id names someone else's owner-only hub server (decided from its ownership columns only).</summary>
+    public static async Task<bool> McpServerHiddenFromAsync(this Data.Db.AppDbContext db, Guid serverId, ICurrentUser user, CancellationToken ct)
+    {
+        var server = await Microsoft.EntityFrameworkCore.EntityFrameworkQueryableExtensions.FirstOrDefaultAsync(
+            db.McpServers.Where(s => s.McpServerId == serverId)
+                .Select(s => new Ownership(s.IsActive, s.Origin, s.OwnerUserId, s.Visibility)), ct);
+        return server is not null && Hidden(server, user);
     }
 
     public static bool HiddenFrom(this IntegrationEntity i, ICurrentUser user) =>

@@ -600,6 +600,129 @@ public class WorkflowBundleV3Tests
         else Assert.Contains("does not resolve", with);
     }
 
+    // Two connections the caller may see answer to one reference: export, import (integration by slug and by
+    // name, MCP server) and an integration secret reference are refused as ambiguous, naming only the
+    // reference. A hidden row with the name never makes it ambiguous (the hidden-row tests above).
+    private static IntegrationEntity MyPrivateIntegration(Guid owner, string name, string slug) => new()
+    {
+        IntegrationId = LowId, Name = name, Slug = slug, Type = "netbox", BaseUrl = "https://mine.example.test", IsActive = true, Enabled = true,
+        Origin = nashira_backend.Data.Models.ConnectionOrigin.Hub, OwnerUserId = owner,
+        Visibility = nashira_backend.Data.Models.ConnectionVisibility.OwnerOnly,
+    };
+
+    [Theory]
+    [InlineData("integration")]
+    [InlineData("mcp")]
+    public async Task An_export_refuses_a_reference_two_visible_connections_answer_to(string kind)
+    {
+        var me = new FakeUser();
+        var db = NewDb();
+        var step = kind == "integration" ? Snippet("call", "integration_action") : Snippet("ask", "mcp_call");
+        db.Snippets.Add(step);
+        if (kind == "integration")
+        {
+            db.Integrations.Add(MyPrivateIntegration(me.UserId, "NetBox Bogota", "netbox-mine"));
+            db.Integrations.Add(new IntegrationEntity { IntegrationId = HighId, Name = "NetBox Bogota", Slug = "netbox", Type = "netbox", BaseUrl = "https://nb", IsActive = true, Enabled = true });
+        }
+        else
+        {
+            db.McpServers.Add(new nashira_backend.Data.Models.McpServer
+            {
+                McpServerId = LowId, Name = "docs", Transport = "http", IsActive = true, Origin = nashira_backend.Data.Models.ConnectionOrigin.Hub,
+                OwnerUserId = me.UserId, Visibility = nashira_backend.Data.Models.ConnectionVisibility.OwnerOnly,
+            });
+            db.McpServers.Add(new nashira_backend.Data.Models.McpServer { McpServerId = HighId, Name = "docs", Transport = "http", IsActive = true });
+        }
+        var wf = Workflow("audit", Raw(step.SnippetId, kind == "integration"
+            ? """{"integration":"NetBox Bogota","action":"list_devices"}"""
+            : """{"server":"docs","tool":"search"}"""), Chain);
+        db.Workflows.Add(wf);
+        await db.SaveChangesAsync();
+
+        var e = await Assert.ThrowsAsync<nashira_backend.Exceptions.ValidationException>(() =>
+            BundleTestKit.NewService(db, me, new FakeRegistry()).BuildAsync(wf.WorkflowId, default));
+        Assert.Equal("ambiguous_reference", e.Code);
+        Assert.Equal(kind == "integration"
+            ? "integration reference 'NetBox Bogota' is ambiguous: more than one visible integration matches"
+            : "MCP server reference 'docs' is ambiguous: more than one visible MCP server matches", e.Message);
+    }
+
+    // A node names an integration the manifest does not list: resolved by slug, then by name; two visible
+    // integrations with that name are ambiguous.
+    [Fact]
+    public async Task An_import_refuses_a_node_named_integration_two_visible_integrations_share()
+    {
+        var me = new FakeUser();
+        var db = NewDb();
+        db.Integrations.Add(MyPrivateIntegration(me.UserId, "NetBox Bogota", "netbox-mine"));
+        db.Integrations.Add(new IntegrationEntity { IntegrationId = HighId, Name = "NetBox Bogota", Slug = "netbox", Type = "netbox", BaseUrl = "https://nb", IsActive = true, Enabled = true });
+        await db.SaveChangesAsync();
+        var call = Guid.NewGuid();
+        var bundle = WorkflowBundleReader.Parse($$$"""
+            {"kind":"flow_weaver.workflow_bundle","schema_version":"v3",
+             "requires":{"snippet_types":["integration_action"],"capabilities":[],"secrets":[]},
+             "workflow":{"name":"wf"},
+             "nodes":[{"id":"call","snippet_id":"{{{call}}}","config_overrides":{"integration":"NetBox Bogota","action":"list_devices"}}],
+             "edges":[],
+             "dependencies":{"snippets":[{"id":"{{{call}}}","name":"call","type":"integration_action","target_mode":"once"}]}}
+            """);
+
+        var e = await Assert.ThrowsAsync<nashira_backend.Exceptions.ValidationException>(() =>
+            BundleTestKit.NewService(db, me, new FakeRegistry()).ImportAsync(bundle, null, null, default));
+        Assert.Equal("integration reference 'NetBox Bogota' is ambiguous: more than one visible integration matches", e.Message);
+    }
+
+    [Theory]
+    [InlineData("integration-slug")]
+    [InlineData("mcp")]
+    [InlineData("secret")]
+    public async Task An_import_refuses_a_reference_two_visible_connections_answer_to(string kind)
+    {
+        var me = new FakeUser();
+        var db = NewDb();
+        WorkflowBundle bundle;
+        string expected;
+        if (kind == "integration-slug")
+        {
+            var source = NewDb();
+            source.Integrations.Add(new IntegrationEntity { IntegrationId = Guid.NewGuid(), Name = "NetBox Bogota", Slug = "netbox", Type = "netbox", BaseUrl = "https://nb", IsActive = true, Enabled = true });
+            var call = Snippet("call", "integration_action");
+            source.Snippets.Add(call);
+            var wf = Workflow("audit", Raw(call.SnippetId, """{"integration":"NetBox Bogota","action":"list_devices"}"""), Chain);
+            source.Workflows.Add(wf);
+            await source.SaveChangesAsync();
+            bundle = WorkflowBundleReader.Parse(Wire(await NewService(source).BuildAsync(wf.WorkflowId, default)));
+            db.Integrations.Add(MyPrivateIntegration(me.UserId, "Mine", "netbox"));
+            db.Integrations.Add(new IntegrationEntity { IntegrationId = HighId, Name = "NetBox (prod)", Slug = "netbox", Type = "netbox", BaseUrl = "https://nb.prod", IsActive = true, Enabled = true });
+            expected = "integration reference 'netbox' is ambiguous: more than one visible integration matches";
+        }
+        else
+        {
+            db.McpServers.Add(new nashira_backend.Data.Models.McpServer { McpServerId = HighId, Name = "docs", Transport = "http", IsActive = true });
+            if (kind == "mcp")
+                db.McpServers.Add(new nashira_backend.Data.Models.McpServer
+                {
+                    McpServerId = LowId, Name = "docs", Transport = "http", IsActive = true, Origin = nashira_backend.Data.Models.ConnectionOrigin.Hub,
+                    OwnerUserId = me.UserId, Visibility = nashira_backend.Data.Models.ConnectionVisibility.OwnerOnly,
+                });
+            else
+            {
+                db.Integrations.Add(MyPrivateIntegration(me.UserId, "Private Box", "private-box-mine"));
+                db.Integrations.Add(new IntegrationEntity { IntegrationId = HighId, Name = "Private Box", Slug = "private-box", Type = "generic", BaseUrl = "https://visible", IsActive = true, Enabled = true });
+            }
+            bundle = McpBundle(kind == "secret" ? "[{\"ref\":\"${secret:integration:Private Box:token}\",\"used_by\":[\"ask\"]}]" : "[]");
+            expected = kind == "mcp"
+                ? "MCP server reference 'docs' is ambiguous: more than one visible MCP server matches"
+                : "integration reference 'Private Box' is ambiguous: more than one visible integration matches";
+        }
+        await db.SaveChangesAsync();
+
+        var e = await Assert.ThrowsAsync<nashira_backend.Exceptions.ValidationException>(() =>
+            BundleTestKit.NewService(db, me, new FakeRegistry()).ImportAsync(bundle, null, null, default));
+        Assert.Equal("ambiguous_reference", e.Code);
+        Assert.Equal(expected, e.Message);
+    }
+
     [Fact]
     public async Task A_legacy_key_without_a_mapping_is_refused_naming_the_node_and_the_key()
     {

@@ -12,8 +12,18 @@ public sealed record PermissionResource(string Key, string Kind, string Label, s
 
 public interface IPermissionCatalog
 {
+    /// <summary>What the caller may grant on: capability domains and the systems the caller can see.</summary>
     Task<IReadOnlyList<PermissionResource>> ListAsync(CancellationToken ct);
+
+    /// <summary>Whether the key names something the caller may grant on (a hidden target is an unknown one).</summary>
     Task<bool> ExistsAsync(string key, CancellationToken ct);
+
+    /// <summary>
+    /// A test for stored rows: true when the key names only targets the caller cannot see (someone else's
+    /// owner-only connection or a spec bound to one). Such rows are left out of what the caller reads; they
+    /// stay in force, since the guard decides for the acting user, not for the admin reading them.
+    /// </summary>
+    Task<Func<string, bool>> HiddenTargetTestAsync(CancellationToken ct);
 }
 
 // The set of things a permission can be granted on, built from what is actually
@@ -36,8 +46,13 @@ public sealed class PermissionCatalog : IPermissionCatalog
     public const string ApiPrefix = "api:";
 
     private readonly AppDbContext _db;
+    private readonly Identity.ICurrentUser _user;
 
-    public PermissionCatalog(AppDbContext db) => _db = db;
+    public PermissionCatalog(AppDbContext db, Identity.ICurrentUser user)
+    {
+        _db = db;
+        _user = user;
+    }
 
     // Capability domains come from the tool matrix itself, so a tool added tomorrow
     // brings its domain with it instead of needing a second list updated by hand.
@@ -49,34 +64,62 @@ public sealed class PermissionCatalog : IPermissionCatalog
             .Select(d => new PermissionResource(d, KindDomain, d, $"Every {d} tool"))
             .ToList();
 
-    public async Task<IReadOnlyList<PermissionResource>> ListAsync(CancellationToken ct)
+    public async Task<IReadOnlyList<PermissionResource>> ListAsync(CancellationToken ct) =>
+        (await ListAllAsync(ct)).Where(r => !r.Hidden).Select(r => r.Resource).ToList();
+
+    public async Task<Func<string, bool>> HiddenTargetTestAsync(CancellationToken ct)
     {
-        var result = new List<PermissionResource>(Domains());
+        var all = await ListAllAsync(ct);
+        var visible = all.Where(r => !r.Hidden).Select(r => r.Resource.Key).ToList();
+        var hidden = all.Where(r => r.Hidden).Select(r => r.Resource.Key).ToList();
+        // A key that also names a target the caller can see (names are unique per audience) is shown.
+        return key => hidden.Any(h => SameTarget(h, key)) && !visible.Any(v => SameTarget(v, key));
+    }
+
+    // Every target, each marked hidden when the caller may not see it.
+    private async Task<List<(PermissionResource Resource, bool Hidden)>> ListAllAsync(CancellationToken ct)
+    {
+        var result = Domains().Select(d => (d, false)).ToList();
+        var signedIn = _user.IsAuthenticated;
+        var callerId = signedIn ? _user.UserId : Guid.Empty;
+        static bool HiddenRow(string origin, string visibility, Guid? owner, bool signedIn, Guid callerId) =>
+            origin == Data.Models.ConnectionOrigin.Hub
+            && !(signedIn && (visibility == Data.Models.ConnectionVisibility.Shared || owner == callerId));
 
         var integrations = await _db.Integrations.AsNoTracking()
             .Where(i => i.IsActive)
             .OrderBy(i => i.Name)
-            .Select(i => new { i.Name, i.Slug, i.Type })
+            .Select(i => new { i.IntegrationId, i.Name, i.Slug, i.Type, i.Origin, i.Visibility, i.OwnerUserId })
             .ToListAsync(ct);
-        result.AddRange(integrations.Select(i => new PermissionResource(
+        result.AddRange(integrations.Select(i => (new PermissionResource(
             IntegrationPrefix + i.Slug, KindIntegration, i.Name,
-            string.IsNullOrWhiteSpace(i.Type) ? "Integration" : $"{i.Type} integration")));
+            string.IsNullOrWhiteSpace(i.Type) ? "Integration" : $"{i.Type} integration"),
+            HiddenRow(i.Origin, i.Visibility, i.OwnerUserId, signedIn, callerId))));
 
         var mcpServers = await _db.McpServers.AsNoTracking()
             .Where(s => s.IsActive)
             .OrderBy(s => s.Name)
-            .Select(s => new { s.Name, s.ToolCount })
+            .Select(s => new { s.Name, s.ToolCount, s.Origin, s.Visibility, s.OwnerUserId })
             .ToListAsync(ct);
-        result.AddRange(mcpServers.Select(s => new PermissionResource(
-            McpPrefix + s.Name, KindMcp, s.Name, $"MCP server · {s.ToolCount} tools")));
+        result.AddRange(mcpServers.Select(s => (new PermissionResource(
+            McpPrefix + s.Name, KindMcp, s.Name, $"MCP server · {s.ToolCount} tools"),
+            HiddenRow(s.Origin, s.Visibility, s.OwnerUserId, signedIn, callerId))));
 
+        // A spec bound to an integration the caller cannot see is hidden with it (an inactive owner is
+        // not hidden: its spec is listed as before).
+        var hiddenOwners = await _db.Integrations.AsNoTracking()
+            .Select(i => new { i.IntegrationId, i.Origin, i.Visibility, i.OwnerUserId })
+            .ToListAsync(ct);
+        var hiddenOwnerIds = hiddenOwners.Where(i => HiddenRow(i.Origin, i.Visibility, i.OwnerUserId, signedIn, callerId))
+            .Select(i => i.IntegrationId).ToHashSet();
         var specs = await _db.AiApiSpecs.AsNoTracking()
             .Where(s => s.IsActive)
             .OrderBy(s => s.Api)
-            .Select(s => new { s.Api, s.OperationCount })
+            .Select(s => new { s.Api, s.OperationCount, s.IntegrationId })
             .ToListAsync(ct);
-        result.AddRange(specs.Select(s => new PermissionResource(
-            ApiPrefix + s.Api, KindApi, s.Api, $"API spec · {s.OperationCount} operations")));
+        result.AddRange(specs.Select(s => (new PermissionResource(
+            ApiPrefix + s.Api, KindApi, s.Api, $"API spec · {s.OperationCount} operations"),
+            s.IntegrationId is { } owner && hiddenOwnerIds.Contains(owner))));
 
         return result;
     }
