@@ -29,9 +29,10 @@ export const MCP_AUTH_TYPES = [
 export const MCP_CONNECTION_MODES = ['auto', 'post'] as const;
 export type McpConnectionMode = (typeof MCP_CONNECTION_MODES)[number];
 
-// '' = Auto (the SDK negotiates).
+// Revisions that can be pinned with mode 'post'; '' = Auto (the SDK negotiates).
+// 2024-11-05 is the HTTP+SSE revision (Streamable HTTP arrived in 2025-03-26), so it
+// cannot be pinned on a POST-only connection; the backend rejects it too.
 export const MCP_PROTOCOL_VERSIONS = [
-	'2024-11-05',
 	'2025-03-26',
 	'2025-06-18',
 	'2025-11-25',

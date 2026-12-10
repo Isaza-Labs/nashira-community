@@ -23,17 +23,17 @@ function ribbonHtml(): { style: string; bar: string } | null {
 		.replace(/</g, '&lt;')
 		.replace(/>/g, '&gt;')
 		.replace(/"/g, '&quot;');
-	// The app shell is h-screen / min-h-screen, so it is shortened by the ribbon height
-	// instead of letting the page overflow into a second scrollbar.
+	// Only the --na-ribbon-h variable changes (it is 0px in app.css): the shell
+	// (h-app-screen / min-h-app-screen) and its top-fixed elements offset themselves by
+	// it, so no global utility is overridden.
 	const style =
 		`<style>` +
-		`#na-env-ribbon{position:fixed;top:0;left:0;right:0;height:${RIBBON_HEIGHT}px;z-index:2147483647;` +
+		`:root{--na-ribbon-h:${RIBBON_HEIGHT}px}` +
+		`#na-env-ribbon{position:fixed;top:0;left:0;right:0;height:var(--na-ribbon-h);z-index:2147483647;` +
 		`display:flex;align-items:center;justify-content:center;background:#f5b800;color:#1a1a1a;` +
 		`font:600 11px/1 system-ui,sans-serif;letter-spacing:.18em;text-transform:uppercase;` +
 		`pointer-events:none;user-select:none}` +
-		`body{padding-top:${RIBBON_HEIGHT}px;box-sizing:border-box}` +
-		`.h-screen{height:calc(100vh - ${RIBBON_HEIGHT}px)!important}` +
-		`.min-h-screen{min-height:calc(100vh - ${RIBBON_HEIGHT}px)!important}` +
+		`body{padding-top:var(--na-ribbon-h);box-sizing:border-box}` +
 		`</style>`;
 	return { style, bar: `<div id="na-env-ribbon" role="status">${escaped}</div>` };
 }
@@ -48,10 +48,12 @@ export const handle: Handle = async ({ event, resolve }) => {
 		const ribbon = ribbonHtml();
 		if (!ribbon) return resolve(event);
 		return resolve(event, {
+			// Function replacers: a string replacement would expand `$&`, `$'`, `$1`
+			// or `$$` in LINE_TEST_TEXT, which the HTML escape leaves alone.
 			transformPageChunk: ({ html }) =>
 				html
-					.replace('</head>', `${ribbon.style}</head>`)
-					.replace(/<body([^>]*)>/, `<body$1>${ribbon.bar}`)
+					.replace('</head>', () => `${ribbon.style}</head>`)
+					.replace(/<body([^>]*)>/, (_match, attrs: string) => `<body${attrs}>${ribbon.bar}`)
 		});
 	}
 

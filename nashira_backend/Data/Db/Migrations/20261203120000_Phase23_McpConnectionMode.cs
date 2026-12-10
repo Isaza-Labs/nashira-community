@@ -1,19 +1,18 @@
-using Microsoft.EntityFrameworkCore.Infrastructure;
-using Microsoft.EntityFrameworkCore.Migrations;
+﻿using Microsoft.EntityFrameworkCore.Migrations;
 
 #nullable disable
 
 namespace nashira_backend.Data.Db.Migrations
 {
     /// <inheritdoc />
-    [DbContext(typeof(AppDbContext))]
-    [Migration("20261203120000_Phase23_McpConnectionMode")]
     public partial class Phase23_McpConnectionMode : Migration
     {
         /// <inheritdoc />
         protected override void Up(MigrationBuilder migrationBuilder)
         {
             // Existing servers keep today's behaviour: auto-detect, no version pin.
+            // (The ID matches the hand-written original so a database that already
+            // applied it does not run it again.)
             migrationBuilder.AddColumn<string>(
                 name: "ConnectionMode",
                 table: "mcp_servers",
@@ -31,8 +30,13 @@ namespace nashira_backend.Data.Db.Migrations
         /// <inheritdoc />
         protected override void Down(MigrationBuilder migrationBuilder)
         {
-            migrationBuilder.DropColumn(name: "ProtocolVersion", table: "mcp_servers");
-            migrationBuilder.DropColumn(name: "ConnectionMode", table: "mcp_servers");
+            migrationBuilder.DropColumn(
+                name: "ConnectionMode",
+                table: "mcp_servers");
+
+            migrationBuilder.DropColumn(
+                name: "ProtocolVersion",
+                table: "mcp_servers");
         }
     }
 }

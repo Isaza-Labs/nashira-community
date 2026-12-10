@@ -83,7 +83,8 @@ public class McpServerController : ControllerBase
         if (string.IsNullOrWhiteSpace(dto.Url)) throw new ValidationException("url is required");
         RequireAbsoluteHttpUrl(dto.Url);
         var authType = NormalizeAuthType(dto.AuthType);
-        var (connectionMode, protocolVersion) = NormalizeConnection(dto.ConnectionMode, dto.ProtocolVersion);
+        var connectionMode = NormalizeConnectionMode(dto.ConnectionMode);
+        var protocolVersion = NormalizeProtocolVersion(connectionMode, dto.ProtocolVersion);
         RequireJsonObject(dto.Headers, "headers");
 
         CredentialRef? credential = null;
@@ -152,11 +153,14 @@ public class McpServerController : ControllerBase
         if (dto.AuthType is not null) row.AuthType = NormalizeAuthType(dto.AuthType);
         if (dto.ConnectionMode is not null || dto.ProtocolVersion is not null)
         {
-            var (mode, version) = NormalizeConnection(
-                dto.ConnectionMode ?? row.ConnectionMode,
-                dto.ProtocolVersion ?? row.ProtocolVersion);
+            var mode = NormalizeConnectionMode(dto.ConnectionMode ?? row.ConnectionMode);
+            // An absent protocol_version keeps the stored pin only while the server stays on
+            // POST: switching to auto drops it instead of rejecting a request that never
+            // mentioned a version. A version that is sent is always validated.
+            var rawVersion = dto.ProtocolVersion
+                ?? (mode == McpServerEntity.ModePost ? row.ProtocolVersion : null);
+            row.ProtocolVersion = NormalizeProtocolVersion(mode, rawVersion);
             row.ConnectionMode = mode;
-            row.ProtocolVersion = version;
         }
 
         // Absent auth_config keeps the stored credentials: the API never returns them,
@@ -404,23 +408,36 @@ public class McpServerController : ControllerBase
             throw new ValidationException("url must be an absolute http(s) URL");
     }
 
-    // A pinned protocol version only applies to POST; switching back to auto drops it
-    // so a stale pin never rides along invisibly.
-    private static (string Mode, string? Version) NormalizeConnection(string? rawMode, string? rawVersion)
+    // Absent or blank means auto, the original behaviour.
+    internal static string NormalizeConnectionMode(string? rawMode)
     {
         var mode = string.IsNullOrWhiteSpace(rawMode)
             ? McpServerEntity.ModeAuto : rawMode.Trim().ToLowerInvariant();
         if (!McpServerEntity.ConnectionModes.Contains(mode))
             throw new ValidationException(
                 $"connection_mode must be one of: {string.Join(", ", McpServerEntity.ConnectionModes)}");
+        return mode;
+    }
 
-        if (mode != McpServerEntity.ModePost) return (mode, null);
-
+    // A pinned protocol version only applies to POST. Blank means "no pin" in any mode;
+    // anything else is validated and, with auto, refused rather than silently dropped, so
+    // a caller never believes it pinned a version that was thrown away.
+    internal static string? NormalizeProtocolVersion(string mode, string? rawVersion)
+    {
         var version = string.IsNullOrWhiteSpace(rawVersion) ? null : rawVersion.Trim();
-        if (version is not null && !McpServerEntity.ProtocolVersions.Contains(version))
+        if (version is null) return null;
+
+        if (version == McpServerEntity.ProtocolVersionHttpSse)
+            throw new ValidationException(
+                $"protocol_version {version} predates Streamable HTTP and cannot be pinned; " +
+                "use connection_mode \"auto\" for HTTP+SSE servers");
+        if (!McpServerEntity.ProtocolVersions.Contains(version))
             throw new ValidationException(
                 $"protocol_version must be empty or one of: {string.Join(", ", McpServerEntity.ProtocolVersions)}");
-        return (mode, version);
+        if (mode != McpServerEntity.ModePost)
+            throw new ValidationException(
+                "protocol_version can only be pinned with connection_mode \"post\"; send it empty for \"auto\"");
+        return version;
     }
 
     private static void RequireJsonObject(string? json, string field)

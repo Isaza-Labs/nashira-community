@@ -56,9 +56,14 @@ public class McpServer : BaseModel
     public static readonly string[] ConnectionModes = [ModeAuto, ModePost];
 
     // Protocol revisions an admin may pin when ConnectionMode is "post". Null means the
-    // SDK negotiates its own default.
+    // SDK negotiates its own default. Pinning makes the SDK refuse any other version.
+    //
+    // 2024-11-05 is left out on purpose: it is the HTTP+SSE revision, Streamable HTTP
+    // arrived in 2025-03-26, so pinning it on a POST-only connection cannot work. A
+    // server that only speaks it belongs on "auto", which falls back to SSE.
+    public const string ProtocolVersionHttpSse = "2024-11-05";
     public static readonly string[] ProtocolVersions =
-        ["2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25", "2026-07-28"];
+        ["2025-03-26", "2025-06-18", "2025-11-25", "2026-07-28"];
 
     public string ConnectionMode { get; set; } = ModeAuto;
     public string? ProtocolVersion { get; set; }

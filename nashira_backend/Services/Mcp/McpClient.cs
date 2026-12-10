@@ -29,9 +29,13 @@ public sealed class McpClient : IMcpClient
     // floor that keeps a runaway server from materialising an unbounded string.
     private const int MaxContentChars = 100_000;
 
-    private static readonly McpClientOptions ClientOptions = new()
+    // The one place client options are built, so a pinned connection can never drift
+    // from an unpinned one: anything added here (capabilities, handlers, timeouts)
+    // applies to both. Null leaves the version to the SDK's negotiation.
+    internal static McpClientOptions BuildClientOptions(string? pinnedProtocolVersion) => new()
     {
         ClientInfo = new Implementation { Name = "nashira", Version = "1.0" },
+        ProtocolVersion = string.IsNullOrWhiteSpace(pinnedProtocolVersion) ? null : pinnedProtocolVersion,
     };
 
     private readonly IMcpConnectionFactory _factory;
@@ -93,11 +97,9 @@ public sealed class McpClient : IMcpClient
 
         var transport = new HttpClientTransport(transportOptions, httpClient, _loggerFactory, ownsHttpClient: false);
 
-        // Pinned only for POST servers that demand a specific revision; otherwise the
-        // shared options (no pin, SDK negotiates) are used unchanged.
-        var clientOptions = conn.ProtocolVersion is { Length: > 0 } pinned
-            ? new McpClientOptions { ClientInfo = ClientOptions.ClientInfo, ProtocolVersion = pinned }
-            : ClientOptions;
+        // Pinned only for POST servers that demand a specific revision (the factory
+        // drops the pin for auto); otherwise the SDK negotiates.
+        var clientOptions = BuildClientOptions(conn.ProtocolVersion);
 
         SdkClient client;
         try

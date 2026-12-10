@@ -12,7 +12,9 @@
 		setMcpToolEnabled,
 		oauthStartMcpServer,
 		MCP_AUTH_TYPES,
+		MCP_CONNECTION_MODES,
 		MCP_PROTOCOL_VERSIONS,
+		type McpConnectionMode,
 		type McpServer,
 		type McpServerPayload,
 		type McpTool,
@@ -68,7 +70,7 @@
 	let fName = $state('');
 	let fDescription = $state('');
 	let fUrl = $state('');
-	let fConnectionMode = $state<'auto' | 'post'>('auto');
+	let fConnectionMode = $state<McpConnectionMode>('auto');
 	let fProtocolVersion = $state('');
 	// Auth is edited as a source ("where do the credentials come from") plus either a
 	// stored credential or typed fields; the JSON editor stays as an escape hatch.
@@ -91,10 +93,14 @@
 	let toolsLoading = $state(false);
 	let togglingId = $state<string | null>(null);
 
-	const connectionModeOptions = [
-		{ value: 'auto', label: 'Auto — try Streamable HTTP (POST), then SSE (GET); no protocol version pin' },
-		{ value: 'post', label: 'POST — Streamable HTTP only' }
-	];
+	const connectionModeLabels: Record<McpConnectionMode, string> = {
+		auto: 'Auto — try Streamable HTTP (POST), then SSE (GET); no protocol version pin',
+		post: 'POST — Streamable HTTP only'
+	};
+	const connectionModeOptions = MCP_CONNECTION_MODES.map((v) => ({
+		value: v,
+		label: connectionModeLabels[v]
+	}));
 	const protocolVersionOptions = [
 		{ value: '', label: 'Auto (negotiated by the SDK)' },
 		...MCP_PROTOCOL_VERSIONS.map((v) => ({ value: v, label: v }))
@@ -203,7 +209,11 @@
 		fDescription = s.description ?? '';
 		fUrl = s.url;
 		fConnectionMode = s.connectionMode;
-		fProtocolVersion = s.protocolVersion ?? '';
+		// A pin that is no longer offered (2024-11-05, saved before it was withdrawn)
+		// shows as Auto, so saving drops it instead of being refused by the backend.
+		fProtocolVersion = (MCP_PROTOCOL_VERSIONS as readonly string[]).includes(s.protocolVersion ?? '')
+			? (s.protocolVersion as string)
+			: '';
 		fAuthType = s.authType;
 		fTlsSkip = s.tlsSkipVerify;
 		fAllowPrivate = s.allowPrivateNetwork;

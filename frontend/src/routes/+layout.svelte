@@ -27,9 +27,10 @@
 	// full URL across that round trip. Once signed in, it joins the module guard.
 	const PUBLIC_PATHS = ['/login', '/link'];
 
-	// Wide data tables (MCP servers: endpoint, auth, status and six row actions) do not
-	// fit the default column and would force a horizontal scroll to reach Edit.
-	const isWide = $derived(page.url.pathname.startsWith('/admin/mcp'));
+	// A page whose data table does not fit the default column (it would force a
+	// horizontal scroll to reach its row actions) opts in from its own +page.ts with
+	// `load = () => ({ wide: true })`, so the shell keeps no list of routes.
+	const isWide = $derived(page.data.wide === true);
 	const isLogin = $derived(page.url.pathname === '/login');
 	const isPublic = $derived(PUBLIC_PATHS.includes(page.url.pathname));
 	// Chat is an app-like, full-height surface: it goes edge-to-edge against the
@@ -129,15 +130,15 @@
 </script>
 
 {#if isLogin || (page.url.pathname === '/link' && !authStore.isAuthenticated)}
-	<div class="ui-app grid min-h-screen place-items-center px-4 text-surface-950-50">
+	<div class="ui-app grid min-h-app-screen place-items-center px-4 text-surface-950-50">
 		{@render children?.()}
 	</div>
 {:else if authStore.isAuthenticated && !navigationReady}
-	<div class="ui-app grid min-h-screen place-items-center text-surface-950-50">
+	<div class="ui-app grid min-h-app-screen place-items-center text-surface-950-50">
 		<span class="text-sm text-surface-600-400">Loading workspace…</span>
 	</div>
 {:else if authStore.isAuthenticated && page.url.pathname === '/link'}
-	<div class="ui-app grid min-h-screen place-items-center px-4 text-surface-950-50">
+	<div class="ui-app grid min-h-app-screen place-items-center px-4 text-surface-950-50">
 		{#if canViewCurrentPath}
 			{@render children?.()}
 		{:else}
@@ -145,7 +146,7 @@
 		{/if}
 	</div>
 {:else if authStore.isAuthenticated}
-	<div class="ui-app flex h-screen overflow-hidden text-surface-950-50">
+	<div class="ui-app flex h-app-screen overflow-hidden text-surface-950-50">
 		{#if mobileOpen}
 			<button
 				type="button"
@@ -158,7 +159,7 @@
 		<!-- Narrower and a touch darker than the panels beside it, so the shell reads
 		     as nav → content instead of two equal columns. -->
 		<aside
-			class="fixed inset-y-0 left-0 z-40 w-56 shrink-0 border-r border-surface-200-800/60 bg-surface-100-950/70 backdrop-blur-xl transition-transform duration-200 md:static md:translate-x-0 {mobileOpen
+			class="fixed bottom-0 left-0 top-(--na-ribbon-h) z-40 w-56 shrink-0 border-r border-surface-200-800/60 bg-surface-100-950/70 backdrop-blur-xl transition-transform duration-200 md:static md:translate-x-0 {mobileOpen
 				? 'translate-x-0'
 				: '-translate-x-full'}"
 			aria-label="Sidebar"
@@ -193,7 +194,7 @@
 				type="button"
 				onclick={() => (mobileOpen = true)}
 				aria-label="Open navigation"
-				class="fixed left-3 top-3 z-20 inline-flex h-10 w-10 items-center justify-center rounded-lg border border-surface-200-800 bg-surface-50-950/80 backdrop-blur md:hidden"
+				class="fixed left-3 top-[calc(var(--na-ribbon-h)+0.75rem)] z-20 inline-flex h-10 w-10 items-center justify-center rounded-lg border border-surface-200-800 bg-surface-50-950/80 backdrop-blur md:hidden"
 			>
 				<Menu size={18} />
 			</button>
@@ -222,7 +223,7 @@
 	</div>
 {:else}
 	<!-- Redirecting to /login — render a neutral placeholder, never protected content. -->
-	<div class="ui-app grid min-h-screen place-items-center text-surface-950-50">
+	<div class="ui-app grid min-h-app-screen place-items-center text-surface-950-50">
 		<span class="text-sm text-surface-600-400">Redirecting…</span>
 	</div>
 {/if}
