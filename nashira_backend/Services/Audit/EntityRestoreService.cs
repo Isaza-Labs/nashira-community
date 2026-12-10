@@ -1,3 +1,4 @@
+using nashira_backend.Services.Ai.Enforcement;
 using Microsoft.EntityFrameworkCore;
 using nashira_backend.Data.Db;
 using nashira_backend.Data.Models;
@@ -48,8 +49,13 @@ public sealed class EntityRestoreService
     };
 
     private readonly AppDbContext _db;
+    private readonly Identity.ICurrentUser _user;
 
-    public EntityRestoreService(AppDbContext db) => _db = db;
+    public EntityRestoreService(AppDbContext db, Identity.ICurrentUser user)
+    {
+        _db = db;
+        _user = user;
+    }
 
     public static bool CanRestore(string entityType) => Restorable.ContainsKey(entityType);
 
@@ -62,7 +68,7 @@ public sealed class EntityRestoreService
         // FindAsync resolves the primary key from EF metadata, so one call covers
         // every mapped type without a per-entity key-name switch.
         var entity = await _db.FindAsync(clr, [entityId], ct);
-        if (entity is not BaseModel row)
+        if (entity is not BaseModel row || await HiddenAsync(entity, ct))
             throw new NotFoundException("record not found — it may have been permanently removed");
         if (row.IsActive)
             throw new ConflictException("the record is already active; nothing to restore");
@@ -100,6 +106,23 @@ public sealed class EntityRestoreService
         }
 
         return new RestoreResult(entityType, entityId, NameOf(row));
+    }
+
+    // Someone else's owner-only hub connection, or an action, spec or skill bound to one: answered exactly
+    // as a record that does not exist, before anything changes.
+    private async Task<bool> HiddenAsync(object entity, CancellationToken ct)
+    {
+        var integrationId = entity switch
+        {
+            McpServer server => server.HiddenFrom(_user) ? Guid.Empty : (Guid?)null,
+            Data.Models.Integration integration => integration.HiddenFrom(_user) ? Guid.Empty : (Guid?)null,
+            IntegrationAction action => action.IntegrationId,
+            AiApiSpec spec => spec.IntegrationId,
+            AiPromptSkill skill => skill.IntegrationId,
+            _ => null,
+        };
+        if (integrationId is not { } id) return false;
+        return id == Guid.Empty || await _db.IntegrationHiddenFromAsync(id, _user, ct);
     }
 
     // Best-effort display name for the toast and the audit row; each entity names

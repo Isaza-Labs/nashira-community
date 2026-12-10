@@ -240,6 +240,8 @@ public class McpServerController : ControllerBase
     public async Task<ActionResult<McpOAuthStartResponse>> OAuthStart(
         Guid id, [FromServices] IMcpOAuthFlowService oauth, CancellationToken ct)
     {
+        // Someone else's owner-only hub server is a missing one, before any flow starts.
+        await Find(id, ct);
         var redirectUri = McpOAuthRedirect.CallbackUri(Request, id);
         var result = await oauth.StartAsync(id, redirectUri, ct);
         if (result.Error is not null)
@@ -252,6 +254,8 @@ public class McpServerController : ControllerBase
     [Authorize(Policy = "Admin")]
     public async Task<ActionResult<McpSyncResponse>> Sync(Guid id, CancellationToken ct)
     {
+        // Before any request goes out.
+        await Find(id, ct);
         var r = await _service.SyncToolsAsync(id, ct);
         return new McpSyncResponse
         {
@@ -305,6 +309,7 @@ public class McpServerController : ControllerBase
     public async Task<ActionResult<McpToolResponse>> UpdateTool(
         Guid id, Guid toolId, [FromBody] UpdateMcpTool dto, CancellationToken ct)
     {
+        await Find(id, ct);
         var row = await _db.McpTools.FirstOrDefaultAsync(
             t => t.McpToolId == toolId && t.McpServerId == id && t.IsActive, ct);
         if (row is null) throw new NotFoundException("mcp tool not found");

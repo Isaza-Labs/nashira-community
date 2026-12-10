@@ -105,17 +105,16 @@ public class PermissionsController : ControllerBase
                 throw new ValidationException(
                     $"unknown permission target '{item.ToolDomain}' — see GET /api/permissions/domains");
 
-            var row = existing.FirstOrDefault(p => PermissionCatalog.SameTarget(p.ToolDomain, domain));
-
-            if (item.Inherit == true)
+            // Every row that names the target (older rows may differ only by case): inherit removes them all;
+            // a setting keeps the first and removes the rest, so no leftover row keeps deciding.
+            var rows = existing.Where(p => PermissionCatalog.SameTarget(p.ToolDomain, domain)).ToList();
+            var row = rows.FirstOrDefault();
+            foreach (var extra in item.Inherit == true ? rows : rows.Skip(1))
             {
-                if (row is not null)
-                {
-                    _db.UserToolPermissions.Remove(row);
-                    existing.Remove(row);
-                }
-                continue;
+                _db.UserToolPermissions.Remove(extra);
+                existing.Remove(extra);
             }
+            if (item.Inherit == true) continue;
 
             if (row is null)
             {

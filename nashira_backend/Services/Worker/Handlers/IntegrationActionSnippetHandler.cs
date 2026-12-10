@@ -69,6 +69,9 @@ public sealed class IntegrationActionSnippetHandler : ISnippetHandler
 
     private async Task<SnippetResult> RunAsync(SnippetRequest request, HubMark hub, CancellationToken ct)
     {
+        // A selector that cannot be read is bad input, before anything is looked up (for every integration).
+        if (!ArgumentText.FieldsReadable(request.Input, "integration", "action", "operation_id"))
+            return SnippetResult.Fail(RestCallSnippetHandler.UnreadableInput, "bad_input");
         var integrationRef = Str(request.Input, "integration")?.Trim();
         var actionRef = Str(request.Input, "action") ?? Str(request.Input, "operation_id");
         if (string.IsNullOrWhiteSpace(integrationRef))

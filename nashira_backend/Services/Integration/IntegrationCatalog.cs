@@ -1,4 +1,5 @@
 ﻿using System.Text.RegularExpressions;
+using nashira_backend.Services.Ai.Enforcement;
 using Microsoft.EntityFrameworkCore;
 using nashira_backend.Data.Db;
 using nashira_backend.Data.DTos.AiApiSpec;
@@ -283,8 +284,9 @@ public sealed class IntegrationCatalog : IIntegrationCatalog
             // today.
             if (spec.IntegrationId is not null && ownerIsLive)
             {
+                // Named only when the caller may see it.
                 var ownerName = await _db.Integrations
-                    .Where(i => i.IntegrationId == spec.IntegrationId && i.IsActive)
+                    .Where(i => i.IntegrationId == spec.IntegrationId && i.IsActive).VisibleTo(_user)
                     .Select(i => i.Name)
                     .FirstOrDefaultAsync(ct);
                 throw new ConflictException(
@@ -460,7 +462,8 @@ public sealed class IntegrationCatalog : IIntegrationCatalog
 
     private async Task RequireIntegrationAsync(Guid id, CancellationToken ct)
     {
-        if (!await _db.Integrations.AsNoTracking().AnyAsync(i => i.IntegrationId == id && i.IsActive, ct))
+        // Someone else's owner-only hub integration is a missing one.
+        if (!await _db.Integrations.AsNoTracking().Where(i => i.IntegrationId == id && i.IsActive).VisibleTo(_user).AnyAsync(ct))
             throw new NotFoundException("integration not found");
     }
 

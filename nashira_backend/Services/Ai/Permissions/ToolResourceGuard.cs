@@ -166,14 +166,16 @@ public sealed class ToolResourceGuard : IToolResourceGuard
             case "list_integrations":
                 // Only an integration the caller may see is a resource here: someone else's owner-only one
                 // contributes nothing, as one that does not exist.
-                if (resolve && Str(args, "name") is { Length: > 0 } name)
+                // A filtered call (by name or type) is about the integrations it lists; an unfiltered one is
+                // the domain only, as before.
+                if (resolve && (Str(args, "name") is { Length: > 0 } || Str(args, "type") is { Length: > 0 }))
                 {
-                    // Names are unique per audience, so the caller may see more than one: a deny on any refuses.
-                    var slugs = await _db.Integrations.AsNoTracking()
-                        .Where(i => i.IsActive && i.Name == name).VisibleTo(_user)
-                        .OrderBy(i => i.IntegrationId)
-                        .Select(i => i.Slug)
-                        .ToListAsync(ct);
+                    // Every integration the tool would list for these arguments (the same name and type match,
+                    // the same visibility): a deny on any of them refuses the call.
+                    var listed = _db.Integrations.AsNoTracking().Where(i => i.IsActive).VisibleTo(_user);
+                    listed = nashira_backend.Services.Integration.IntegrationQuery.FilterByName(listed, Str(args, "name"));
+                    listed = nashira_backend.Services.Integration.IntegrationQuery.FilterByType(listed, Str(args, "type"));
+                    var slugs = await listed.OrderBy(i => i.IntegrationId).Select(i => i.Slug).ToListAsync(ct);
                     foreach (var slug in slugs.Where(s => !string.IsNullOrWhiteSpace(s)).Distinct(StringComparer.Ordinal))
                         keys.Add(PermissionCatalog.IntegrationPrefix + slug);
                 }

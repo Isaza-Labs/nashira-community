@@ -67,19 +67,19 @@ public sealed class SetUserPermissionsHandler : IToolHandler
                 return Err($"unknown tool_domain '{domain}' — call list_permission_domains for valid keys");
 
             // The guard's rule for which row this is: an API is its exact name.
-            var row = existing.FirstOrDefault(p => Permissions.PermissionCatalog.SameTarget(p.ToolDomain, domain));
+            // Every row that names it (older rows may differ only by case), as the HTTP endpoint does.
+            var rows = existing.Where(p => Permissions.PermissionCatalog.SameTarget(p.ToolDomain, domain)).ToList();
+            var row = rows.FirstOrDefault();
 
             // Same three states as the HTTP endpoint: inherit removes the restriction,
             // which is not the same as granting nothing.
-            if (Bool(item, "inherit"))
+            var inherit = Bool(item, "inherit");
+            foreach (var extra in inherit ? rows : rows.Skip(1))
             {
-                if (row is not null)
-                {
-                    _db.UserToolPermissions.Remove(row);
-                    existing.Remove(row);
-                }
-                continue;
+                _db.UserToolPermissions.Remove(extra);
+                existing.Remove(extra);
             }
+            if (inherit) continue;
 
             if (row is null)
             {

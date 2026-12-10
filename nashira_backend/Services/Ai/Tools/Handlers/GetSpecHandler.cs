@@ -63,16 +63,17 @@ public sealed class GetSpecHandler : IToolHandler
 
     private async Task<SpecEntity?> ResolveAsync(JsonElement args, CancellationToken ct)
     {
-        SpecEntity? row = null;
-        if (Str(args, "spec_id")?.Trim() is { Length: > 0 } sid && Guid.TryParse(sid, out var id))
-            row = await _db.AiApiSpecs.AsNoTracking().FirstOrDefaultAsync(
-                s => s.AiApiSpecId == id && s.IsActive, ct);
-        // An API is its exact name: two names that differ only by case are two APIs.
-        else if (Str(args, "api")?.Trim() is { Length: > 0 } api)
-            row = await _db.AiApiSpecs.AsNoTracking().FirstOrDefaultAsync(
-                s => s.Api == api && s.IsActive, ct);
-        // Someone else's owner-only hub spec is a missing one.
-        return row is not null && await _db.SpecHiddenFromAsync(row, _user, ct) ? null : row;
+        // Which spec, and whose, first: the row itself (its content included) is read only once the caller
+        // may reach it. An API is its exact name: two names that differ only by case are two APIs.
+        var live = _db.AiApiSpecs.AsNoTracking().Where(s => s.IsActive);
+        var key = Str(args, "spec_id")?.Trim() is { Length: > 0 } sid && Guid.TryParse(sid, out var id)
+            ? await live.Where(s => s.AiApiSpecId == id).Select(s => new { s.AiApiSpecId, s.IntegrationId }).FirstOrDefaultAsync(ct)
+            : Str(args, "api")?.Trim() is { Length: > 0 } api
+                ? await live.Where(s => s.Api == api).Select(s => new { s.AiApiSpecId, s.IntegrationId }).FirstOrDefaultAsync(ct)
+                : null;
+        // Someone else's owner-only hub spec, or one whose integration is gone, is a missing one.
+        if (key is null || await _db.SpecHiddenFromAsync(key.IntegrationId, _user, ct)) return null;
+        return await _db.AiApiSpecs.AsNoTracking().FirstOrDefaultAsync(s => s.AiApiSpecId == key.AiApiSpecId && s.IsActive, ct);
     }
 
     private static string? Str(JsonElement a, string k) =>

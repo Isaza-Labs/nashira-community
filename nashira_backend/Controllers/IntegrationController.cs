@@ -448,18 +448,25 @@ public class IntegrationController : ControllerBase
     [HttpPost("{id:guid}/specs")]
     [EnableRateLimiting(RateLimitingConfiguration.WriteNormal)]
     [Authorize(Policy = "Admin")]
-    public Task<AttachSpecResult> AttachSpec(
+    public async Task<AttachSpecResult> AttachSpec(
         Guid id, [FromBody] AttachSpecRequest dto, CancellationToken ct)
-        => _catalog.AttachSpecAsync(id, dto, ct);
+    {
+        // Someone else's owner-only hub integration is a missing one, before anything is attached.
+        await Find(id, ct);
+        return await _catalog.AttachSpecAsync(id, dto, ct);
+    }
 
     // Attach or replace a prompt skill scoped to this integration. It joins the agent
     // prompt on the next turn — no restart, and no visit to Admin → Skills.
     [HttpPost("{id:guid}/skills")]
     [EnableRateLimiting(RateLimitingConfiguration.WriteNormal)]
     [Authorize(Policy = "Admin")]
-    public Task<AiPromptSkillResponse> AttachSkill(
+    public async Task<AiPromptSkillResponse> AttachSkill(
         Guid id, [FromBody] AttachSkillRequest dto, CancellationToken ct)
-        => _catalog.AttachSkillAsync(id, dto, ct);
+    {
+        await Find(id, ct);
+        return await _catalog.AttachSkillAsync(id, dto, ct);
+    }
 
     // auth_method is computed from auth_config (or from the linked credential), so
     // accepting it silently produced a PUT that echoed back a different value than the

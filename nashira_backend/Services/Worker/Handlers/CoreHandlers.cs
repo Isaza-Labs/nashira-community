@@ -382,6 +382,9 @@ public sealed class RestCallSnippetHandler : ISnippetHandler
 
     public async Task<SnippetResult> ExecuteAsync(SnippetRequest request, CancellationToken ct)
     {
+        // A selector that cannot be read is bad input, before anything is looked up (for every target).
+        if (!ArgumentText.FieldsReadable(request.Input, "url", "operation_id", "source"))
+            return SnippetResult.Fail(UnreadableInput, "bad_input");
         var url = Str(request.Input, "url");
         var operationId = Str(request.Input, "operation_id");
 
@@ -673,6 +676,9 @@ public sealed class McpCallSnippetHandler : ISnippetHandler
 
     private async Task<SnippetResult> RunAsync(SnippetRequest request, HubMark hub, CancellationToken ct)
     {
+        // A selector that cannot be read is bad input, before anything is looked up (for every server).
+        if (!ArgumentText.FieldsReadable(request.Input, "server", "tool", "tool_name"))
+            return SnippetResult.Fail(RestCallSnippetHandler.UnreadableInput, "bad_input");
         // The same normalization every lookup by server name uses (the gate's).
         var serverName = ToolCallGate.CanonicalServerName(Str(request.Input, "server"));
         var toolName = Str(request.Input, "tool") ?? Str(request.Input, "tool_name");
@@ -684,11 +690,15 @@ public sealed class McpCallSnippetHandler : ISnippetHandler
         if (_gate is not null && !ArgumentText.Readable(request.Input))
             return SnippetResult.Fail(RestCallSnippetHandler.UnreadableInput, "bad_input");
 
-        // With the gate: the server its caller reaches by this name (one they may see first). Without it,
-        // the only live server with the name, as before.
+        // With the gate: the server its caller reaches by this name (one they may see first). Without it
+        // (tests only), a legacy server with the name, lowest id first: never a hub server, which nothing
+        // here could check.
         var server = _gate is not null
             ? await _gate.FindMcpServerAsync(serverName, ct)
-            : await _db.McpServers.AsNoTracking().FirstOrDefaultAsync(s => s.IsActive && s.Name == serverName, ct);
+            : await _db.McpServers.AsNoTracking()
+                .Where(s => s.IsActive && s.Name == serverName && s.Origin != Data.Models.ConnectionOrigin.Hub)
+                .OrderBy(s => s.McpServerId)
+                .FirstOrDefaultAsync(ct);
         // Without the gate nothing could check a hub server: it is a missing one.
         if (server is null || (_gate is null && server.Origin == Data.Models.ConnectionOrigin.Hub))
             return SnippetResult.Fail(UnknownServer, "not_found");

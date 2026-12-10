@@ -803,11 +803,23 @@ public sealed class PostgresTests(PostgresDatabase pg) : IClassFixture<PostgresD
                 db.Integrations.Attach(owned);
                 owned.OwnerUserId = null;
             }));
+            var ownedServer = new McpServer
+            {
+                McpServerId = Guid.NewGuid(), Name = "owned-" + tag, Url = "https://x.example.test", IsActive = true, Enabled = true,
+                Origin = ConnectionOrigin.Hub, OwnerUserId = Guid.NewGuid(), Visibility = ConnectionVisibility.OwnerOnly, CreatedAt = DateTime.UtcNow, UpdatedAt = DateTime.UtcNow,
+            };
+            Assert.True(await Saves(db => db.McpServers.Add(ownedServer)));
+            Assert.False(await Saves(db =>
+            {
+                db.McpServers.Attach(ownedServer);
+                ownedServer.OwnerUserId = null;
+            }));
         }
         finally
         {
             await using var db = pg.NewContext();
             db.Integrations.RemoveRange(await db.Integrations.Where(i => i.Name.StartsWith("Ownerless " + tag)).ToListAsync());
+            db.McpServers.RemoveRange(await db.McpServers.Where(s => s.Name.EndsWith(tag)).ToListAsync());
             await db.SaveChangesAsync();
         }
     }

@@ -51,12 +51,27 @@ public static class ConnectionVisibilityFilters
     /// to an integration that is gone or inactive (then nothing says whose it was; absent, as the resolution
     /// treats it). An unbound spec is seen as before.
     /// </summary>
-    public static async Task<bool> SpecHiddenFromAsync(this Data.Db.AppDbContext db, AiApiSpec spec, ICurrentUser user, CancellationToken ct)
+    public static Task<bool> SpecHiddenFromAsync(this Data.Db.AppDbContext db, AiApiSpec spec, ICurrentUser user, CancellationToken ct) =>
+        db.SpecHiddenFromAsync(spec.IntegrationId, user, ct);
+
+    /// <summary>The same, from the spec's integration id alone (so the spec row need not be read first).</summary>
+    public static async Task<bool> SpecHiddenFromAsync(this Data.Db.AppDbContext db, Guid? integrationId, ICurrentUser user, CancellationToken ct)
     {
-        if (spec.IntegrationId is not { } id) return false;
+        if (integrationId is not { } id) return false;
         var integration = await Microsoft.EntityFrameworkCore.EntityFrameworkQueryableExtensions.FirstOrDefaultAsync(
             Microsoft.EntityFrameworkCore.EntityFrameworkQueryableExtensions.AsNoTracking(db.Integrations), i => i.IntegrationId == id, ct);
         return integration is null || !integration.IsActive || integration.HiddenFrom(user);
+    }
+
+    /// <summary>
+    /// Whether this integration id names someone else's owner-only hub integration (active or not). A row
+    /// that does not exist is not hidden: the caller decides what a missing one means.
+    /// </summary>
+    public static async Task<bool> IntegrationHiddenFromAsync(this Data.Db.AppDbContext db, Guid integrationId, ICurrentUser user, CancellationToken ct)
+    {
+        var integration = await Microsoft.EntityFrameworkCore.EntityFrameworkQueryableExtensions.FirstOrDefaultAsync(
+            Microsoft.EntityFrameworkCore.EntityFrameworkQueryableExtensions.AsNoTracking(db.Integrations), i => i.IntegrationId == integrationId, ct);
+        return integration is not null && integration.HiddenFrom(user);
     }
 
     public static bool HiddenFrom(this IntegrationEntity i, ICurrentUser user) =>

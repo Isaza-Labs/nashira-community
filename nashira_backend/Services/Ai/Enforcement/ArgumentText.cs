@@ -14,6 +14,26 @@ public static class ArgumentText
 {
     public const int MaxDepth = 64;
 
+    /// <summary>
+    /// Whether the named string fields of an object decode (a field that is absent or not a string is
+    /// fine). For handlers that read selector fields before the whole input is checked: an unpaired
+    /// surrogate there is answered as bad input, the same for every target, instead of throwing.
+    /// </summary>
+    public static bool FieldsReadable(JsonElement obj, params string[] names)
+    {
+        if (obj.ValueKind != JsonValueKind.Object) return true;
+        try
+        {
+            foreach (var name in names)
+                if (obj.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.String) _ = v.GetString();
+            return true;
+        }
+        catch (InvalidOperationException)
+        {
+            return false;
+        }
+    }
+
     public static bool Readable(JsonElement e)
     {
         try

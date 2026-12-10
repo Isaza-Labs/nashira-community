@@ -71,6 +71,14 @@ public sealed class ConnectionOwnershipInterceptor : SaveChangesInterceptor
                         $"refusing to save an owner_only {entry.Metadata.ClrType.Name} with no owner");
             }
 
+            // A changed visibility must be a known value too (an unknown one would fall outside every
+            // visibility rule); a save that leaves it alone is not looked at.
+            if (entry.State == EntityState.Modified && entry.Entity is IOwnedConnection visibilityChanged
+                && entry.Property(nameof(IOwnedConnection.Visibility)).IsModified
+                && !ConnectionVisibility.All.Contains(visibilityChanged.Visibility, StringComparer.Ordinal))
+                throw new InvalidOperationException(
+                    $"refusing to save a {entry.Metadata.ClrType.Name} with an unknown visibility");
+
             if (entry.State != EntityState.Added || entry.Entity is not IOwnedConnection row) continue;
 
             row.OwnerUserId ??= row.CreatedBy;

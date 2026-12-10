@@ -1,3 +1,4 @@
+using nashira_backend.Services.Ai.Enforcement;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
@@ -60,8 +61,14 @@ public class AiApiSpecController : ControllerBase
         var hiddenBuiltinApis = ModuleContentCatalog.AllSpecs
             .Where(api => !ModuleContentCatalog.IsSpecAvailable(api, _modules))
             .ToArray();
+        // Never a spec bound to someone else's owner-only hub integration. A spec whose integration is gone
+        // stays listed (an admin has to be able to find it to release its name).
+        var signedIn = _user.IsAuthenticated;
+        var callerId = signedIn ? _user.UserId : Guid.Empty;
         var q = _db.AiApiSpecs.AsNoTracking()
-            .Where(s => s.IsActive && !hiddenBuiltinApis.Contains(s.Api));
+            .Where(s => s.IsActive && !hiddenBuiltinApis.Contains(s.Api))
+            .Where(s => s.IntegrationId == null || !_db.Integrations.Any(i => i.IntegrationId == s.IntegrationId && i.Origin == Data.Models.ConnectionOrigin.Hub
+                && !(signedIn && (i.Visibility == Data.Models.ConnectionVisibility.Shared || i.OwnerUserId == callerId))));
         // "Global" means "not owned by an integration anyone can open", not merely
         // "IntegrationId is null". A spec whose owner was deleted satisfies neither the
         // old filter nor any per-integration view, so it vanished from the UI entirely
@@ -245,7 +252,8 @@ public class AiApiSpecController : ControllerBase
     private async Task RequireIntegrationAsync(Guid? integrationId, CancellationToken ct)
     {
         if (integrationId is not { } id) return;
-        if (!await _db.Integrations.AnyAsync(i => i.IntegrationId == id && i.IsActive, ct))
+        // Someone else's owner-only hub integration is a missing one.
+        if (!await _db.Integrations.Where(i => i.IntegrationId == id && i.IsActive).VisibleTo(_user).AnyAsync(ct))
             throw new ValidationException("integration_id not found");
     }
 
@@ -261,7 +269,8 @@ public class AiApiSpecController : ControllerBase
     {
         var row = await _db.AiApiSpecs
             .FirstOrDefaultAsync(s => s.AiApiSpecId == id && s.IsActive, ct);
-        if (row is null || !ModuleContentCatalog.IsSpecAvailable(row.Api, _modules))
+        if (row is null || !ModuleContentCatalog.IsSpecAvailable(row.Api, _modules)
+            || (row.IntegrationId is { } iid && await _db.IntegrationHiddenFromAsync(iid, _user, ct)))
             throw new NotFoundException("api spec not found");
         return row;
     }

@@ -1273,7 +1273,12 @@ public class HiddenConnectionReadsTests
             (await get.ExecuteAsync(ArgsOf(new { api = "orphan-api" }), default)).GetRawText());
         var deleted = await new DeleteSpecHandler(db, admin, new Index([])).ExecuteAsync(ArgsOf(new { api = "orphan-api" }), default);
         Assert.True(deleted.TryGetProperty("error", out _));
-        Assert.True((await db.AiApiSpecs.AsNoTracking().SingleAsync()).IsActive);
+        var updated = await new UpdateSpecHandler(db, admin, new Index([]), null!, null!)
+            .ExecuteAsync(ArgsOf(new { api = "orphan-api", base_url = "https://changed.example.test" }), default);
+        Assert.True(updated.TryGetProperty("error", out _));
+        var row = await db.AiApiSpecs.AsNoTracking().SingleAsync();
+        Assert.True(row.IsActive);
+        Assert.Null(row.BaseUrl);
     }
 
     // An update that keeps a connection's own name is not a conflict, even when the caller sees another
