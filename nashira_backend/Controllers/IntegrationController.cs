@@ -546,6 +546,11 @@ public class IntegrationController : ControllerBase
     // read, changed or called.
     private async Task<IntegrationEntity> Find(Guid id, CancellationToken ct)
     {
+        // Whose first (ownership columns only); the row, configuration included, is loaded only once the
+        // caller may reach it.
+        if (!await _db.Integrations.AnyAsync(i => i.IntegrationId == id && i.IsActive, ct)
+            || await _db.IntegrationHiddenFromAsync(id, _user, ct))
+            throw new NotFoundException("integration not found");
         var row = await _db.Integrations.FirstOrDefaultAsync(i => i.IntegrationId == id && i.IsActive, ct);
         if (row is null || row.HiddenFrom(_user)) throw new NotFoundException("integration not found");
         return row;

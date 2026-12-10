@@ -723,6 +723,75 @@ public class WorkflowBundleV3Tests
         Assert.Equal(expected, e.Message);
     }
 
+    // One rule for an integration reference, as the integration_action step resolves it: without regard to
+    // case, slug first, then name.
+    [Fact]
+    public async Task An_export_matches_a_reference_without_regard_to_case()
+    {
+        var db = NewDb();
+        var step = Snippet("call", "integration_action");
+        db.Snippets.Add(step);
+        db.Integrations.Add(new IntegrationEntity { IntegrationId = HighId, Name = "NetBox Bogota", Slug = "netbox", Type = "netbox", BaseUrl = "https://nb", IsActive = true, Enabled = true });
+        var wf = Workflow("audit", Raw(step.SnippetId, """{"integration":"netbox bogota","action":"list_devices"}"""), Chain);
+        db.Workflows.Add(wf);
+        await db.SaveChangesAsync();
+
+        var bundle = await NewService(db).BuildAsync(wf.WorkflowId, default);
+        Assert.Equal(HighId, Assert.Single(bundle.Dependencies.Integrations).Id);
+        Assert.Equal("netbox", Overrides(bundle.Nodes, "step").GetProperty("integration").GetString());
+    }
+
+    [Fact]
+    public async Task An_export_takes_the_slug_before_another_integrations_name()
+    {
+        var db = NewDb();
+        var step = Snippet("call", "integration_action");
+        db.Snippets.Add(step);
+        // The lower id has the reference as its name; the higher id has it as its slug: the slug wins.
+        db.Integrations.Add(new IntegrationEntity { IntegrationId = LowId, Name = "netbox", Slug = "netbox-other", Type = "netbox", BaseUrl = "https://other", IsActive = true, Enabled = true });
+        db.Integrations.Add(new IntegrationEntity { IntegrationId = HighId, Name = "NetBox Bogota", Slug = "netbox", Type = "netbox", BaseUrl = "https://nb", IsActive = true, Enabled = true });
+        var wf = Workflow("audit", Raw(step.SnippetId, """{"integration":"netbox","action":"list_devices"}"""), Chain);
+        db.Workflows.Add(wf);
+        await db.SaveChangesAsync();
+
+        var bundle = await NewService(db).BuildAsync(wf.WorkflowId, default);
+        Assert.Equal("netbox", Overrides(bundle.Nodes, "step").GetProperty("integration").GetString());
+    }
+
+    [Fact]
+    public async Task An_import_matches_a_slug_and_a_secret_reference_without_regard_to_case()
+    {
+        var source = NewDb();
+        source.Integrations.Add(new IntegrationEntity { IntegrationId = Guid.NewGuid(), Name = "NetBox Bogota", Slug = "netbox", Type = "netbox", BaseUrl = "https://nb", IsActive = true, Enabled = true });
+        var call = Snippet("call", "integration_action");
+        source.Snippets.Add(call);
+        var wf = Workflow("audit", Raw(call.SnippetId, """{"integration":"NetBox Bogota","action":"list_devices"}"""), Chain);
+        source.Workflows.Add(wf);
+        await source.SaveChangesAsync();
+        var wire = System.Text.RegularExpressions.Regex.Replace(Wire(await NewService(source).BuildAsync(wf.WorkflowId, default)),
+            "\"slug\":\\s*\"netbox\"", "\"slug\": \"NetBox\"");
+        Assert.Contains("\"NetBox\"", wire);
+
+        var target = NewDb();
+        target.Integrations.Add(new IntegrationEntity { IntegrationId = HighId, Name = "NetBox (prod)", Slug = "netbox", Type = "netbox", BaseUrl = "https://nb.prod", IsActive = true, Enabled = true });
+        target.IntegrationActions.Add(new nashira_backend.Data.Models.IntegrationAction
+        {
+            IntegrationActionId = Guid.NewGuid(), IntegrationId = HighId, Name = "list_devices", OperationId = "list_devices", Method = "GET", Path = "/d/", Enabled = true, IsActive = true,
+        });
+        await target.SaveChangesAsync();
+        var imported = await NewService(target).ImportAsync(WorkflowBundleReader.Parse(wire), null, null, default);
+        Assert.Equal("NetBox (prod)", Overrides(Json(imported.Workflow.NodesJson), "step").GetProperty("integration").GetString());
+
+        // A secret reference by name, spelled in another case.
+        var db = NewDb();
+        db.McpServers.Add(new nashira_backend.Data.Models.McpServer { McpServerId = Guid.NewGuid(), Name = "docs", Transport = "http", IsActive = true });
+        db.Integrations.Add(new IntegrationEntity { IntegrationId = HighId, Name = "Private Box", Slug = "private-box", Type = "generic", BaseUrl = "https://visible", IsActive = true, Enabled = true });
+        await db.SaveChangesAsync();
+        var outcome = await ImportOutcome(db, McpBundle("[{\"ref\":\"${secret:integration:private box:token}\",\"used_by\":[\"ask\"]}]"));
+        Assert.StartsWith("imported", outcome);
+        Assert.DoesNotContain("does not resolve", outcome);
+    }
+
     [Fact]
     public async Task A_legacy_key_without_a_mapping_is_refused_naming_the_node_and_the_key()
     {

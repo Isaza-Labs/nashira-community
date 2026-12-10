@@ -22,6 +22,8 @@ public static class ToolFailure
         RedirectRefusedException.Code,
         RedirectSearch.IncompleteCode,
         EgressRefusedException.Code,
+        // An ambiguous reference: another spelling cannot pick one of the connections, so it is not retried.
+        Enforcement.ConnectionVisibilityFilters.AmbiguousCode,
     };
 
     public static bool IsFinalCode(string? code) => code is not null && FinalCodes.Contains(code);

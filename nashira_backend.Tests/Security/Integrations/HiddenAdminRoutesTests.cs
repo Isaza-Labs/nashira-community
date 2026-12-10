@@ -569,19 +569,22 @@ public class HiddenAdminRoutesTests
     // ── 2e. which case-variant permission row survives ─────────────────────
 
     [Theory]
-    [InlineData("http", "mcp:splunk", "mcp:splunk")]
-    [InlineData("http", "mcp:SPLUNK", "mcp:Splunk")]
-    [InlineData("chat", "mcp:splunk", "mcp:splunk")]
-    [InlineData("chat", "mcp:SPLUNK", "mcp:Splunk")]
-    public async Task The_row_spelled_as_requested_survives_else_the_lowest_id(string surface, string requested, string kept)
+    [InlineData("http", "mcp:splunk", "mcp:splunk", false)]
+    [InlineData("http", "mcp:SPLUNK", "mcp:Splunk", false)]
+    [InlineData("http", "mcp:SPLUNK", "mcp:Splunk", true)]
+    [InlineData("chat", "mcp:splunk", "mcp:splunk", false)]
+    [InlineData("chat", "mcp:SPLUNK", "mcp:Splunk", false)]
+    [InlineData("chat", "mcp:SPLUNK", "mcp:Splunk", true)]
+    public async Task The_row_spelled_as_requested_survives_else_the_lowest_id(string surface, string requested, string kept, bool higherIdFirst)
     {
         await using var db = Kit.NewDb();
         var target = Guid.NewGuid();
         db.Users.Add(new User { UserId = target, Username = "t", Email = "t@example.test", PasswordHash = "x", IsActive = true, CreatedAt = DateTime.UtcNow, UpdatedAt = DateTime.UtcNow });
         db.McpServers.Add(Server(Low, "Splunk", ConnectionOrigin.Legacy, ConnectionVisibility.Shared, null));
-        // "mcp:Splunk" has the lower id; "mcp:splunk" the higher one.
-        db.UserToolPermissions.Add(new UserToolPermission { UserToolPermissionId = Low, UserId = target, ToolDomain = "mcp:Splunk", IsActive = true });
-        db.UserToolPermissions.Add(new UserToolPermission { UserToolPermissionId = High, UserId = target, ToolDomain = "mcp:splunk", IsActive = true });
+        // "mcp:Splunk" has the lower id; "mcp:splunk" the higher one (inserted in either order).
+        var lower = new UserToolPermission { UserToolPermissionId = Low, UserId = target, ToolDomain = "mcp:Splunk", IsActive = true };
+        var higher = new UserToolPermission { UserToolPermissionId = High, UserId = target, ToolDomain = "mcp:splunk", IsActive = true };
+        db.UserToolPermissions.AddRange(higherIdFirst ? [higher, lower] : [lower, higher]);
         await db.SaveChangesAsync();
         var admin = Kit.NewUser("admin");
         if (surface == "http")
@@ -860,6 +863,8 @@ public class HiddenAdminRoutesTests
         var ambiguous = await Run(secondVisible: true);
         var message = "MCP server reference 'srv' is ambiguous: more than one visible MCP server matches";
         Assert.Equal(message, JsonDocument.Parse(ambiguous.Chat).RootElement.GetProperty("error").GetString());
+        Assert.Equal("ambiguous_reference", JsonDocument.Parse(ambiguous.Chat).RootElement.GetProperty("error_code").GetString());
+        Assert.True(nashira_backend.Services.Ai.Tools.ToolFailure.IsFinalCode(JsonDocument.Parse(ambiguous.Chat).RootElement.GetProperty("error_code").GetString()));
         Assert.Equal(message, ambiguous.Step.Error);
         Assert.Equal("ambiguous_reference", ambiguous.Step.ErrorCode);
         Assert.False(ambiguous.ReadOnly);
@@ -902,5 +907,321 @@ public class HiddenAdminRoutesTests
         var single = await Run(secondVisible: false);
         Assert.DoesNotContain("ambiguous", single.Error ?? "");
         Assert.NotEqual("not_found", single.ErrorCode);
+    }
+
+    // ── G1: a deleted private target stays hidden in every read ───────────
+
+    private static async Task<(AppDbContext Db, Guid Target, Kit.User Owner)> DeletedTargetsWorldAsync()
+    {
+        var db = Kit.NewDb();
+        var owner = Kit.NewUser("admin");
+        var target = owner.UserId;
+        db.Users.Add(new User { UserId = target, Username = "owner", Email = "o@example.test", PasswordHash = "x", IsActive = true, CreatedAt = DateTime.UtcNow, UpdatedAt = DateTime.UtcNow });
+        // Deleted: the owner's private integration, the owner's private MCP server, and a spec of the owner's
+        // (live) private integration.
+        var gone = Integration(Low, "Deleted Billing", "deleted-billing", hidden: true, active: false);
+        gone.OwnerUserId = owner.UserId;
+        var live = Integration(High, "Live Private", "live-private", hidden: true);
+        live.OwnerUserId = owner.UserId;
+        db.Integrations.AddRange(gone, live);
+        var server = Server(Guid.NewGuid(), "deleted-srv", ConnectionOrigin.Hub, ConnectionVisibility.OwnerOnly, owner.UserId);
+        server.IsActive = false;
+        db.McpServers.Add(server);
+        db.AiApiSpecs.Add(new AiApiSpec { AiApiSpecId = Guid.NewGuid(), Api = "deleted-api", Content = Yaml, IntegrationId = High, AuthType = "none", IsActive = false });
+        db.Integrations.Add(Integration(Guid.NewGuid(), "Shared Billing", "shared-billing", hidden: false));
+        foreach (var key in new[] { "integration:deleted-billing", "mcp:deleted-srv", "api:deleted-api", "integration:shared-billing" })
+            db.UserToolPermissions.Add(new UserToolPermission { UserToolPermissionId = Guid.NewGuid(), UserId = target, ToolDomain = key, IsActive = true });
+        await db.SaveChangesAsync();
+        return (db, target, owner);
+    }
+
+    [Fact]
+    public async Task Rows_on_deleted_private_targets_stay_hidden_from_another_admin_and_shown_to_the_owner()
+    {
+        var (db, target, owner) = await DeletedTargetsWorldAsync();
+        await using var owned = db;
+        async Task<string> Reads(ICurrentUser caller)
+        {
+            var catalog = new PermissionCatalog(db, caller);
+            var controller = new PermissionsController(db, caller, catalog, Kit.Audit(db, caller));
+            var http = JsonSerializer.Serialize(((OkObjectResult)(await controller.GetForUser(target, default)).Result!).Value);
+            var chat = (await new GetUserPermissionsHandler(db, caller, catalog).ExecuteAsync(JsonSerializer.SerializeToElement(new { user_id = target.ToString() }), default)).GetRawText();
+            var put = JsonSerializer.Serialize(((OkObjectResult)(await controller.UpsertForUser(target, new UpdatePermissionsRequest
+            {
+                Permissions = [new PermissionItem { ToolDomain = "integration:shared-billing", CanRead = true }],
+            }, default)).Result!).Value);
+            var set = (await new SetUserPermissionsHandler(db, caller, catalog).ExecuteAsync(JsonSerializer.SerializeToElement(new
+            {
+                user_id = target.ToString(), permissions = new[] { new { tool_domain = "integration:shared-billing", can_read = true } },
+            }), default)).GetRawText();
+            var audit = string.Join("\n", await db.AuditEvents.AsNoTracking().Where(e => e.UserId == caller.UserId).Select(e => (e.BeforeJson ?? "") + (e.AfterJson ?? "")).ToListAsync());
+            return string.Join("\n", http, chat, put, set, audit);
+        }
+
+        var other = await Reads(Kit.NewUser("admin"));
+        foreach (var key in new[] { "deleted-billing", "deleted-srv", "deleted-api" })
+            Assert.DoesNotContain(key, other);
+        Assert.Contains("shared-billing", other);
+
+        var mine = await Reads(owner);
+        foreach (var key in new[] { "deleted-billing", "deleted-srv", "deleted-api" })
+            Assert.Contains(key, mine);
+        // Still stored, and still in force.
+        Assert.Equal(4, await db.UserToolPermissions.CountAsync(p => p.UserId == target));
+    }
+
+    [Theory]
+    [InlineData("http")]
+    [InlineData("chat")]
+    public async Task Setting_a_deleted_private_target_answers_as_for_an_unknown_one(string surface)
+    {
+        async Task<string> Attempt(string key)
+        {
+            var (db, target, _) = await DeletedTargetsWorldAsync();
+            await using var owned = db;
+            var admin = Kit.NewUser("admin");
+            var catalog = new PermissionCatalog(db, admin);
+            string answer;
+            if (surface == "http")
+            {
+                var e = await Assert.ThrowsAsync<ValidationException>(() => new PermissionsController(db, admin, catalog, Kit.Audit(db, admin)).UpsertForUser(target,
+                    new UpdatePermissionsRequest { Permissions = [new PermissionItem { ToolDomain = key, Inherit = true }] }, default));
+                answer = $"{e.Status}|{e.Code}|{e.Message}";
+            }
+            else
+                answer = (await new SetUserPermissionsHandler(db, admin, catalog).ExecuteAsync(JsonSerializer.SerializeToElement(new
+                {
+                    user_id = target.ToString(), permissions = new[] { new { tool_domain = key, can_read = true, inherit = true } },
+                }), default)).GetRawText();
+            Assert.Equal(4, await db.UserToolPermissions.CountAsync(p => p.UserId == target));
+            return answer.Replace(key, "<key>");
+        }
+        Assert.Equal(await Attempt("integration:nowhere"), await Attempt("integration:deleted-billing"));
+        Assert.Equal(await Attempt("mcp:nowhere"), await Attempt("mcp:deleted-srv"));
+        Assert.Equal(await Attempt("api:nowhere"), await Attempt("api:deleted-api"));
+    }
+
+    // ── G2: one refused item changes nothing (chat and HTTP) ───────────────
+
+    [Theory]
+    [InlineData("valid,hidden")]
+    [InlineData("valid,unknown")]
+    [InlineData("hidden,valid")]
+    [InlineData("valid,shape")]
+    public async Task A_bulk_update_with_one_refused_item_saves_nothing(string items)
+    {
+        async Task<string> Run(string surface)
+        {
+            var (db, target, _) = await PermissionWorldAsync();
+            await using var owned = db;
+            var admin = Kit.NewUser("admin");
+            var catalog = new PermissionCatalog(db, admin);
+            var before = string.Join(",", await db.UserToolPermissions.AsNoTracking().Where(p => p.UserId == target)
+                .OrderBy(p => p.ToolDomain).Select(p => $"{p.ToolDomain}:{p.CanRead}{p.CanWrite}{p.CanExecute}").ToListAsync());
+            var keys = items.Split(',').Select(k => k switch
+            {
+                "valid" => "integration:shared-billing",
+                "hidden" => "integration:private-billing",
+                "unknown" => "integration:nowhere-billing",
+                _ => null,
+            }).ToList();
+            string answer;
+            if (surface == "chat")
+            {
+                var perms = keys.Select(k => k is null ? (object)"not an object" : new { tool_domain = k, can_read = true, can_write = true, can_execute = true }).ToArray();
+                answer = (await new SetUserPermissionsHandler(db, admin, catalog).ExecuteAsync(JsonSerializer.SerializeToElement(new
+                {
+                    user_id = target.ToString(), permissions = perms,
+                }), default)).GetRawText();
+            }
+            else
+            {
+                var e = await Assert.ThrowsAsync<ValidationException>(() => new PermissionsController(db, admin, catalog, Kit.Audit(db, admin)).UpsertForUser(target,
+                    new UpdatePermissionsRequest { Permissions = keys.Select(k => k is null ? null! : new PermissionItem { ToolDomain = k, CanRead = true, CanWrite = true, CanExecute = true }).ToList() }, default));
+                answer = e.Message;
+            }
+            // What the dispatcher's audit record (or anything else in the request) would save next.
+            await db.SaveChangesAsync();
+            db.ChangeTracker.Clear();
+            var after = string.Join(",", await db.UserToolPermissions.AsNoTracking().Where(p => p.UserId == target)
+                .OrderBy(p => p.ToolDomain).Select(p => $"{p.ToolDomain}:{p.CanRead}{p.CanWrite}{p.CanExecute}").ToListAsync());
+            Assert.Equal(before, after);
+            return answer;
+        }
+
+        // Refused on both surfaces (a hidden item reads as an unknown one: the next test), nothing saved.
+        Assert.Contains("\"error\"", await Run("chat"));
+        Assert.NotEmpty(await Run("http"));
+    }
+
+    [Fact]
+    public async Task A_hidden_item_in_a_bulk_update_reads_as_an_unknown_one()
+    {
+        async Task<(string Chat, string Http)> Run(string bad)
+        {
+            var (db, target, _) = await PermissionWorldAsync();
+            await using var owned = db;
+            var admin = Kit.NewUser("admin");
+            var catalog = new PermissionCatalog(db, admin);
+            var chat = (await new SetUserPermissionsHandler(db, admin, catalog).ExecuteAsync(JsonSerializer.SerializeToElement(new
+            {
+                user_id = target.ToString(),
+                permissions = new[] { new { tool_domain = "integration:shared-billing", can_read = true }, new { tool_domain = bad, can_read = true } },
+            }), default)).GetRawText();
+            var http = (await Assert.ThrowsAsync<ValidationException>(() => new PermissionsController(db, admin, catalog, Kit.Audit(db, admin)).UpsertForUser(target,
+                new UpdatePermissionsRequest { Permissions = [new PermissionItem { ToolDomain = "integration:shared-billing", CanRead = true }, new PermissionItem { ToolDomain = bad, CanRead = true }] }, default))).Message;
+            return (chat.Replace(bad, "<key>"), http.Replace(bad, "<key>"));
+        }
+        Assert.Equal(await Run("integration:nowhere-billing"), await Run("integration:private-billing"));
+    }
+
+    [Theory]
+    [InlineData("chat")]
+    [InlineData("http")]
+    public async Task A_fully_valid_bulk_update_still_applies_every_item(string surface)
+    {
+        var (db, target, _) = await PermissionWorldAsync();
+        await using var owned = db;
+        db.Integrations.Add(Integration(Guid.NewGuid(), "Second", "second", hidden: false));
+        await db.SaveChangesAsync();
+        var admin = Kit.NewUser("admin");
+        var catalog = new PermissionCatalog(db, admin);
+        if (surface == "chat")
+            await new SetUserPermissionsHandler(db, admin, catalog).ExecuteAsync(JsonSerializer.SerializeToElement(new
+            {
+                user_id = target.ToString(),
+                permissions = new[] { new { tool_domain = "integration:shared-billing", can_read = true }, new { tool_domain = "integration:second", can_read = true } },
+            }), default);
+        else
+            await new PermissionsController(db, admin, catalog, Kit.Audit(db, admin)).UpsertForUser(target, new UpdatePermissionsRequest
+            {
+                Permissions = [new PermissionItem { ToolDomain = "integration:shared-billing", CanRead = true }, new PermissionItem { ToolDomain = "integration:second", CanRead = true }],
+            }, default);
+        db.ChangeTracker.Clear();
+        var rows = await db.UserToolPermissions.AsNoTracking().Where(p => p.UserId == target).ToListAsync();
+        Assert.True(rows.Single(p => p.ToolDomain == "integration:shared-billing").CanRead);
+        Assert.True(rows.Single(p => p.ToolDomain == "integration:second").CanRead);
+        // The pre-existing row on the hidden target is untouched.
+        Assert.Contains(rows, p => p.ToolDomain == "integration:private-billing");
+    }
+
+    // ── G4 and the load-before-deciding sites: a hidden row is never materialized ──
+
+    private sealed class Seen : IMaterializationInterceptor
+    {
+        public List<Guid> Ids { get; } = [];
+        public object InitializedInstance(MaterializationInterceptionData materializationData, object entity)
+        {
+            switch (entity)
+            {
+                case McpServer m: Ids.Add(m.McpServerId); break;
+                case IntegrationEntity i: Ids.Add(i.IntegrationId); break;
+                case AiPromptSkill k: Ids.Add(k.AiPromptSkillId); break;
+            }
+            return entity;
+        }
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task A_name_lookup_never_materializes_a_hidden_server(bool visibleToo)
+    {
+        var seen = new Seen();
+        await using var db = new AppDbContext(new DbContextOptionsBuilder<AppDbContext>().UseInMemoryDatabase($"seen-{Guid.NewGuid()}").AddInterceptors(seen).Options);
+        db.McpServers.Add(Server(Low, "srv", ConnectionOrigin.Hub, ConnectionVisibility.OwnerOnly, Guid.NewGuid()));
+        if (visibleToo) db.McpServers.Add(Server(High, "srv", ConnectionOrigin.Legacy, ConnectionVisibility.Shared, null));
+        await db.SaveChangesAsync();
+        db.ChangeTracker.Clear();
+        var me = Kit.NewUser("operator");
+
+        var lookup = await ConnectionVisibilityFilters.LookupMcpServerAsync(db, me, "srv", default);
+        Assert.False(lookup.Ambiguous);
+        Assert.Equal(visibleToo ? High : Low, lookup.Server!.McpServerId);
+        // The chat handler, the gate and the manual call on the hidden id too.
+        await new McpCallHandler(db, me, new Mcp(), NullLogger<McpCallHandler>.Instance).ExecuteAsync(JsonSerializer.SerializeToElement(new { server = "srv", tool = "t", arguments = new { } }), default);
+        var gate = new ToolCallGate(db, me, new PermissionClassifier(NullLogger<PermissionClassifier>.Instance), new AllowAll(), Kit.Audit(db, me),
+            new Index([]), NullLogger<ToolCallGate>.Instance, new CallApprovalService(db, me, Kit.Audit(db, me), TimeProvider.System));
+        await gate.ResolveChatCallAsync("mcp_call", JsonSerializer.SerializeToElement(new { server = "srv", tool = "t", arguments = new { } }), default);
+        await NotFound(() => Servers(db, me, new Mcp()).Call(Low, new McpCallRequest { Tool = "t" }, NullLogger<McpServerController>.Instance, gate, default));
+
+        Assert.DoesNotContain(Low, seen.Ids);
+        Assert.Equal(visibleToo, seen.Ids.Contains(High));
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task An_integration_step_never_materializes_a_hidden_integration(bool visibleToo)
+    {
+        var seen = new Seen();
+        await using var db = new AppDbContext(new DbContextOptionsBuilder<AppDbContext>().UseInMemoryDatabase($"seen-{Guid.NewGuid()}").AddInterceptors(seen).Options);
+        db.Integrations.Add(Integration(Low, "Billing", "billing", hidden: true));
+        if (visibleToo)
+        {
+            db.Integrations.Add(Integration(High, "Billing", "billing-shared", hidden: false));
+            db.IntegrationActions.Add(new IntegrationAction { IntegrationActionId = Guid.NewGuid(), IntegrationId = High, Name = "get", Method = "GET", Path = "/g", Enabled = true, IsActive = true });
+        }
+        await db.SaveChangesAsync();
+        db.ChangeTracker.Clear();
+        var me = Kit.NewUser("operator");
+        var gate = new ToolCallGate(db, me, new PermissionClassifier(NullLogger<PermissionClassifier>.Instance), new AllowAll(), Kit.Audit(db, me),
+            new Index([]), NullLogger<ToolCallGate>.Instance, new CallApprovalService(db, me, Kit.Audit(db, me), TimeProvider.System));
+
+        var step = await new IntegrationActionSnippetHandler(db, new RedirectRefusalMappingTests.NoAuth(), new RedirectRefusalMappingTests.PassthroughSecrets(),
+                new RedirectRefusalMappingTests.AllowAllGuard(), new RedirectRefusalMappingTests.RedirectingFactory(), NullLogger<IntegrationActionSnippetHandler>.Instance, gate)
+            .ExecuteAsync(Step("integration_action", new { integration = "Billing", action = "get" }), default);
+
+        Assert.DoesNotContain(Low, seen.Ids);
+        if (visibleToo) Assert.Contains(High, seen.Ids);
+        else Assert.Equal("not_found", step.ErrorCode);
+    }
+
+    [Fact]
+    public async Task Integration_find_and_skill_import_never_materialize_a_hidden_row()
+    {
+        var seen = new Seen();
+        await using var db = new AppDbContext(new DbContextOptionsBuilder<AppDbContext>().UseInMemoryDatabase($"seen-{Guid.NewGuid()}").AddInterceptors(seen).Options);
+        db.Integrations.Add(Integration(Low, "Hidden", "hidden", hidden: true));
+        var skillId = Guid.NewGuid();
+        db.AiPromptSkills.Add(new AiPromptSkill { AiPromptSkillId = skillId, Name = "hidden-guide", Content = "# Guide\nPrivate.", IntegrationId = Low, IsActive = true });
+        await db.SaveChangesAsync();
+        db.ChangeTracker.Clear();
+        var admin = Kit.NewUser("admin");
+
+        await NotFound(() => Integrations(db, admin).GetById(Low, default));
+        await Skills(db, admin).Import(new ImportSkillsRequest { Files = [new ImportSkillFile { Name = "hidden-guide", Content = "# Guide\nNew." }], Overwrite = true }, default);
+
+        Assert.DoesNotContain(Low, seen.Ids);
+        Assert.DoesNotContain(skillId, seen.Ids);
+    }
+
+    // ── nits: one rule for integration references (slug first, then name, case folded) ──
+
+    [Fact]
+    public async Task A_secret_reference_by_name_folds_case_and_two_visible_spellings_are_ambiguous()
+    {
+        await using var db = Kit.NewDb();
+        db.Integrations.Add(new IntegrationEntity
+        {
+            IntegrationId = Low, Name = "NetBox", Slug = "netbox", Type = "generic", BaseUrl = "https://a.example.test", AuthConfig = "{\"token\":\"tok_a\"}",
+            IsActive = true, Enabled = true,
+        });
+        await db.SaveChangesAsync();
+        var me = Kit.NewUser("admin");
+        var resolver = new nashira_backend.Services.Ai.Secrets.SecretResolver(db, Proxy<ISecretProtector>(), me, new Microsoft.AspNetCore.Http.HttpContextAccessor(),
+            Proxy<nashira_backend.Services.Auth.IJwtTokenService>(), Proxy<nashira_backend.Services.Trace.ITraceLogger>(),
+            NullLogger<nashira_backend.Services.Ai.Secrets.SecretResolver>.Instance);
+
+        Assert.Equal("tok_a", await resolver.ResolveAsync("integration", "netbox", "token", default));
+        // Another visible integration whose name differs only by case: ambiguous for every spelling.
+        db.Integrations.Add(new IntegrationEntity
+        {
+            IntegrationId = High, Name = "netbox", Slug = "netbox-2", Type = "generic", BaseUrl = "https://b.example.test", AuthConfig = "{\"token\":\"tok_b\"}",
+            IsActive = true, Enabled = true,
+        });
+        await db.SaveChangesAsync();
+        Assert.Null(await resolver.ResolveAsync("integration", "NetBox", "token", default));
+        Assert.Null(await resolver.ResolveAsync("integration", "netbox", "token", default));
     }
 }

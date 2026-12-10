@@ -346,7 +346,8 @@ public class McpServerController : ControllerBase
         // A hub server's tools go through the gate first, before anything reads a secret. Only read
         // tools can be called here: this endpoint has no exact-call approval, so a write or
         // destructive tool of a hub server is refused (until the hub's own try-a-tool exists).
-        var server = await _db.McpServers.AsNoTracking().FirstOrDefaultAsync(s => s.McpServerId == id && s.IsActive, ct);
+        // Its id, name and ownership columns only: the gate needs nothing else, and the call goes by id.
+        var server = await ConnectionVisibilityFilters.McpServerHeadAsync(_db, id, ct);
         if (server is not null && await gate.ResolveMcpAsync(server, req.Tool.Trim(), args, ct) is { } hubCall)
         {
             // Someone else's owner-only server is a missing one, before the role or anything else is

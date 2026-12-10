@@ -176,15 +176,19 @@ public class AiPromptSkillController : ControllerBase
                 // it would be the way around it.
                 await ValidateAndRecordAsync(name, file.Content, ct);
 
-                var existing = await _db.AiPromptSkills
-                    .FirstOrDefaultAsync(s => s.Name == name && s.IsActive, ct);
-                // Someone else's owner-only integration's skill is never changed from here, and its id is not
-                // shown (skill names are unique, so the name stays taken).
-                var hiddenExisting = existing?.IntegrationId is { } eid && await _db.IntegrationHiddenFromAsync(eid, _user, ct);
+                // Whose skill first (its id and integration only); the row, content included, is loaded only
+                // when it will be changed. Someone else's owner-only integration's skill is never changed from
+                // here, and its id is not shown (skill names are unique, so the name stays taken).
+                var holder = await _db.AiPromptSkills.AsNoTracking().Where(s => s.Name == name && s.IsActive)
+                    .Select(s => new { s.AiPromptSkillId, s.IntegrationId }).FirstOrDefaultAsync(ct);
+                var hiddenExisting = holder?.IntegrationId is { } eid && await _db.IntegrationHiddenFromAsync(eid, _user, ct);
+                var existing = holder is not null && !hiddenExisting && overwrite
+                    ? await _db.AiPromptSkills.FirstOrDefaultAsync(s => s.AiPromptSkillId == holder.AiPromptSkillId, ct)
+                    : null;
 
                 // Every skip is one body, whoever holds the name: no id, no hint about overwriting (which a
                 // hidden holder would never allow).
-                if (existing is not null && (hiddenExisting || !overwrite))
+                if (holder is not null && (hiddenExisting || !overwrite))
                 {
                     result.Status = "skipped";
                     result.Error = SkillNameExists;

@@ -32,9 +32,10 @@ public static class ConnectionVisibilityFilters
 
     /// <summary>
     /// The live MCP server with this exact name for this caller. Names are unique per audience, so someone
-    /// else's owner-only server may share a name with one the caller sees: a server the caller may see wins
-    /// (lowest id first); someone else's owner-only one only when no visible server has the name, so the gate
-    /// records the refusal and the call is answered as for a missing server. No caller sees no hub server.
+    /// else's owner-only server may share a name with one the caller sees: the server the caller may see wins;
+    /// two visible ones are ambiguous (none is returned, see <see cref="LookupMcpServerAsync"/>); someone else's
+    /// owner-only one (lowest id) only when no visible server has the name, so the gate records the refusal
+    /// and the call is answered as for a missing server. No caller sees no hub server.
     /// </summary>
     public static async Task<McpServer?> McpServerByNameAsync(Data.Db.AppDbContext db, ICurrentUser? user, string name, CancellationToken ct) =>
         (await LookupMcpServerAsync(db, user, name, ct)).Server;
@@ -50,12 +51,60 @@ public static class ConnectionVisibilityFilters
     /// </summary>
     public static async Task<McpLookup> LookupMcpServerAsync(Data.Db.AppDbContext db, ICurrentUser? user, string name, CancellationToken ct)
     {
-        var rows = await Microsoft.EntityFrameworkCore.EntityFrameworkQueryableExtensions.ToListAsync(
-            Microsoft.EntityFrameworkCore.EntityFrameworkQueryableExtensions.AsNoTracking(db.McpServers).Where(s => s.IsActive && s.Name == name), ct);
-        var visible = rows.Where(s => user is null ? s.Origin != ConnectionOrigin.Hub : !s.HiddenFrom(user)).ToList();
+        // Decided from the ownership columns: no server's configuration or credentials are read until one is
+        // the answer, and a hidden server's never are.
+        var heads = await Microsoft.EntityFrameworkCore.EntityFrameworkQueryableExtensions.ToListAsync(
+            db.McpServers.Where(s => s.IsActive && s.Name == name).Select(ServerHeadColumns), ct);
+        var visible = heads.Where(h => user is null ? h.Origin != ConnectionOrigin.Hub : !Hidden(h.Ownership, user)).ToList();
         if (visible.Count > 1) return new McpLookup(null, Ambiguous: true);
-        if (visible.Count == 1) return new McpLookup(visible[0], Ambiguous: false);
-        return new McpLookup(rows.OrderBy(s => s.McpServerId).FirstOrDefault(), Ambiguous: false);
+        if (visible.Count == 1)
+            return new McpLookup(await Microsoft.EntityFrameworkCore.EntityFrameworkQueryableExtensions.FirstOrDefaultAsync(
+                Microsoft.EntityFrameworkCore.EntityFrameworkQueryableExtensions.AsNoTracking(db.McpServers),
+                s => s.McpServerId == visible[0].McpServerId && s.IsActive, ct), Ambiguous: false);
+        // Hidden only: the row the gate refuses, built from its ownership columns alone.
+        return new McpLookup(heads.OrderBy(h => h.McpServerId).Select(ToServer).FirstOrDefault(), Ambiguous: false);
+    }
+
+    /// <summary>
+    /// A server's id, name and ownership columns as an unattached row (no configuration, no credentials):
+    /// enough for a visibility decision and for the gate, which looks at nothing else.
+    /// </summary>
+    public static async Task<McpServer?> McpServerHeadAsync(Data.Db.AppDbContext db, Guid id, CancellationToken ct)
+    {
+        var head = await Microsoft.EntityFrameworkCore.EntityFrameworkQueryableExtensions.FirstOrDefaultAsync(
+            db.McpServers.Where(s => s.McpServerId == id && s.IsActive).Select(ServerHeadColumns), ct);
+        return head is null ? null : ToServer(head);
+    }
+
+    private sealed record ServerHead(Guid McpServerId, string Name, Guid? OwnerUserId, string Visibility, string TrustState, string Origin, bool Enabled)
+    {
+        public Ownership Ownership => new(true, Origin, OwnerUserId, Visibility);
+    }
+
+    private static readonly System.Linq.Expressions.Expression<Func<McpServer, ServerHead>> ServerHeadColumns =
+        s => new ServerHead(s.McpServerId, s.Name, s.OwnerUserId, s.Visibility, s.TrustState, s.Origin, s.Enabled);
+
+    private static McpServer ToServer(ServerHead h) => new()
+    {
+        McpServerId = h.McpServerId, Name = h.Name, OwnerUserId = h.OwnerUserId, Visibility = h.Visibility,
+        TrustState = h.TrustState, Origin = h.Origin, Enabled = h.Enabled, IsActive = true,
+    };
+
+    /// <summary>
+    /// An integration's id, name, slug and ownership columns as an unattached row (no configuration, no
+    /// credentials): enough for a visibility decision and for the gate.
+    /// </summary>
+    public static IQueryable<IntegrationHead> IntegrationHeads(IQueryable<IntegrationEntity> q) =>
+        q.Select(i => new IntegrationHead(i.IntegrationId, i.Name, i.Slug, i.OwnerUserId, i.Visibility, i.TrustState, i.Origin, i.Enabled));
+
+    public sealed record IntegrationHead(Guid IntegrationId, string Name, string Slug, Guid? OwnerUserId, string Visibility,
+        string TrustState, string Origin, bool Enabled)
+    {
+        public IntegrationEntity ToIntegration() => new()
+        {
+            IntegrationId = IntegrationId, Name = Name, Slug = Slug, OwnerUserId = OwnerUserId, Visibility = Visibility,
+            TrustState = TrustState, Origin = Origin, Enabled = Enabled, IsActive = true,
+        };
     }
 
     /// <summary>The answer for an ambiguous reference: it names only what the caller gave.</summary>

@@ -82,7 +82,12 @@ public sealed class McpCallHandler : IToolHandler, IHubMcpHandler
             // renamed in between).
             // Two servers the caller may see with the name: refused as ambiguous, never guessed.
             var lookup = await Enforcement.ConnectionVisibilityFilters.LookupMcpServerAsync(_db, _user, serverName, ct);
-            if (lookup.Ambiguous) return Err(Enforcement.ConnectionVisibilityFilters.AmbiguousMcpServer(serverName));
+            if (lookup.Ambiguous)
+                return JsonSerializer.SerializeToElement(new
+                {
+                    error = Enforcement.ConnectionVisibilityFilters.AmbiguousMcpServer(serverName),
+                    error_code = Enforcement.ConnectionVisibilityFilters.AmbiguousCode,
+                });
             server = lookup.Server;
             if (server is null || server.Origin == Data.Models.ConnectionOrigin.Hub) return UnknownServer(serverName);
         }

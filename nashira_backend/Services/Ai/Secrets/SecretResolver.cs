@@ -311,15 +311,15 @@ public sealed partial class SecretResolver : ISecretResolver
         Guid id, string name, bool isGuid, string field, CancellationToken ct)
     {
         // Only an integration the caller may see: someone else's owner-only hub integration resolves to
-        // nothing, as one that does not exist, before its configuration is read. By name, the lowest id
-        // among the visible ones (names are unique per audience).
+        // nothing, as one that does not exist, before its configuration is read. By name (without regard to
+        // case, as the integration_action step reads it), exactly one visible integration; two are ambiguous.
         var q = _db.Integrations.AsNoTracking().Where(i => i.IsActive).VisibleTo(_user);
         Data.Models.Integration? row;
         if (isGuid) row = await q.FirstOrDefaultAsync(i => i.IntegrationId == id, ct);
         else
         {
             // Two visible integrations with the name: ambiguous, so nothing resolves (never a guess).
-            var named = await q.Where(i => i.Name == name).Take(2).ToListAsync(ct);
+            var named = await q.Where(i => i.Name.ToLower() == name.ToLower()).Take(2).ToListAsync(ct);
             if (named.Count > 1)
             {
                 _logger.LogWarning("secret.resolve.ambiguous source=integration name={Name}", name);

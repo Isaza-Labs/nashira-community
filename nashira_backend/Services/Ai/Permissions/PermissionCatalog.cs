@@ -65,19 +65,23 @@ public sealed class PermissionCatalog : IPermissionCatalog
             .ToList();
 
     public async Task<IReadOnlyList<PermissionResource>> ListAsync(CancellationToken ct) =>
-        (await ListAllAsync(ct)).Where(r => !r.Hidden).Select(r => r.Resource).ToList();
+        (await ListAllAsync(includeDeleted: false, ct)).Where(r => !r.Hidden).Select(r => r.Resource).ToList();
 
     public async Task<Func<string, bool>> HiddenTargetTestAsync(CancellationToken ct)
     {
-        var all = await ListAllAsync(ct);
+        // Deleted targets count too: a stored row on someone else's deleted owner-only connection (or a spec
+        // of one) names it as much as before the delete. A key is hidden only when it names nothing the
+        // caller can see, deleted or not.
+        var all = await ListAllAsync(includeDeleted: true, ct);
         var visible = all.Where(r => !r.Hidden).Select(r => r.Resource.Key).ToList();
         var hidden = all.Where(r => r.Hidden).Select(r => r.Resource.Key).ToList();
         // A key that also names a target the caller can see (names are unique per audience) is shown.
         return key => hidden.Any(h => SameTarget(h, key)) && !visible.Any(v => SameTarget(v, key));
     }
 
-    // Every target, each marked hidden when the caller may not see it.
-    private async Task<List<(PermissionResource Resource, bool Hidden)>> ListAllAsync(CancellationToken ct)
+    // Every live target (or every target, deleted ones included), each marked hidden when the caller may not
+    // see it.
+    private async Task<List<(PermissionResource Resource, bool Hidden)>> ListAllAsync(bool includeDeleted, CancellationToken ct)
     {
         var result = Domains().Select(d => (d, false)).ToList();
         var signedIn = _user.IsAuthenticated;
@@ -87,7 +91,7 @@ public sealed class PermissionCatalog : IPermissionCatalog
             && !(signedIn && (visibility == Data.Models.ConnectionVisibility.Shared || owner == callerId));
 
         var integrations = await _db.Integrations.AsNoTracking()
-            .Where(i => i.IsActive)
+            .Where(i => includeDeleted || i.IsActive)
             .OrderBy(i => i.Name)
             .Select(i => new { i.IntegrationId, i.Name, i.Slug, i.Type, i.Origin, i.Visibility, i.OwnerUserId })
             .ToListAsync(ct);
@@ -97,7 +101,7 @@ public sealed class PermissionCatalog : IPermissionCatalog
             HiddenRow(i.Origin, i.Visibility, i.OwnerUserId, signedIn, callerId))));
 
         var mcpServers = await _db.McpServers.AsNoTracking()
-            .Where(s => s.IsActive)
+            .Where(s => includeDeleted || s.IsActive)
             .OrderBy(s => s.Name)
             .Select(s => new { s.Name, s.ToolCount, s.Origin, s.Visibility, s.OwnerUserId })
             .ToListAsync(ct);
@@ -113,7 +117,7 @@ public sealed class PermissionCatalog : IPermissionCatalog
         var hiddenOwnerIds = hiddenOwners.Where(i => HiddenRow(i.Origin, i.Visibility, i.OwnerUserId, signedIn, callerId))
             .Select(i => i.IntegrationId).ToHashSet();
         var specs = await _db.AiApiSpecs.AsNoTracking()
-            .Where(s => s.IsActive)
+            .Where(s => includeDeleted || s.IsActive)
             .OrderBy(s => s.Api)
             .Select(s => new { s.Api, s.OperationCount, s.IntegrationId })
             .ToListAsync(ct);

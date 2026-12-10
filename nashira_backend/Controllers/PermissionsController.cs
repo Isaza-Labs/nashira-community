@@ -99,6 +99,19 @@ public class PermissionsController : ControllerBase
         var hidden = await _catalog.HiddenTargetTestAsync(ct);
         var before = Grants(existing.Where(p => !hidden(p.ToolDomain)));
 
+        // Every item is checked, against one snapshot of what the caller may grant on, before anything
+        // changes: one refused item (unknown, or a target the caller cannot see, which reads as unknown)
+        // leaves every row as it was.
+        var known = await _catalog.ListAsync(ct);
+        foreach (var item in request.Permissions)
+        {
+            if (item is null) throw new ValidationException("each entry of permissions must be an object with a tool_domain");
+            var candidate = (item.ToolDomain ?? string.Empty).Trim();
+            if (candidate.Length == 0 || !known.Any(r => PermissionCatalog.SameTarget(r.Key, candidate)))
+                throw new ValidationException(
+                    $"unknown permission target '{item.ToolDomain}' — see GET /api/permissions/domains");
+        }
+
         var now = DateTime.UtcNow;
         foreach (var item in request.Permissions)
         {
@@ -106,9 +119,6 @@ public class PermissionsController : ControllerBase
             // not "splunk" on the screen. Which row this is follows the guard's rule
             // (PermissionCatalog.SameTarget): an API is its exact name.
             var domain = (item.ToolDomain ?? string.Empty).Trim();
-            if (!await _catalog.ExistsAsync(domain, ct))
-                throw new ValidationException(
-                    $"unknown permission target '{item.ToolDomain}' — see GET /api/permissions/domains");
 
             // Every row that names the target (older rows may differ only by case): inherit removes them all;
             // a setting keeps the first and removes the rest, so no leftover row keeps deciding.

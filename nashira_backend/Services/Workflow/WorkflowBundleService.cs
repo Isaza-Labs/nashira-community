@@ -161,15 +161,22 @@ public sealed class WorkflowBundleService : IWorkflowBundleService
         // Name or slug: a node authored here names its integration, one that arrived in
         // a bundle carries the slug the exporter wrote (§4). Both have to find the row.
         // Only integrations the exporter may see: someone else's owner-only hub integration with the name or
-        // slug is not exported, as one that does not exist. Lowest id first (names are unique per audience).
+        // slug is not exported, as one that does not exist. A reference matches without regard to case, as
+        // the integration_action step resolves it.
+        var loweredNames = integrationNames.Select(n => n.ToLowerInvariant()).ToList();
         var integrations = await _db.Integrations.AsNoTracking()
-            .Where(i => i.IsActive && (integrationNames.Contains(i.Name) || integrationNames.Contains(i.Slug))).VisibleTo(_user)
+            .Where(i => i.IsActive && (loweredNames.Contains(i.Name.ToLower()) || loweredNames.Contains(i.Slug.ToLower()))).VisibleTo(_user)
             .OrderBy(i => i.IntegrationId)
             .ToListAsync(ct);
-        // A reference two visible integrations answer to is ambiguous: refused, never guessed.
+        // The step's rule for each reference: slug first, then name, among the visible integrations. Two at
+        // the same step are ambiguous: refused, never guessed.
         foreach (var reference in integrationNames)
-            if (integrations.Count(i => i.Name == reference || i.Slug == reference) > 1)
+        {
+            var bySlug = integrations.Count(i => string.Equals(i.Slug, reference, StringComparison.OrdinalIgnoreCase));
+            var byName = integrations.Count(i => string.Equals(i.Name, reference, StringComparison.OrdinalIgnoreCase));
+            if (bySlug > 1 || (bySlug == 0 && byName > 1))
                 throw new ValidationException(ConnectionVisibilityFilters.AmbiguousIntegration(reference), ConnectionVisibilityFilters.AmbiguousCode);
+        }
 
         var bundleIntegrations = new List<BundleIntegration>();
         foreach (var integration in integrations)
@@ -232,13 +239,11 @@ public sealed class WorkflowBundleService : IWorkflowBundleService
         var repositoryNamesById = repositories.ToDictionary(r => r.Id, r => r.Name);
         // Whatever a node currently calls an integration → its slug, the canonical value.
         var integrationSlugs = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-        foreach (var i in integrations)
-        {
-            if (string.IsNullOrWhiteSpace(i.Slug)) continue;
-            // The lowest id keeps a name or slug two visible integrations share.
-            integrationSlugs.TryAdd(i.Name, i.Slug);
-            integrationSlugs.TryAdd(i.Slug, i.Slug);
-        }
+        // In the step's order: a reference that is some integration's slug means that integration, even when
+        // another one has it as its name; otherwise the name. (Two visible matches at the same step were
+        // refused above, so each key has one answer.)
+        foreach (var i in integrations.Where(i => !string.IsNullOrWhiteSpace(i.Slug))) integrationSlugs.TryAdd(i.Slug, i.Slug);
+        foreach (var i in integrations.Where(i => !string.IsNullOrWhiteSpace(i.Slug))) integrationSlugs.TryAdd(i.Name, i.Slug);
         rootNodes = NodeReferences.WithPortableKeys(rootNodes, credentialNamesById, repositoryNamesById, integrationSlugs);
         foreach (var sub in subWorkflows)
             sub.Nodes = NodeReferences.WithPortableKeys(
@@ -1007,7 +1012,7 @@ public sealed class WorkflowBundleService : IWorkflowBundleService
         var live = _db.Integrations.AsNoTracking().Where(i => i.IsActive).VisibleTo(_user);
         if (!string.IsNullOrWhiteSpace(slug))
         {
-            var bySlug = await live.Where(i => i.Slug == slug).Take(2).ToListAsync(ct);
+            var bySlug = await live.Where(i => i.Slug.ToLower() == slug.ToLower()).Take(2).ToListAsync(ct);
             if (bySlug.Count > 1)
                 throw new ValidationException(ConnectionVisibilityFilters.AmbiguousIntegration(slug), ConnectionVisibilityFilters.AmbiguousCode);
             if (bySlug.Count == 1) return bySlug[0];
@@ -1025,7 +1030,7 @@ public sealed class WorkflowBundleService : IWorkflowBundleService
     // ambiguous (refused, as the resolver will not pick one either).
     private async Task<bool> VisibleIntegrationNamedAsync(string name, CancellationToken ct)
     {
-        var count = await _db.Integrations.AsNoTracking().Where(i => i.IsActive && i.Name == name).VisibleTo(_user).CountAsync(ct);
+        var count = await _db.Integrations.AsNoTracking().Where(i => i.IsActive && i.Name.ToLower() == name.ToLower()).VisibleTo(_user).CountAsync(ct);
         if (count > 1)
             throw new ValidationException(ConnectionVisibilityFilters.AmbiguousIntegration(name), ConnectionVisibilityFilters.AmbiguousCode);
         return count == 1;

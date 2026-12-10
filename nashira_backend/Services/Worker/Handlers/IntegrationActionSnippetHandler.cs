@@ -311,28 +311,28 @@ public sealed class IntegrationActionSnippetHandler : ISnippetHandler
 
     // Slug first, then exact name — both case-insensitively, because neither is
     // case-significant to an author writing `"integration": "NetBox"`.
-    // The slug first, then the name (both without regard to case, as before). Among the matches the ones
-    // the caller may see win, by slug, then name, then id (ordinal); someone else's owner-only hub
-    // integration is the answer only when nothing visible matches, so the gate records the refusal and the
-    // step answers as for a missing one. It never shadows an integration the caller can see.
     // Slug first, then name. Only integrations the caller may see count: two at the same step are
     // ambiguous, never guessed; one is the answer. With none, someone else's owner-only integration (lowest
     // id) is returned so the gate records its refusal and the step answers as for a missing one; it never
     // makes a reference ambiguous.
     private async Task<(Data.Models.Integration? Integration, bool Ambiguous)> ResolveIntegrationAsync(string reference, CancellationToken ct)
     {
+        // Decided from the ownership columns: no integration's configuration or credentials are read until
+        // one is the answer, and a hidden integration's never are.
         var lowered = reference.ToLowerInvariant();
-        var bySlug = await _db.Integrations.AsNoTracking().Where(i => i.IsActive && i.Slug.ToLower() == lowered).ToListAsync(ct);
-        var byName = await _db.Integrations.AsNoTracking().Where(i => i.IsActive && i.Name.ToLower() == lowered).ToListAsync(ct);
+        var bySlug = await ConnectionVisibilityFilters.IntegrationHeads(_db.Integrations.Where(i => i.IsActive && i.Slug.ToLower() == lowered)).ToListAsync(ct);
+        var byName = await ConnectionVisibilityFilters.IntegrationHeads(_db.Integrations.Where(i => i.IsActive && i.Name.ToLower() == lowered)).ToListAsync(ct);
         foreach (var matches in new[] { bySlug, byName })
         {
-            var visible = new List<Data.Models.Integration>();
+            var visible = new List<ConnectionVisibilityFilters.IntegrationHead>();
             foreach (var row in matches)
-                if (!await HiddenAsync(row, ct)) visible.Add(row);
+                if (!await HiddenAsync(row.ToIntegration(), ct)) visible.Add(row);
             if (visible.Count > 1) return (null, true);
-            if (visible.Count == 1) return (visible[0], false);
+            if (visible.Count == 1)
+                return (await _db.Integrations.AsNoTracking().FirstOrDefaultAsync(i => i.IntegrationId == visible[0].IntegrationId && i.IsActive, ct), false);
         }
-        return (bySlug.Concat(byName).OrderBy(i => i.IntegrationId).FirstOrDefault(), false);
+        // Hidden only: the row the gate refuses, built from its ownership columns alone.
+        return (bySlug.Concat(byName).OrderBy(i => i.IntegrationId).Select(h => h.ToIntegration()).FirstOrDefault(), false);
     }
 
     // Asked of the gate, which knows the caller (no gate: tests where no hub connection exists).
