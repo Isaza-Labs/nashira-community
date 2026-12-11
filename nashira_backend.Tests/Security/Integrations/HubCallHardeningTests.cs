@@ -1251,6 +1251,7 @@ public class HubCallHardeningTests
             inner.ResolveOperationAsync(operationId, source, args, ct);
         public Task<GateResult> EvaluateAsync(HubToolCall call, string surface, CancellationToken ct) => inner.EvaluateAsync(call, surface, ct);
         public Task<bool> IsHiddenAsync(HubToolCall call, CancellationToken ct) => inner.IsHiddenAsync(call, ct);
+        public IQueryable<IntegrationEntity> VisibleIntegrations(IQueryable<IntegrationEntity> integrations) => inner.VisibleIntegrations(integrations);
         public Task<ScreenedResult> ScreenResultAsync(HubToolCall call, JsonElement result, CancellationToken ct) =>
             inner.ScreenResultAsync(call, result, ct);
         public Task RecordRefusalAsync(HubToolCall call, string surface, string code, CancellationToken ct) =>

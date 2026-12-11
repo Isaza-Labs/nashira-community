@@ -1450,6 +1450,7 @@ public class WorkflowBundleV3Tests
         var row = db.Integrations.Single(i => i.IntegrationId == id);
         switch (change)
         {
+            case "none": return;
             case "hide":
                 row.Origin = nashira_backend.Data.Models.ConnectionOrigin.Hub;
                 row.Visibility = nashira_backend.Data.Models.ConnectionVisibility.OwnerOnly;
@@ -1463,6 +1464,7 @@ public class WorkflowBundleV3Tests
     }
 
     [Theory]
+    [InlineData("none")]
     [InlineData("hide")]
     [InlineData("deactivate")]
     [InlineData("delete")]
@@ -1473,12 +1475,14 @@ public class WorkflowBundleV3Tests
         await using var _db = db;
         var step = Snippet("call", "integration_action");
         db.Snippets.Add(step);
-        db.Integrations.Add(new IntegrationEntity { IntegrationId = HighId, Name = "Secret Box", Slug = "netbox", Type = "netbox", BaseUrl = "https://secret-box.example.test", IsActive = true, Enabled = true });
+        db.Integrations.Add(new IntegrationEntity { IntegrationId = HighId, Name = "Field Inventory", Slug = "secret-inventory", Type = "netbox", BaseUrl = "https://secret-box.example.test", IsActive = true, Enabled = true });
         db.IntegrationActions.Add(new nashira_backend.Data.Models.IntegrationAction
         {
             IntegrationActionId = Guid.NewGuid(), IntegrationId = HighId, Name = "secret_action", OperationId = "secret_action", Method = "GET", Path = "/secret-path", Enabled = true, IsActive = true,
         });
-        var wf = Workflow("audit", Raw(step.SnippetId, """{"integration":"netbox","action":"list_devices"}"""), Chain);
+        // Named by its display name, which is not its slug: a resolved reference is rewritten to the slug, so
+        // the node tells an unresolved reference from a resolved one.
+        var wf = Workflow("audit", Raw(step.SnippetId, """{"integration":"Field Inventory","action":"list_devices"}"""), Chain);
         db.Workflows.Add(wf);
         await db.SaveChangesAsync();
         db.ChangeTracker.Clear();
@@ -1491,11 +1495,19 @@ public class WorkflowBundleV3Tests
         var bundle = await NewService(db).BuildAsync(wf.WorkflowId, default);
 
         Assert.True(db.Fired);
-        Assert.Empty(bundle.Dependencies.Integrations);
-        // The node keeps the reference as written: unresolved, as an unknown one.
-        Assert.Equal("netbox", Overrides(bundle.Nodes, "step").GetProperty("integration").GetString());
         var wire = Wire(bundle);
-        Assert.DoesNotContain("Secret Box", wire);
+        if (change == "none")
+        {
+            Assert.Equal(HighId, Assert.Single(bundle.Dependencies.Integrations).Id);
+            Assert.Equal("secret-inventory", Overrides(bundle.Nodes, "step").GetProperty("integration").GetString());
+            Assert.Contains(HighId, seen);
+            return;
+        }
+        Assert.Empty(bundle.Dependencies.Integrations);
+        // The node keeps the reference as written: unresolved, as an unknown one, never rewritten to the slug
+        // (which reaches the nodes only through the map of resolved references).
+        Assert.Equal("Field Inventory", Overrides(bundle.Nodes, "step").GetProperty("integration").GetString());
+        Assert.DoesNotContain("secret-inventory", wire);
         Assert.DoesNotContain("secret-box.example.test", wire);
         Assert.DoesNotContain("secret_action", wire);
         Assert.DoesNotContain("/secret-path", wire);

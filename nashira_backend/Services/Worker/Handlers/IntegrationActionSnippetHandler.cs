@@ -339,7 +339,17 @@ public sealed class IntegrationActionSnippetHandler : ISnippetHandler
                 if (!await HiddenAsync(row.ToIntegration(), ct)) visible.Add(row);
             if (visible.Count > 1) return (null, true);
             if (visible.Count == 1)
-                return (await _db.Integrations.AsNoTracking().FirstOrDefaultAsync(i => i.IntegrationId == visible[0].IntegrationId && i.IsActive, ct), false);
+            {
+                // Loaded only if it is live and the caller may see it at the moment it is read: the query that loads
+                // it carries the caller's visibility filter (the gate's, for the caller the gate judges), not a
+                // comparison with the head, which the gate's own fresh read may already have disagreed with. A row
+                // deactivated, deleted or hidden from the caller by then is not loaded, and the reference is answered
+                // as an unknown one. (No gate: tests where no hub connection exists, as before.)
+                var id = visible[0].IntegrationId;
+                var query = _db.Integrations.AsNoTracking().Where(i => i.IntegrationId == id && i.IsActive);
+                if (_gate is not null) query = _gate.VisibleIntegrations(query);
+                return (await query.FirstOrDefaultAsync(ct), false);
+            }
         }
         // Hidden only: the row the gate refuses, built from its ownership columns alone.
         return (bySlug.Concat(byName).OrderBy(i => i.IntegrationId).Select(h => h.ToIntegration()).FirstOrDefault(), false);

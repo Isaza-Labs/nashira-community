@@ -1611,4 +1611,238 @@ public class HiddenAdminRoutesTests
         Assert.Empty(transport.Calls);
         Assert.DoesNotContain(Low, seen);
     }
+
+    // ── the step's integration changes between its head and its full read ──
+
+    private static void ChangeIntegration(Func<AppDbContext> other, Guid id, string change)
+    {
+        using var db = other();
+        var row = db.Integrations.Single(i => i.IntegrationId == id);
+        switch (change)
+        {
+            case "none": return;
+            case "hide":
+                row.Origin = ConnectionOrigin.Hub;
+                row.Visibility = ConnectionVisibility.OwnerOnly;
+                row.OwnerUserId = Guid.NewGuid();
+                break;
+            case "deactivate": row.IsActive = false; break;
+            case "delete": db.Integrations.Remove(row); break;
+            default: throw new ArgumentOutOfRangeException(nameof(change));
+        }
+        db.SaveChanges();
+    }
+
+    [Theory]
+    [InlineData(ConnectionOrigin.Hub, "none")]
+    [InlineData(ConnectionOrigin.Hub, "hide")]
+    [InlineData(ConnectionOrigin.Hub, "deactivate")]
+    [InlineData(ConnectionOrigin.Hub, "delete")]
+    [InlineData(ConnectionOrigin.Legacy, "none")]
+    [InlineData(ConnectionOrigin.Legacy, "hide")]
+    [InlineData(ConnectionOrigin.Legacy, "deactivate")]
+    [InlineData(ConnectionOrigin.Legacy, "delete")]
+    public async Task A_step_integration_that_changes_after_its_visibility_is_decided_is_answered_as_an_unknown_one(string origin, string change)
+    {
+        var seen = MaterializedIds.Record();
+        var (db, other) = SetWatchDb.Create();
+        await using var _db = db;
+        var row = Integration(Low, "Billing", "billing", hidden: false);
+        row.Origin = origin;
+        if (origin == ConnectionOrigin.Hub) row.OwnerUserId = Guid.NewGuid();
+        db.Integrations.Add(row);
+        db.IntegrationActions.Add(new IntegrationAction { IntegrationActionId = Guid.NewGuid(), IntegrationId = Low, Name = "get", Method = "GET", Path = "/g", Enabled = true, IsActive = true });
+        await db.SaveChangesAsync();
+        db.ChangeTracker.Clear();
+        var me = Kit.NewUser("operator");
+        var gate = Gate(db, me, []);
+        var unknown = await StepHandler(db, gate).ExecuteAsync(Step("integration_action", new { integration = "Nowhere", action = "get" }), default);
+        seen.Clear();
+        // The heads are the first opening of Integrations; for a hub row the gate's visibility check reads it
+        // again (the second); the full read is the next one.
+        db.Watch = typeof(IntegrationEntity);
+        db.At = db.Opened<IntegrationEntity>() + (origin == ConnectionOrigin.Hub ? 3 : 2);
+        db.Then = () => ChangeIntegration(other, Low, change);
+
+        var step = await StepHandler(db, gate).ExecuteAsync(Step("integration_action", new { integration = "Billing", action = "get" }), default);
+
+        Assert.True(db.Fired);
+        var recorded = await db.AuditEvents.CountAsync(a => a.EntityType == HybridAuditEvents.Tool.EntityType && a.EntityId == Low);
+        if (change == "none")
+        {
+            Assert.NotEqual("not_found", step.ErrorCode);
+            Assert.Contains(Low, seen);
+            return;
+        }
+        Assert.Equal("not_found", unknown.ErrorCode);
+        Assert.Equal(unknown.ErrorCode, step.ErrorCode);
+        Assert.Equal(unknown.Error.Replace("Nowhere", "Billing"), step.Error);
+        Assert.Equal(unknown.Retryable, step.Retryable);
+        Assert.DoesNotContain(Low, seen);
+        // Decided by the full read, after the visibility check: as for an unknown reference, nothing was
+        // evaluated or recorded for it.
+        Assert.Equal(0, recorded);
+    }
+
+    // One ownership column at a time: each change alone hides the row from the caller after its head was read.
+    [Theory]
+    [InlineData("visibility")]
+    [InlineData("owner")]
+    [InlineData("origin")]
+    public async Task A_step_integration_hidden_by_one_ownership_column_after_its_head_is_read_is_answered_as_an_unknown_one(string column)
+    {
+        var seen = MaterializedIds.Record();
+        var (db, other) = SetWatchDb.Create();
+        await using var _db = db;
+        var me = Kit.NewUser("operator");
+        var row = Integration(Low, "Billing", "billing", hidden: false);
+        (row.Origin, row.Visibility, row.OwnerUserId) = column switch
+        {
+            "visibility" => (ConnectionOrigin.Hub, ConnectionVisibility.Shared, Guid.NewGuid()),
+            "owner" => (ConnectionOrigin.Hub, ConnectionVisibility.OwnerOnly, me.UserId),
+            "origin" => (ConnectionOrigin.Legacy, ConnectionVisibility.OwnerOnly, Guid.NewGuid()),
+            _ => throw new ArgumentOutOfRangeException(nameof(column)),
+        };
+        db.Integrations.Add(row);
+        db.IntegrationActions.Add(new IntegrationAction { IntegrationActionId = Guid.NewGuid(), IntegrationId = Low, Name = "get", Method = "GET", Path = "/g", Enabled = true, IsActive = true });
+        await db.SaveChangesAsync();
+        db.ChangeTracker.Clear();
+        var gate = Gate(db, me, []);
+        var unknown = await StepHandler(db, gate).ExecuteAsync(Step("integration_action", new { integration = "Nowhere", action = "get" }), default);
+        seen.Clear();
+        db.Watch = typeof(IntegrationEntity);
+        db.At = db.Opened<IntegrationEntity>() + (column == "origin" ? 2 : 3);
+        db.Then = () =>
+        {
+            using var side = other();
+            var changed = side.Integrations.Single(i => i.IntegrationId == Low);
+            switch (column)
+            {
+                case "visibility": changed.Visibility = ConnectionVisibility.OwnerOnly; break;
+                case "owner": changed.OwnerUserId = Guid.NewGuid(); break;
+                case "origin": changed.Origin = ConnectionOrigin.Hub; break;
+            }
+            side.SaveChanges();
+        };
+
+        var step = await StepHandler(db, gate).ExecuteAsync(Step("integration_action", new { integration = "Billing", action = "get" }), default);
+
+        Assert.True(db.Fired);
+        Assert.Equal("not_found", step.ErrorCode);
+        Assert.Equal(unknown.Error.Replace("Nowhere", "Billing"), step.Error);
+        Assert.Equal(unknown.Retryable, step.Retryable);
+        Assert.DoesNotContain(Low, seen);
+        Assert.Equal(0, await db.AuditEvents.CountAsync(a => a.EntityType == HybridAuditEvents.Tool.EntityType && a.EntityId == Low));
+    }
+
+    // ── the full read decides by the caller's visibility at that moment, not by an earlier head ──
+
+    // A hub integration someone else owns (owner-only) is made shared just before the gate's visibility read,
+    // then put back just before the full read: the gate saw it visible, the head and the row at the full read
+    // agree column for column, and still it is hidden at the moment it is read. Answered as an unknown reference.
+    [Fact]
+    public async Task A_step_integration_hidden_again_before_its_full_read_is_answered_as_an_unknown_one()
+    {
+        var seen = MaterializedIds.Record();
+        var (db, other) = SetWatchDb.Create();
+        await using var _db = db;
+        var owner = Guid.NewGuid();
+        db.Integrations.Add(Integration(Low, "Billing", "billing", hidden: true));
+        db.IntegrationActions.Add(new IntegrationAction { IntegrationActionId = Guid.NewGuid(), IntegrationId = Low, Name = "get", Method = "GET", Path = "/g", Enabled = true, IsActive = true });
+        await db.SaveChangesAsync();
+        db.ChangeTracker.Clear();
+        await SetOwnership(other, Low, ConnectionOrigin.Hub, ConnectionVisibility.OwnerOnly, owner);
+        var me = Kit.NewUser("operator");
+        var gate = Gate(db, me, []);
+        var unknown = await StepHandler(db, gate).ExecuteAsync(Step("integration_action", new { integration = "Nowhere", action = "get" }), default);
+        var http = new RedirectRefusalMappingTests.RedirectingFactory();
+        seen.Clear();
+        // Openings of Integrations: the heads (1), the gate's visibility read (2), the full read (3).
+        db.Watch = typeof(IntegrationEntity);
+        var at = db.Opened<IntegrationEntity>();
+        db.AlsoAt[at + 2] = () => SetOwnership(other, Low, ConnectionOrigin.Hub, ConnectionVisibility.Shared, owner).GetAwaiter().GetResult();
+        db.AlsoAt[at + 3] = () => SetOwnership(other, Low, ConnectionOrigin.Hub, ConnectionVisibility.OwnerOnly, owner).GetAwaiter().GetResult();
+
+        var step = await new IntegrationActionSnippetHandler(db, new RedirectRefusalMappingTests.NoAuth(), new RedirectRefusalMappingTests.PassthroughSecrets(),
+                new RedirectRefusalMappingTests.AllowAllGuard(), http, NullLogger<IntegrationActionSnippetHandler>.Instance, gate)
+            .ExecuteAsync(Step("integration_action", new { integration = "Billing", action = "get" }), default);
+
+        Assert.Equal(2, db.AlsoFired);
+        Assert.Equal("not_found", unknown.ErrorCode);
+        Assert.Equal(unknown.ErrorCode, step.ErrorCode);
+        Assert.Equal(unknown.Error.Replace("Nowhere", "Billing"), step.Error);
+        Assert.Equal(unknown.Retryable, step.Retryable);
+        Assert.DoesNotContain(Low, seen);
+        Assert.Equal(0, await db.AuditEvents.CountAsync(a => a.EntityType == HybridAuditEvents.Tool.EntityType && a.EntityId == Low));
+        Assert.Equal(0, http.Requests);
+    }
+
+    private static async Task SetOwnership(Func<AppDbContext> other, Guid id, string origin, string visibility, Guid? owner)
+    {
+        await using var db = other();
+        var row = await db.Integrations.SingleAsync(i => i.IntegrationId == id);
+        (row.Origin, row.Visibility, row.OwnerUserId) = (origin, visibility, owner);
+        await db.SaveChangesAsync();
+    }
+
+    // Ownership changes between the heads and the full read, and the row is still visible to the caller when it is
+    // read: it is loaded and the step runs it (a granted read, so it reaches the upstream). A legacy row with
+    // owner-only columns is seen by everyone, as before.
+    [Theory]
+    [InlineData("shared-before-the-gate")]
+    [InlineData("mine-before-the-gate")]
+    [InlineData("mine-before-the-full-read")]
+    [InlineData("legacy-private-unchanged")]
+    public async Task A_step_integration_still_visible_at_its_full_read_is_loaded_and_run(string change)
+    {
+        var seen = MaterializedIds.Record();
+        var (db, other) = SetWatchDb.Create();
+        await using var _db = db;
+        var owner = Kit.NewUser("operator");
+        var me = Kit.NewUser("operator");
+        var legacy = change.StartsWith("legacy", StringComparison.Ordinal);
+        var row = Integration(Low, "Billing", "billing", hidden: false);
+        row.Origin = legacy ? ConnectionOrigin.Legacy : ConnectionOrigin.Hub;
+        row.OwnerUserId = owner.UserId;
+        db.Integrations.Add(row);
+        db.IntegrationActions.Add(new IntegrationAction { IntegrationActionId = Guid.NewGuid(), IntegrationId = Low, Name = "get", Method = "GET", Path = "/g", Enabled = true, IsActive = true });
+        await db.SaveChangesAsync();
+        if (!legacy)
+        {
+            // Pinned exactly as the gate pins an API connection's actions (so it finds the manifest current), and
+            // granted to the caller while shared, as the owner would.
+            await ToolManifests.StageAsync(db, ConnectionKind.Api, Low,
+                [new ToolManifestInput(ToolCallGate.ActionTool("get"), null, JsonSerializer.Serialize(new { method = "GET", path = "/g" }), null,
+                    TierHeuristic.ForApiOperation("GET", "get"))], DateTime.UtcNow, default);
+            await db.SaveChangesAsync();
+            await new ToolGrantService(db, owner, Kit.Audit(db, owner)).SetGrantAsync(Low, "action:get", me.UserId, true, default);
+        }
+        db.ChangeTracker.Clear();
+        // Where it starts: someone else's owner-only row, except for the change made at the full read.
+        if (change != "mine-before-the-full-read")
+            await SetOwnership(other, Low, row.Origin, ConnectionVisibility.OwnerOnly, owner.UserId);
+        var gate = Gate(db, me, []);
+        var http = new RedirectRefusalMappingTests.RedirectingFactory();
+        seen.Clear();
+        db.Watch = typeof(IntegrationEntity);
+        var at = db.Opened<IntegrationEntity>();
+        Action? change2 = change switch
+        {
+            "shared-before-the-gate" => () => SetOwnership(other, Low, ConnectionOrigin.Hub, ConnectionVisibility.Shared, owner.UserId).GetAwaiter().GetResult(),
+            "mine-before-the-gate" => () => SetOwnership(other, Low, ConnectionOrigin.Hub, ConnectionVisibility.OwnerOnly, me.UserId).GetAwaiter().GetResult(),
+            _ => null,
+        };
+        if (change2 is not null) db.AlsoAt[at + 2] = change2;
+        if (change == "mine-before-the-full-read")
+            db.AlsoAt[at + 3] = () => SetOwnership(other, Low, ConnectionOrigin.Hub, ConnectionVisibility.OwnerOnly, me.UserId).GetAwaiter().GetResult();
+
+        var step = await new IntegrationActionSnippetHandler(db, new RedirectRefusalMappingTests.NoAuth(), new RedirectRefusalMappingTests.PassthroughSecrets(),
+                new RedirectRefusalMappingTests.AllowAllGuard(), http, NullLogger<IntegrationActionSnippetHandler>.Instance, gate)
+            .ExecuteAsync(Step("integration_action", new { integration = "Billing", action = "get" }), default);
+
+        Assert.Equal(legacy ? 0 : 1, db.AlsoFired);
+        Assert.Contains(Low, seen);
+        Assert.NotEqual("not_found", step.ErrorCode);
+        Assert.Equal(1, http.Requests);
+    }
 }

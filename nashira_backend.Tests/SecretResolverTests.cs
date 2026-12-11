@@ -29,7 +29,11 @@ public class SecretResolverTests
         db = new AppDbContext(new DbContextOptionsBuilder<AppDbContext>()
             .UseInMemoryDatabase($"secret-resolver-{Guid.NewGuid()}")
             .Options);
+        return Build(db);
+    }
 
+    private static SecretResolver Build(AppDbContext db)
+    {
         return new SecretResolver(
             db, new PassthroughProtector(), new AdminUser(),
             new HttpContextAccessor(),
@@ -350,6 +354,63 @@ public class SecretResolverTests
 
         Assert.Null(await resolver.ResolveAsync("integration", "Dup Box", "token", default));
         Assert.Equal("tok_a", await resolver.ResolveAsync("integration", firstId.ToString(), "token", default));
+    }
+
+    // Matched by name from the visible integrations' heads, then read in full: a row hidden from the caller,
+    // deactivated or deleted in between resolves nothing, as an unknown name, and is never read.
+    [Theory]
+    [InlineData("none")]
+    [InlineData("hide")]
+    [InlineData("deactivate")]
+    [InlineData("delete")]
+    public async Task An_integration_that_changes_after_its_name_is_matched_resolves_no_secret(string change)
+    {
+        var seen = Security.Integrations.MaterializedIds.Record();
+        var (db, other) = Security.Integrations.SetWatchDb.Create();
+        await using var _db = db;
+        var id = Guid.NewGuid();
+        db.Integrations.Add(new Integration
+        {
+            IntegrationId = id, Name = "Watch Box", Slug = "watch-box", Type = "generic", BaseUrl = "https://watch.example",
+            AuthConfig = """{"token":"watch_tok"}""", IsActive = true, Origin = ConnectionOrigin.Hub, OwnerUserId = Guid.NewGuid(),
+            Visibility = ConnectionVisibility.Shared,
+        });
+        await db.SaveChangesAsync();
+        db.ChangeTracker.Clear();
+        var resolver = Build(db);
+        var unknown = await resolver.ResolveAsync("integration", "Nowhere Box", "token", default);
+        seen.Clear();
+        // Two queries from one query object (one opening of the set): the heads, then the row matched by name.
+        // The change is made as the second one starts.
+        db.AtQuery = db.Queries + 2;
+        db.ThenQuery = () =>
+        {
+            using var side = other();
+            var row = side.Integrations.Single(i => i.IntegrationId == id);
+            switch (change)
+            {
+                case "none": return;
+                case "hide": row.Visibility = ConnectionVisibility.OwnerOnly; row.OwnerUserId = Guid.NewGuid(); break;
+                case "deactivate": row.IsActive = false; break;
+                case "delete": side.Integrations.Remove(row); break;
+                default: throw new ArgumentOutOfRangeException(nameof(change));
+            }
+            side.SaveChanges();
+        };
+
+        var resolved = await resolver.ResolveAsync("integration", "Watch Box", "token", default);
+
+        Assert.True(db.Fired);
+        Assert.Equal(db.AtQuery, db.Queries);
+        if (change == "none")
+        {
+            Assert.Equal("watch_tok", resolved);
+            Assert.Contains(id, seen);
+            return;
+        }
+        Assert.Null(unknown);
+        Assert.Equal(unknown, resolved);
+        Assert.DoesNotContain(id, seen);
     }
 
     private sealed class AdminUser : ICurrentUser

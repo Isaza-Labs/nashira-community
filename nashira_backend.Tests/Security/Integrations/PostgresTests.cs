@@ -857,6 +857,78 @@ public sealed class PostgresTests(PostgresDatabase pg) : IClassFixture<PostgresD
             await db.SaveChangesAsync();
         }
     }
+
+    // ── the integration_action step's full read, on the real provider ─────
+
+    private sealed class NoDeny : Services.Ai.Permissions.IToolResourceGuard
+    {
+        public Task<string?> DenyReasonAsync(string toolName, System.Text.Json.JsonElement args, CancellationToken ct) => Task.FromResult<string?>(null);
+    }
+
+    // The step loads its integration through the caller's visibility filter (the gate's): on Postgres the filter
+    // translates, with an owner and without one, and keeps exactly what the caller may see (a legacy row whatever
+    // its columns, a shared hub row, the caller's own owner-only row; not someone else's owner-only row); the step
+    // loads a legacy row with no owner and the caller's own hub row.
+    [PostgresFact]
+    public async Task The_step_loads_its_integration_through_the_callers_visibility_filter()
+    {
+        var tag = Guid.NewGuid().ToString("N")[..8];
+        var me = Kit.NewUser("operator");
+        Data.Models.Integration Row(string name, string origin, string visibility, Guid? owner) => new()
+        {
+            IntegrationId = Guid.NewGuid(), Name = name + " " + tag, Slug = name.ToLowerInvariant() + "-" + tag, Type = "generic",
+            BaseUrl = "https://x.example.test", IsActive = true, Enabled = true, Origin = origin, OwnerUserId = owner,
+            Visibility = visibility, CreatedAt = DateTime.UtcNow, UpdatedAt = DateTime.UtcNow,
+        };
+        var legacy = Row("Legacy", ConnectionOrigin.Legacy, ConnectionVisibility.Shared, null);
+        var legacyPrivate = Row("LegacyPrivate", ConnectionOrigin.Legacy, ConnectionVisibility.OwnerOnly, Guid.NewGuid());
+        var shared = Row("Shared", ConnectionOrigin.Hub, ConnectionVisibility.Shared, Guid.NewGuid());
+        var mine = Row("Mine", ConnectionOrigin.Hub, ConnectionVisibility.OwnerOnly, me.UserId);
+        var theirs = Row("Theirs", ConnectionOrigin.Hub, ConnectionVisibility.OwnerOnly, Guid.NewGuid());
+        ToolCallGate Gate(AppDbContext db) => new(db, me, new Services.Ai.Permissions.PermissionClassifier(
+                Microsoft.Extensions.Logging.Abstractions.NullLogger<Services.Ai.Permissions.PermissionClassifier>.Instance),
+            new NoDeny(), Kit.Audit(db, me), new RedirectRefusalMappingTests.OneOperationIndex(),
+            Microsoft.Extensions.Logging.Abstractions.NullLogger<ToolCallGate>.Instance);
+        try
+        {
+            await using (var db = pg.NewContext())
+            {
+                db.Integrations.AddRange(legacy, legacyPrivate, shared, mine, theirs);
+                await db.SaveChangesAsync();
+            }
+            await using (var db = pg.NewContext())
+            {
+                var seen = await Gate(db).VisibleIntegrations(db.Integrations.AsNoTracking().Where(i => i.Name.EndsWith(" " + tag)))
+                    .Select(i => i.IntegrationId).ToListAsync();
+                Assert.Equal(new[] { legacy, legacyPrivate, shared, mine }.Select(i => i.IntegrationId).OrderBy(i => i),
+                    seen.OrderBy(i => i));
+            }
+            async Task<Services.Worker.SnippetResult> Step(Data.Models.Integration row)
+            {
+                await using var db = pg.NewContext();
+                return await new Services.Worker.Handlers.IntegrationActionSnippetHandler(db, new RedirectRefusalMappingTests.NoAuth(),
+                        new RedirectRefusalMappingTests.PassthroughSecrets(), new RedirectRefusalMappingTests.AllowAllGuard(),
+                        new RedirectRefusalMappingTests.RedirectingFactory(), Microsoft.Extensions.Logging.Abstractions.NullLogger<Services.Worker.Handlers.IntegrationActionSnippetHandler>.Instance,
+                        Gate(db))
+                    .ExecuteAsync(new Services.Worker.SnippetRequest
+                    {
+                        NodeId = "s", WorkflowId = Guid.NewGuid(), SnippetId = Guid.NewGuid(), SnippetType = "integration_action", TimeoutSeconds = 10,
+                        Input = System.Text.Json.JsonSerializer.SerializeToElement(new { integration = row.Slug, action = "nope" }),
+                    }, default);
+            }
+            // Loaded: a legacy row goes on to its actions; the caller's own hub row goes on to the gate, which
+            // refuses an action outside the manifest as for any usable connection (not as a missing one).
+            Assert.Contains("has no active action 'nope'", (await Step(legacy)).Error);
+            Assert.NotEqual("not_found", (await Step(mine)).ErrorCode);
+            Assert.Equal("not_found", (await Step(theirs)).ErrorCode);
+        }
+        finally
+        {
+            await using var db = pg.NewContext();
+            db.Integrations.RemoveRange(await db.Integrations.Where(i => i.Name.EndsWith(" " + tag)).ToListAsync());
+            await db.SaveChangesAsync();
+        }
+    }
 }
 
 // Going down from Phase26 while a name is shared across audiences: on its own database, because the

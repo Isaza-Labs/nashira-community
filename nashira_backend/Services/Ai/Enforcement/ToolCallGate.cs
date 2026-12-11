@@ -93,6 +93,12 @@ public interface IToolCallGate
     Task<bool> IsHiddenAsync(HubToolCall call, CancellationToken ct);
 
     /// <summary>
+    /// Narrows a query to the integrations the current user may see (legacy ones as before): the filter a full-row
+    /// read carries, so it loads a row only if the caller may see it when it is read. Reads nothing itself.
+    /// </summary>
+    IQueryable<IntegrationEntity> VisibleIntegrations(IQueryable<IntegrationEntity> integrations);
+
+    /// <summary>
     /// Screens what a hub call returned (deterministic: stripped, redacted, Location and Set-Cookie dropped)
     /// and decides whether it is delivered. Without a classifier (P1) it always is; when one cannot answer
     /// (D10), the result is withheld unless the connection is Verified · Pinned.
@@ -315,6 +321,9 @@ public sealed class ToolCallGate : IToolCallGate
             : await _db.Integrations.AsNoTracking().Where(i => i.IntegrationId == c.Id).Select(i => i.BaseUrl).FirstOrDefaultAsync(ct);
         return Uri.TryCreate(url, UriKind.Absolute, out var u) ? u.IdnHost : null;
     }
+
+    public IQueryable<IntegrationEntity> VisibleIntegrations(IQueryable<IntegrationEntity> integrations) =>
+        integrations.VisibleTo(_user);
 
     public async Task<bool> IsHiddenAsync(HubToolCall call, CancellationToken ct)
     {

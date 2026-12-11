@@ -1,5 +1,8 @@
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Diagnostics;
+using Microsoft.EntityFrameworkCore.InMemory.Query.Internal;
+using Microsoft.EntityFrameworkCore.InMemory.Storage.Internal;
+using Microsoft.EntityFrameworkCore.Query;
 using nashira_backend.Data.Db;
 
 namespace nashira_backend.Tests.Security.Integrations;
@@ -21,6 +24,31 @@ internal sealed class SetWatchDb(DbContextOptions<AppDbContext> options) : AppDb
 
     public int Opened<T>() => _opened.GetValueOrDefault(typeof(T));
 
+    /// <summary>
+    /// Further callbacks on later openings of the watched type (opening number → callback), each run once,
+    /// before that query is built: several fixed points in one call.
+    /// </summary>
+    public Dictionary<int, Action> AlsoAt { get; } = [];
+    public int AlsoFired { get; private set; }
+
+    /// <summary>
+    /// The queries this context has started. Unlike a set's openings this also separates two runs of one
+    /// query object (one opening, two executions): on the <see cref="AtQuery"/>th, <see cref="ThenQuery"/>
+    /// runs first, before that query reads anything.
+    /// </summary>
+    public int Queries { get; private set; }
+    public int AtQuery { get; set; }
+    public Action? ThenQuery { get; set; }
+
+    internal void QueryStarting()
+    {
+        if (++Queries == AtQuery && !Fired)
+        {
+            Fired = true;
+            ThenQuery?.Invoke();
+        }
+    }
+
     public override DbSet<TEntity> Set<TEntity>()
     {
         var n = _opened[typeof(TEntity)] = _opened.GetValueOrDefault(typeof(TEntity)) + 1;
@@ -29,6 +57,11 @@ internal sealed class SetWatchDb(DbContextOptions<AppDbContext> options) : AppDb
             Fired = true;
             Then?.Invoke();
         }
+        if (typeof(TEntity) == Watch && AlsoAt.Remove(n, out var also))
+        {
+            AlsoFired++;
+            also();
+        }
         return base.Set<TEntity>();
     }
 
@@ -36,13 +69,33 @@ internal sealed class SetWatchDb(DbContextOptions<AppDbContext> options) : AppDb
     public static (SetWatchDb Db, Func<AppDbContext> Other) Create()
     {
         // One named in-memory store, shared by both contexts: both carry the same (single) interceptor
-        // instance, so EF gives them the same internal provider, and with it the same store.
+        // instance (and the same query-context factory type), so EF gives them the same internal provider, and
+        // with it the same store.
         var name = $"watch-{Guid.NewGuid()}";
         DbContextOptions<AppDbContext> Options() =>
-            new DbContextOptionsBuilder<AppDbContext>().UseInMemoryDatabase(name).AddInterceptors(MaterializedIds.Shared).Options;
+            new DbContextOptionsBuilder<AppDbContext>().UseInMemoryDatabase(name).AddInterceptors(MaterializedIds.Shared)
+                .ReplaceService<IQueryContextFactory, QueryStartWatch>().Options;
         return (new SetWatchDb(Options()), () => new AppDbContext(Options()));
     }
 }
+
+#pragma warning disable EF1001 // the in-memory provider's own factory, extended only to say when a query starts
+/// <summary>
+/// The in-memory query-context factory, which EF asks once at the start of every query execution, before the
+/// query reads anything: it tells a watched context that one of its queries is starting.
+/// </summary>
+internal sealed class QueryStartWatch(QueryContextDependencies dependencies, IInMemoryStoreProvider storeProvider)
+    : InMemoryQueryContextFactory(dependencies, storeProvider)
+{
+    private readonly QueryContextDependencies _dependencies = dependencies;
+
+    public override QueryContext Create()
+    {
+        if (_dependencies.CurrentContext.Context is SetWatchDb watched) watched.QueryStarting();
+        return base.Create();
+    }
+}
+#pragma warning restore EF1001
 
 /// <summary>
 /// The ids of the integrations, MCP servers and integration actions a watched context turned into entities,
