@@ -68,7 +68,9 @@ public sealed class McpCallHandler : IToolHandler, IHubMcpHandler
             // The hub path: exactly the server the gate resolved and allowed, by its id, still live and still
             // one the caller may see, under the name the call used. Gone, renamed or hidden since: a missing
             // server, never another one by name.
-            server = await _db.McpServers.AsNoTracking().FirstOrDefaultAsync(s => s.McpServerId == id && s.IsActive, ct);
+            // Its id, name and ownership columns only (the call goes by id): a server that became hidden is
+            // never read.
+            server = await Enforcement.ConnectionVisibilityFilters.McpServerHeadAsync(_db, id, ct);
             // Renamed since, it is no longer the server the call named.
             if (server is null || server.Origin != Data.Models.ConnectionOrigin.Hub || server.Name != serverName
                 || Enforcement.ConnectionVisibilityFilters.HiddenFrom(server, _user))
@@ -94,7 +96,12 @@ public sealed class McpCallHandler : IToolHandler, IHubMcpHandler
 
         try
         {
-            var result = await _service.CallAsync(server.McpServerId, toolName!, arguments, ct);
+            // The hub path: the service loads the server again only while it is still the one allowed above
+            // (same id and name, live, one the caller may see); otherwise it is a missing server.
+            var result = gateServerId is null
+                ? await _service.CallAsync(server.McpServerId, toolName!, arguments, ct)
+                : await _service.CallGatedAsync(new Mcp.McpCallScope(server.McpServerId, serverName, _user), toolName!, arguments, ct);
+            if (result is null) return UnknownServer(serverName);
 
             // The server's own error flag is surfaced as a normal result, not an
             // exception: "the tool ran and reported a problem" is information the

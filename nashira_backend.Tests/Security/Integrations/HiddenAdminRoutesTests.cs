@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Text.Json;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
@@ -1117,6 +1118,7 @@ public class HiddenAdminRoutesTests
                 case McpServer m: Ids.Add(m.McpServerId); break;
                 case IntegrationEntity i: Ids.Add(i.IntegrationId); break;
                 case AiPromptSkill k: Ids.Add(k.AiPromptSkillId); break;
+                case IntegrationAction a: Ids.Add(a.IntegrationActionId); break;
             }
             return entity;
         }
@@ -1223,5 +1225,390 @@ public class HiddenAdminRoutesTests
         await db.SaveChangesAsync();
         Assert.Null(await resolver.ResolveAsync("integration", "NetBox", "token", default));
         Assert.Null(await resolver.ResolveAsync("integration", "netbox", "token", default));
+    }
+
+    // ── the gate's operation resolution, the step's hidden answer and the gated MCP call ──
+
+    private static ToolCallGate Gate(AppDbContext db, ICurrentUser me, IReadOnlyList<ApiOperation> ops) =>
+        new(db, me, new PermissionClassifier(NullLogger<PermissionClassifier>.Instance), new AllowAll(), Kit.Audit(db, me),
+            new Index(ops), NullLogger<ToolCallGate>.Instance, new CallApprovalService(db, me, Kit.Audit(db, me), TimeProvider.System));
+
+    private static AppDbContext SeenDb(Seen seen) =>
+        new(new DbContextOptionsBuilder<AppDbContext>().UseInMemoryDatabase($"seen-{Guid.NewGuid()}").AddInterceptors(seen).Options);
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task An_operation_on_a_hidden_integration_never_materializes_it(bool visibleToo)
+    {
+        var seen = new Seen();
+        await using var db = SeenDb(seen);
+        db.Integrations.Add(Integration(Low, "Hidden", "hidden", hidden: true));
+        db.AiApiSpecs.Add(new AiApiSpec { AiApiSpecId = Guid.NewGuid(), Api = "hidden-api", Content = Yaml, IntegrationId = Low, AuthType = "none", IsActive = true });
+        var ops = new List<ApiOperation> { new() { OperationId = "list_widgets", Api = "hidden-api", Method = "GET", Path = "/w" } };
+        if (visibleToo)
+        {
+            db.Integrations.Add(new IntegrationEntity
+            {
+                IntegrationId = High, Name = "Shared", Slug = "shared", Type = "generic", BaseUrl = "https://shared.example.test", IsActive = true, Enabled = true,
+                Origin = ConnectionOrigin.Hub, OwnerUserId = Guid.NewGuid(), Visibility = ConnectionVisibility.Shared,
+            });
+            db.AiApiSpecs.Add(new AiApiSpec { AiApiSpecId = Guid.NewGuid(), Api = "shared-api", Content = Yaml, IntegrationId = High, AuthType = "none", IsActive = true });
+            ops.Add(new() { OperationId = "list_widgets", Api = "shared-api", Method = "GET", Path = "/w" });
+        }
+        await db.SaveChangesAsync();
+        db.ChangeTracker.Clear();
+        var me = Kit.NewUser("operator");
+        var gate = Gate(db, me, ops);
+
+        var call = await gate.ResolveOperationAsync("list_widgets", null, JsonSerializer.SerializeToElement(new { }), default);
+        Assert.NotNull(call);
+        // The same resolution as before: the visible operation wins, else the hidden one (refused as missing).
+        Assert.Equal(visibleToo ? High : Low, call!.Connection.Id);
+        Assert.Equal(visibleToo ? "shared-api" : "hidden-api", call.Source);
+        Assert.Equal(visibleToo ? "shared" : "hidden", call.GateArgs.GetProperty("integration").GetString());
+        Assert.Equal(visibleToo ? "Shared" : "Hidden", call.Connection.Name);
+        Assert.Equal(!visibleToo, await gate.IsHiddenAsync(call, default));
+        // The chat entry point too.
+        await gate.ResolveChatCallAsync("execute_operation", JsonSerializer.SerializeToElement(new { operation_id = "list_widgets" }), default);
+
+        Assert.DoesNotContain(Low, seen.Ids);
+    }
+
+    private static IntegrationActionSnippetHandler StepHandler(AppDbContext db, ToolCallGate gate) =>
+        new(db, new RedirectRefusalMappingTests.NoAuth(), new RedirectRefusalMappingTests.PassthroughSecrets(), new RedirectRefusalMappingTests.AllowAllGuard(),
+            new RedirectRefusalMappingTests.RedirectingFactory(), NullLogger<IntegrationActionSnippetHandler>.Instance, gate);
+
+    [Theory]
+    [InlineData("get")]
+    [InlineData("get_op")]
+    public async Task A_step_on_a_hidden_integration_reads_none_of_its_actions_and_answers_as_an_unknown_one(string action)
+    {
+        var seen = new Seen();
+        await using var db = SeenDb(seen);
+        db.Integrations.Add(Integration(Low, "Billing", "billing", hidden: true));
+        var actionId = Guid.NewGuid();
+        db.IntegrationActions.Add(new IntegrationAction
+        {
+            IntegrationActionId = actionId, IntegrationId = Low, Name = "get", OperationId = "get_op", Method = "GET", Path = "/g", Enabled = true, IsActive = true,
+        });
+        await db.SaveChangesAsync();
+        db.ChangeTracker.Clear();
+        var me = Kit.NewUser("operator");
+        var gate = Gate(db, me, []);
+
+        var hidden = await StepHandler(db, gate).ExecuteAsync(Step("integration_action", new { integration = "Billing", action }), default);
+        var unknown = await StepHandler(db, gate).ExecuteAsync(Step("integration_action", new { integration = "Nowhere", action }), default);
+
+        Assert.False(hidden.Success);
+        Assert.Equal("not_found", hidden.ErrorCode);
+        Assert.Equal(unknown.ErrorCode, hidden.ErrorCode);
+        Assert.Equal(unknown.Error.Replace("Nowhere", "Billing"), hidden.Error);
+        Assert.Equal(unknown.Retryable, hidden.Retryable);
+        // The gate still records its refusal of the hidden integration (for its owner's trail), named by the reference.
+        var record = Assert.Single(await db.AuditEvents.Where(a => a.EntityType == HybridAuditEvents.Tool.EntityType && a.EntityId == Low
+            && a.Action == HybridAuditEvents.Tool.Call).ToListAsync());
+        var body = record.BeforeJson + record.AfterJson;
+        Assert.Contains("\"refused\"", body);
+        Assert.Contains("\"action:" + action + "\"", body);
+        Assert.DoesNotContain("/g", body);
+        Assert.DoesNotContain(actionId, seen.Ids);
+        Assert.DoesNotContain(Low, seen.Ids);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task The_gated_mcp_call_never_materializes_the_server_and_answers_a_hidden_one_as_missing(bool hidden)
+    {
+        var seen = new Seen();
+        await using var db = SeenDb(seen);
+        db.McpServers.Add(Server(Low, "srv", ConnectionOrigin.Hub, hidden ? ConnectionVisibility.OwnerOnly : ConnectionVisibility.Shared, Guid.NewGuid()));
+        await db.SaveChangesAsync();
+        db.ChangeTracker.Clear();
+        var me = Kit.NewUser("operator");
+        var mcp = new Mcp();
+        var handler = new McpCallHandler(db, me, mcp, NullLogger<McpCallHandler>.Instance);
+        var args = JsonSerializer.SerializeToElement(new { server = "srv", tool = "t", arguments = new { } });
+
+        var result = await handler.ExecuteOnServerAsync(Low, args, default);
+        var missing = await handler.ExecuteOnServerAsync(Guid.NewGuid(), args, default);
+
+        if (hidden)
+        {
+            Assert.Equal(missing.GetRawText(), result.GetRawText());
+            Assert.Empty(mcp.Calls);
+        }
+        else
+        {
+            Assert.False(result.TryGetProperty("error", out _));
+            Assert.Equal([Low], mcp.Calls);
+        }
+        Assert.DoesNotContain(Low, seen.Ids);
+    }
+
+    // ── a culture that folds I differently changes nothing ──
+
+    internal static async Task InCultureAsync(string culture, Func<Task> act)
+    {
+        var (before, beforeUi) = (CultureInfo.CurrentCulture, CultureInfo.CurrentUICulture);
+        var c = culture.Length == 0 ? CultureInfo.InvariantCulture : CultureInfo.GetCultureInfo(culture);
+        CultureInfo.CurrentCulture = c;
+        CultureInfo.CurrentUICulture = c;
+        try
+        {
+            // The test means something only where the culture folds I differently.
+            if (culture == "tr-TR") Assert.Equal("ı", "I".ToLower());
+            await act();
+        }
+        finally
+        {
+            CultureInfo.CurrentCulture = before;
+            CultureInfo.CurrentUICulture = beforeUi;
+        }
+    }
+
+    private static nashira_backend.Services.Ai.Secrets.SecretResolver Resolver(AppDbContext db, ICurrentUser me) =>
+        new(db, Proxy<ISecretProtector>(), me, new Microsoft.AspNetCore.Http.HttpContextAccessor(),
+            Proxy<nashira_backend.Services.Auth.IJwtTokenService>(), Proxy<nashira_backend.Services.Trace.ITraceLogger>(),
+            NullLogger<nashira_backend.Services.Ai.Secrets.SecretResolver>.Instance);
+
+    [Theory]
+    [InlineData("tr-TR")]
+    [InlineData("")]
+    public async Task A_step_and_a_secret_reference_fold_case_the_same_in_every_culture(string culture) => await InCultureAsync(culture, async () =>
+    {
+        await using var db = Kit.NewDb();
+        db.Integrations.Add(new IntegrationEntity
+        {
+            IntegrationId = Low, Name = "BILLING", Slug = "BILLING-API", Type = "generic", BaseUrl = "https://a.example.test", AuthConfig = "{\"token\":\"tok_a\"}",
+            IsActive = true, Enabled = true,
+        });
+        await db.SaveChangesAsync();
+        var me = Kit.NewUser("admin");
+        var gate = Gate(db, me, []);
+
+        Assert.Equal("tok_a", await Resolver(db, me).ResolveAsync("integration", "billing", "token", default));
+        // Found by slug and by name (no such action: the step got past the integration lookup).
+        foreach (var reference in new[] { "billing-api", "billing" })
+        {
+            var step = await StepHandler(db, gate).ExecuteAsync(Step("integration_action", new { integration = reference, action = "nope" }), default);
+            Assert.False(step.Success);
+            Assert.DoesNotContain("no integration with the slug or name", step.Error);
+            Assert.Contains("nope", step.Error);
+        }
+
+        // Another visible integration whose name differs only by case: ambiguous in both.
+        db.Integrations.Add(new IntegrationEntity
+        {
+            IntegrationId = High, Name = "billing", Slug = "billing-2", Type = "generic", BaseUrl = "https://b.example.test", AuthConfig = "{\"token\":\"tok_b\"}",
+            IsActive = true, Enabled = true,
+        });
+        await db.SaveChangesAsync();
+        Assert.Null(await Resolver(db, me).ResolveAsync("integration", "Billing", "token", default));
+        var ambiguous = await StepHandler(db, gate).ExecuteAsync(Step("integration_action", new { integration = "Billing", action = "nope" }), default);
+        Assert.Equal(ConnectionVisibilityFilters.AmbiguousCode, ambiguous.ErrorCode);
+    });
+
+    // ── an explicit null list of permissions is bad input ──
+
+    private static NavigationPermissionsController Navigation(AppDbContext db, ICurrentUser admin) =>
+        new(new nashira_backend.Services.Navigation.NavigationPermissionService(db), admin, Kit.Audit(db, admin));
+
+    private static async Task<List<string>> Domains(AppDbContext db, Guid user) =>
+        (await db.UserToolPermissions.Where(p => p.UserId == user && p.IsActive).Select(p => p.ToolDomain).ToListAsync()).Order(StringComparer.Ordinal).ToList();
+
+    [Theory]
+    [InlineData("tools")]
+    [InlineData("navigation-role")]
+    [InlineData("navigation-user")]
+    public async Task A_null_permissions_list_is_refused_before_anything_is_looked_up(string surface)
+    {
+        var (db, target, _) = await PermissionWorldAsync();
+        await using var _db = db;
+        var admin = Kit.NewUser("admin");
+        var rows = await Domains(db, target);
+        var audits = await db.AuditEvents.CountAsync();
+        const string body = "{\"permissions\":null}";
+        // An id no user has: the refusal is the bad input, not the unknown user.
+        var nobody = Guid.NewGuid();
+
+        Func<Task> act = surface switch
+        {
+            "tools" => () => new PermissionsController(db, admin, new PermissionCatalog(db, admin), Kit.Audit(db, admin))
+                .UpsertForUser(nobody, JsonSerializer.Deserialize<UpdatePermissionsRequest>(body, JsonSerializerOptions.Web)!, default),
+            "navigation-role" => () => Navigation(db, admin)
+                .UpdateRole("operator", JsonSerializer.Deserialize<UpdateNavigationVisibilityRequest>(body, JsonSerializerOptions.Web)!, default),
+            _ => () => Navigation(db, admin)
+                .UpdateUser(nobody, JsonSerializer.Deserialize<UpdateNavigationVisibilityRequest>(body, JsonSerializerOptions.Web)!, default),
+        };
+        var e = await Assert.ThrowsAsync<ValidationException>(act);
+        Assert.Equal(400, e.Status);
+        Assert.Equal("permissions (an array) is required", e.Message);
+        Assert.DoesNotContain("Exception", e.Message);
+
+        db.ChangeTracker.Clear();
+        Assert.Equal(rows, await Domains(db, target));
+        Assert.Empty(await db.NavigationPermissions.ToListAsync());
+        Assert.Equal(audits, await db.AuditEvents.CountAsync());
+    }
+
+    [Fact]
+    public async Task An_absent_permissions_list_still_changes_nothing_and_answers_the_current_rows()
+    {
+        var (db, target, _) = await PermissionWorldAsync();
+        await using var _db = db;
+        var admin = Kit.NewUser("admin");
+        var rows = await Domains(db, target);
+
+        var request = JsonSerializer.Deserialize<UpdatePermissionsRequest>("{}", JsonSerializerOptions.Web)!;
+        var result = await new PermissionsController(db, admin, new PermissionCatalog(db, admin), Kit.Audit(db, admin)).UpsertForUser(target, request, default);
+        Assert.IsType<OkObjectResult>(result.Result);
+        db.ChangeTracker.Clear();
+        Assert.Equal(rows, await Domains(db, target));
+
+        var nav = await Navigation(db, admin).UpdateRole("operator", JsonSerializer.Deserialize<UpdateNavigationVisibilityRequest>("{}", JsonSerializerOptions.Web)!, default);
+        Assert.IsType<OkObjectResult>(nav.Result);
+    }
+
+    // ── a connection the caller cannot use: nothing about its tools is read ──
+
+    [Theory]
+    [InlineData("get")]
+    [InlineData("get_op")]
+    public async Task A_step_on_a_hidden_integration_with_a_manifest_never_opens_its_actions(string action)
+    {
+        var (db, _) = SetWatchDb.Create();
+        await using var _db = db;
+        db.Integrations.Add(Integration(Low, "Billing", "billing", hidden: true));
+        db.IntegrationActions.Add(new IntegrationAction
+        {
+            IntegrationActionId = Guid.NewGuid(), IntegrationId = Low, Name = "get", OperationId = "get_op", Method = "GET", Path = "/g", Enabled = true, IsActive = true,
+        });
+        // An active manifest whose entry is the tool the caller's string names.
+        db.ToolManifests.Add(new ToolManifest
+        {
+            ToolManifestId = Guid.NewGuid(), ConnectionKind = ConnectionKind.Api, ConnectionId = Low, VersionSeq = 1, ManifestSha256 = "m",
+            Entries = [new ToolManifestEntry { ToolName = "action:" + action, ToolSha256 = "entry-sha" }],
+        });
+        db.ToolPolicies.Add(new ToolPolicy { ConnectionKind = ConnectionKind.Api, ConnectionId = Low, ToolName = "action:" + action, RiskTier = ToolRiskTier.Read });
+        await db.SaveChangesAsync();
+        db.ChangeTracker.Clear();
+        var opened = (Actions: db.Opened<IntegrationAction>(), Manifests: db.Opened<ToolManifest>(), Policies: db.Opened<ToolPolicy>(), Grants: db.Opened<ToolGrant>());
+        var me = Kit.NewUser("operator");
+        var gate = Gate(db, me, []);
+
+        var hidden = await StepHandler(db, gate).ExecuteAsync(Step("integration_action", new { integration = "Billing", action }), default);
+
+        Assert.Equal(opened, (db.Opened<IntegrationAction>(), db.Opened<ToolManifest>(), db.Opened<ToolPolicy>(), db.Opened<ToolGrant>()));
+        var unknown = await StepHandler(db, gate).ExecuteAsync(Step("integration_action", new { integration = "Nowhere", action }), default);
+        Assert.Equal(unknown.ErrorCode, hidden.ErrorCode);
+        Assert.Equal(unknown.Error.Replace("Nowhere", "Billing"), hidden.Error);
+        Assert.Equal(unknown.Retryable, hidden.Retryable);
+        var record = Assert.Single(await db.AuditEvents.Where(a => a.EntityType == HybridAuditEvents.Tool.EntityType && a.EntityId == Low
+            && a.Action == HybridAuditEvents.Tool.Call).ToListAsync());
+        var body = record.BeforeJson + record.AfterJson;
+        Assert.Contains("\"" + ToolCallRefusal.NotFound + "\"", body);
+        Assert.Contains("\"action:" + action + "\"", body);
+        Assert.DoesNotContain("entry-sha", body);
+    }
+
+    [Theory]
+    [InlineData(true, ToolCallRefusal.NotFound)]
+    [InlineData(false, ToolCallRefusal.RoleDenied)]
+    public async Task The_gate_refuses_an_unusable_connection_in_its_usual_order_without_reading_its_tools(bool signedIn, string code)
+    {
+        var (db, _) = SetWatchDb.Create();
+        await using var _db = db;
+        db.Integrations.Add(Integration(Low, "Billing", "billing", hidden: true));
+        db.ToolManifests.Add(new ToolManifest
+        {
+            ToolManifestId = Guid.NewGuid(), ConnectionKind = ConnectionKind.Api, ConnectionId = Low, VersionSeq = 1, ManifestSha256 = "m",
+            Entries = [new ToolManifestEntry { ToolName = "action:get", ToolSha256 = "entry-sha" }],
+        });
+        await db.SaveChangesAsync();
+        db.ChangeTracker.Clear();
+        ICurrentUser me = signedIn ? Kit.NewUser("operator") : new Anonymous();
+        var gate = Gate(db, me, []);
+        var integration = await db.Integrations.AsNoTracking().SingleAsync(i => i.IntegrationId == Low);
+        var call = (await gate.ResolveActionAsync(integration, "get", null, JsonSerializer.SerializeToElement(new { }), default))!;
+        var opened = (db.Opened<IntegrationAction>(), db.Opened<ToolManifest>(), db.Opened<ToolPolicy>(), db.Opened<ToolGrant>());
+
+        var result = await gate.EvaluateAsync(call, ToolCallSurface.Chat, default);
+
+        Assert.False(result.Allowed);
+        Assert.Equal(code, result.RefusalCode);
+        Assert.Equal(opened, (db.Opened<IntegrationAction>(), db.Opened<ToolManifest>(), db.Opened<ToolPolicy>(), db.Opened<ToolGrant>()));
+    }
+
+    // ── the real MCP service: the gated call runs only on the server the gate allowed ──
+
+    private sealed class Transport : IMcpClient
+    {
+        public List<Guid> Calls { get; } = [];
+        public Task<IReadOnlyList<McpToolDescriptor>> ListToolsAsync(McpServer server, CancellationToken ct) => Task.FromResult<IReadOnlyList<McpToolDescriptor>>([]);
+        public Task<McpCallResult> CallToolAsync(McpServer server, string toolName, JsonElement arguments, CancellationToken ct)
+        {
+            Calls.Add(server.McpServerId);
+            return Task.FromResult(new McpCallResult("ok", null, false));
+        }
+    }
+
+    private static void ChangeServer(Func<AppDbContext> other, Guid id, string change)
+    {
+        using var db = other();
+        var row = db.McpServers.Single(s => s.McpServerId == id);
+        switch (change)
+        {
+            case "none": return;
+            case "hide": row.Visibility = ConnectionVisibility.OwnerOnly; row.OwnerUserId = Guid.NewGuid(); break;
+            case "rename": row.Name = "srv-renamed"; break;
+            case "legacy": row.Origin = ConnectionOrigin.Legacy; break;
+            case "deactivate": row.IsActive = false; break;
+            case "delete": db.McpServers.Remove(row); break;
+            default: throw new ArgumentOutOfRangeException(nameof(change));
+        }
+        db.SaveChanges();
+    }
+
+    [Theory]
+    [InlineData("none")]
+    [InlineData("hide")]
+    [InlineData("rename")]
+    [InlineData("legacy")]
+    [InlineData("deactivate")]
+    [InlineData("delete")]
+    public async Task The_real_mcp_service_runs_a_gated_call_only_on_the_server_the_gate_allowed(string change)
+    {
+        var seen = MaterializedIds.Record();
+        var (db, other) = SetWatchDb.Create();
+        await using var _db = db;
+        db.McpServers.Add(Server(Low, "srv", ConnectionOrigin.Hub, ConnectionVisibility.Shared, Guid.NewGuid()));
+        db.McpTools.Add(new McpTool { McpToolId = Guid.NewGuid(), McpServerId = Low, Name = "t", IsActive = true, Enabled = true });
+        await db.SaveChangesAsync();
+        db.ChangeTracker.Clear();
+        seen.Clear();
+        var me = Kit.NewUser("operator");
+        var transport = new Transport();
+        var handler = new McpCallHandler(db, me, new McpServerService(db, transport, NullLogger<McpServerService>.Instance), NullLogger<McpCallHandler>.Instance);
+        var args = JsonSerializer.SerializeToElement(new { server = "srv", tool = "t", arguments = new { } });
+        // The handler reads the server's head (first opening), then the service reads it again (second).
+        db.Watch = typeof(McpServer);
+        db.At = db.Opened<McpServer>() + 2;
+        db.Then = () => ChangeServer(other, Low, change);
+
+        var result = await handler.ExecuteOnServerAsync(Low, args, default);
+
+        Assert.True(db.Fired);
+        if (change == "none")
+        {
+            Assert.False(result.TryGetProperty("error", out _));
+            Assert.Equal([Low], transport.Calls);
+            return;
+        }
+        var missing = await handler.ExecuteOnServerAsync(Guid.NewGuid(), args, default);
+        Assert.Equal(missing.GetRawText(), result.GetRawText());
+        Assert.Empty(transport.Calls);
+        Assert.DoesNotContain(Low, seen);
     }
 }

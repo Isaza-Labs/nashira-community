@@ -318,14 +318,17 @@ public sealed partial class SecretResolver : ISecretResolver
         if (isGuid) row = await q.FirstOrDefaultAsync(i => i.IntegrationId == id, ct);
         else
         {
-            // Two visible integrations with the name: ambiguous, so nothing resolves (never a guess).
-            var named = await q.Where(i => i.Name.ToLower() == name.ToLower()).Take(2).ToListAsync(ct);
+            // Compared in memory (one invariant comparison over the visible integrations' names); only the
+            // row returned is loaded. Two visible integrations with the name: ambiguous, so nothing resolves
+            // (never a guess).
+            var heads = await ConnectionVisibilityFilters.IntegrationHeads(q).ToListAsync(ct);
+            var named = heads.Where(i => string.Equals(i.Name, name, StringComparison.OrdinalIgnoreCase)).Take(2).ToList();
             if (named.Count > 1)
             {
                 _logger.LogWarning("secret.resolve.ambiguous source=integration name={Name}", name);
                 return null;
             }
-            row = named.FirstOrDefault();
+            row = named.Count == 1 ? await q.FirstOrDefaultAsync(i => i.IntegrationId == named[0].IntegrationId, ct) : null;
         }
         if (row is null || string.IsNullOrWhiteSpace(row.AuthConfig)) return null;
 

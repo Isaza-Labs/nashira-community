@@ -161,22 +161,30 @@ public sealed class WorkflowBundleService : IWorkflowBundleService
         // Name or slug: a node authored here names its integration, one that arrived in
         // a bundle carries the slug the exporter wrote (§4). Both have to find the row.
         // Only integrations the exporter may see: someone else's owner-only hub integration with the name or
-        // slug is not exported, as one that does not exist. A reference matches without regard to case, as
-        // the integration_action step resolves it.
-        var loweredNames = integrationNames.Select(n => n.ToLowerInvariant()).ToList();
-        var integrations = await _db.Integrations.AsNoTracking()
-            .Where(i => i.IsActive && (loweredNames.Contains(i.Name.ToLower()) || loweredNames.Contains(i.Slug.ToLower()))).VisibleTo(_user)
-            .OrderBy(i => i.IntegrationId)
-            .ToListAsync(ct);
-        // The step's rule for each reference: slug first, then name, among the visible integrations. Two at
+        // slug is not exported, as one that does not exist. Each reference is resolved as the
+        // integration_action step resolves it: slug first, then name, without regard to case (one invariant
+        // comparison, in memory, over the visible integrations' ids, names and slugs). Two visible matches at
         // the same step are ambiguous: refused, never guessed.
+        var visibleHeads = await ConnectionVisibilityFilters.IntegrationHeads(_db.Integrations.Where(i => i.IsActive).VisibleTo(_user)).ToListAsync(ct);
+        var chosenByReference = new Dictionary<string, Guid>(StringComparer.OrdinalIgnoreCase);
         foreach (var reference in integrationNames)
         {
-            var bySlug = integrations.Count(i => string.Equals(i.Slug, reference, StringComparison.OrdinalIgnoreCase));
-            var byName = integrations.Count(i => string.Equals(i.Name, reference, StringComparison.OrdinalIgnoreCase));
-            if (bySlug > 1 || (bySlug == 0 && byName > 1))
+            var match = ConnectionVisibilityFilters.MatchIntegrationReference(visibleHeads, reference);
+            if (match.Ambiguous)
                 throw new ValidationException(ConnectionVisibilityFilters.AmbiguousIntegration(reference), ConnectionVisibilityFilters.AmbiguousCode);
+            if (match.Head is { } chosen) chosenByReference[reference] = chosen.IntegrationId;
         }
+        // Only the integrations the references resolved to, each once, lowest id first: never another row
+        // that happens to carry the reference as its name when a slug decided.
+        // Loaded again under the same filters as the heads: a row deleted, or hidden from the exporter, since
+        // they were read is not loaded, so it is neither exported nor named, and the references that chose it
+        // stay as they are (unresolved, as an unknown one).
+        var chosenIds = chosenByReference.Values.Distinct().ToList();
+        var integrations = await _db.Integrations.AsNoTracking()
+            .Where(i => chosenIds.Contains(i.IntegrationId))
+            .Where(i => i.IsActive).VisibleTo(_user)
+            .OrderBy(i => i.IntegrationId)
+            .ToListAsync(ct);
 
         var bundleIntegrations = new List<BundleIntegration>();
         foreach (var integration in integrations)
@@ -239,11 +247,11 @@ public sealed class WorkflowBundleService : IWorkflowBundleService
         var repositoryNamesById = repositories.ToDictionary(r => r.Id, r => r.Name);
         // Whatever a node currently calls an integration → its slug, the canonical value.
         var integrationSlugs = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-        // In the step's order: a reference that is some integration's slug means that integration, even when
-        // another one has it as its name; otherwise the name. (Two visible matches at the same step were
-        // refused above, so each key has one answer.)
-        foreach (var i in integrations.Where(i => !string.IsNullOrWhiteSpace(i.Slug))) integrationSlugs.TryAdd(i.Slug, i.Slug);
-        foreach (var i in integrations.Where(i => !string.IsNullOrWhiteSpace(i.Slug))) integrationSlugs.TryAdd(i.Name, i.Slug);
+        // Each reference a node uses maps to the slug of the integration it resolved to above.
+        var slugsById = integrations.ToDictionary(i => i.IntegrationId, i => i.Slug);
+        foreach (var (reference, chosenId) in chosenByReference)
+            if (slugsById.TryGetValue(chosenId, out var chosenSlug) && !string.IsNullOrWhiteSpace(chosenSlug))
+                integrationSlugs[reference] = chosenSlug;
         rootNodes = NodeReferences.WithPortableKeys(rootNodes, credentialNamesById, repositoryNamesById, integrationSlugs);
         foreach (var sub in subWorkflows)
             sub.Nodes = NodeReferences.WithPortableKeys(
@@ -1009,28 +1017,41 @@ public sealed class WorkflowBundleService : IWorkflowBundleService
     {
         // Only an integration the importer may see: someone else's owner-only hub integration is not a
         // match, as one that does not exist. Two visible ones at the same step are ambiguous: refused.
-        var live = _db.Integrations.AsNoTracking().Where(i => i.IsActive).VisibleTo(_user);
+        // Compared in memory, one invariant comparison over the visible integrations' ids, names and slugs;
+        // only the row returned is loaded, under the same filters as the heads: one deleted, or hidden from the
+        // importer, since they were read is not loaded, and the reference is unresolved (as an unknown one).
+        var heads = await ConnectionVisibilityFilters.IntegrationHeads(_db.Integrations.Where(i => i.IsActive).VisibleTo(_user)).ToListAsync(ct);
         if (!string.IsNullOrWhiteSpace(slug))
         {
-            var bySlug = await live.Where(i => i.Slug.ToLower() == slug.ToLower()).Take(2).ToListAsync(ct);
+            var bySlug = heads.Where(i => string.Equals(i.Slug, slug, StringComparison.OrdinalIgnoreCase)).ToList();
             if (bySlug.Count > 1)
                 throw new ValidationException(ConnectionVisibilityFilters.AmbiguousIntegration(slug), ConnectionVisibilityFilters.AmbiguousCode);
-            if (bySlug.Count == 1) return bySlug[0];
+            if (bySlug.Count == 1)
+                return await _db.Integrations.AsNoTracking()
+                    .Where(i => i.IntegrationId == bySlug[0].IntegrationId)
+                    .Where(i => i.IsActive).VisibleTo(_user)
+                    .FirstOrDefaultAsync(ct);
         }
 
         // Exact, case-insensitive — never fuzzy. A near-miss here points a workflow at
         // the wrong system, with that system's credentials.
-        var byName = await live.Where(i => i.Name.ToLower() == name.ToLower()).Take(2).ToListAsync(ct);
+        var byName = heads.Where(i => string.Equals(i.Name, name, StringComparison.OrdinalIgnoreCase)).ToList();
         if (byName.Count > 1)
             throw new ValidationException(ConnectionVisibilityFilters.AmbiguousIntegration(name), ConnectionVisibilityFilters.AmbiguousCode);
-        return byName.FirstOrDefault();
+        return byName.Count == 1
+            ? await _db.Integrations.AsNoTracking()
+                .Where(i => i.IntegrationId == byName[0].IntegrationId)
+                .Where(i => i.IsActive).VisibleTo(_user)
+                .FirstOrDefaultAsync(ct)
+            : null;
     }
 
     // An integration secret reference by name: exactly one integration the importer may see; two are
     // ambiguous (refused, as the resolver will not pick one either).
     private async Task<bool> VisibleIntegrationNamedAsync(string name, CancellationToken ct)
     {
-        var count = await _db.Integrations.AsNoTracking().Where(i => i.IsActive && i.Name.ToLower() == name.ToLower()).VisibleTo(_user).CountAsync(ct);
+        var heads = await ConnectionVisibilityFilters.IntegrationHeads(_db.Integrations.Where(i => i.IsActive).VisibleTo(_user)).ToListAsync(ct);
+        var count = heads.Count(i => string.Equals(i.Name, name, StringComparison.OrdinalIgnoreCase));
         if (count > 1)
             throw new ValidationException(ConnectionVisibilityFilters.AmbiguousIntegration(name), ConnectionVisibilityFilters.AmbiguousCode);
         return count == 1;

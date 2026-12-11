@@ -97,6 +97,17 @@ public static class ConnectionVisibilityFilters
     public static IQueryable<IntegrationHead> IntegrationHeads(IQueryable<IntegrationEntity> q) =>
         q.Select(i => new IntegrationHead(i.IntegrationId, i.Name, i.Slug, i.OwnerUserId, i.Visibility, i.TrustState, i.Origin, i.Enabled));
 
+    /// <summary>
+    /// An integration reference resolved as the integration_action step resolves it: among these rows (the
+    /// ones that count), slug first, then name, one invariant comparison; two at the same step are ambiguous.
+    /// </summary>
+    public static (IntegrationHead? Head, bool Ambiguous) MatchIntegrationReference(IReadOnlyList<IntegrationHead> heads, string reference)
+    {
+        var bySlug = heads.Where(i => string.Equals(i.Slug, reference, StringComparison.OrdinalIgnoreCase)).ToList();
+        var matches = bySlug.Count > 0 ? bySlug : heads.Where(i => string.Equals(i.Name, reference, StringComparison.OrdinalIgnoreCase)).ToList();
+        return matches.Count > 1 ? (null, true) : (matches.FirstOrDefault(), false);
+    }
+
     public sealed record IntegrationHead(Guid IntegrationId, string Name, string Slug, Guid? OwnerUserId, string Visibility,
         string TrustState, string Origin, bool Enabled)
     {

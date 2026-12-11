@@ -756,7 +756,114 @@ public class WorkflowBundleV3Tests
 
         var bundle = await NewService(db).BuildAsync(wf.WorkflowId, default);
         Assert.Equal("netbox", Overrides(bundle.Nodes, "step").GetProperty("integration").GetString());
+        // Only the integration the reference resolved to travels, never the one that has the reference as its name.
+        Assert.Equal(HighId, Assert.Single(bundle.Dependencies.Integrations).Id);
+        Assert.DoesNotContain("https://other", Wire(bundle));
     }
+
+    [Fact]
+    public async Task An_export_by_name_carries_exactly_that_integration_and_never_a_hidden_slug()
+    {
+        var db = NewDb();
+        var step = Snippet("call", "integration_action");
+        db.Snippets.Add(step);
+        // Someone else's owner-only integration has the reference as its slug: it does not count and is not named.
+        db.Integrations.Add(PrivateIntegration("Private NetBox", "netbox"));
+        db.Integrations.Add(new IntegrationEntity { IntegrationId = HighId, Name = "NetBox", Slug = "netbox-prod", Type = "netbox", BaseUrl = "https://nb", IsActive = true, Enabled = true });
+        var wf = Workflow("audit", Raw(step.SnippetId, """{"integration":"netbox","action":"list_devices"}"""), Chain);
+        db.Workflows.Add(wf);
+        await db.SaveChangesAsync();
+
+        var bundle = await NewService(db).BuildAsync(wf.WorkflowId, default);
+        Assert.Equal(HighId, Assert.Single(bundle.Dependencies.Integrations).Id);
+        Assert.Equal("netbox-prod", Overrides(bundle.Nodes, "step").GetProperty("integration").GetString());
+        Assert.DoesNotContain("Private NetBox", Wire(bundle));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Two_references_to_two_integrations_export_exactly_those_two(bool highestIdFirst)
+    {
+        var db = NewDb();
+        var step = Snippet("call", "integration_action");
+        db.Snippets.Add(step);
+        var middle = new Guid("88888888-8888-8888-8888-888888888888");
+        var rows = new List<IntegrationEntity>
+        {
+            new() { IntegrationId = LowId, Name = "Billing", Slug = "billing-api", Type = "generic", BaseUrl = "https://billing", IsActive = true, Enabled = true },
+            // Has the first reference as its name, but another integration has it as its slug.
+            new() { IntegrationId = middle, Name = "netbox", Slug = "netbox-other", Type = "netbox", BaseUrl = "https://other", IsActive = true, Enabled = true },
+            new() { IntegrationId = HighId, Name = "NetBox Bogota", Slug = "netbox", Type = "netbox", BaseUrl = "https://nb", IsActive = true, Enabled = true },
+        };
+        // Stored in both orders: the bundle lists them by id whatever order the store returns them in.
+        if (highestIdFirst) rows.Reverse();
+        db.Integrations.AddRange(rows);
+        var nodes = $$$"""
+            [{"id":"start","snippet_id":"__start__"},
+             {"id":"a","snippet_id":"{{{step.SnippetId}}}","config_overrides":{"integration":"netbox","action":"list_devices"}},
+             {"id":"b","snippet_id":"{{{step.SnippetId}}}","config_overrides":{"integration":"BILLING","action":"charge"}},
+             {"id":"end","snippet_id":"__end__"}]
+            """;
+        const string edges = """[{"source":"start","target":"a","type":"always"},{"source":"a","target":"b","type":"success"},{"source":"b","target":"end","type":"success"}]""";
+        var wf = Workflow("audit", nodes, edges);
+        db.Workflows.Add(wf);
+        await db.SaveChangesAsync();
+
+        var bundle = await NewService(db).BuildAsync(wf.WorkflowId, default);
+        Assert.Equal([LowId, HighId], bundle.Dependencies.Integrations.Select(i => i.Id).ToArray());
+        Assert.Equal("netbox", Overrides(bundle.Nodes, "a").GetProperty("integration").GetString());
+        Assert.Equal("billing-api", Overrides(bundle.Nodes, "b").GetProperty("integration").GetString());
+    }
+
+    [Theory]
+    [InlineData("tr-TR")]
+    [InlineData("")]
+    public async Task Export_and_import_fold_case_the_same_in_every_culture(string culture) =>
+        await nashira_backend.Tests.Security.Integrations.HiddenAdminRoutesTests.InCultureAsync(culture, async () =>
+    {
+        var source = NewDb();
+        var call = Snippet("call", "integration_action");
+        source.Snippets.Add(call);
+        source.Integrations.Add(new IntegrationEntity { IntegrationId = HighId, Name = "BILLING", Slug = "BILLING", Type = "generic", BaseUrl = "https://billing", IsActive = true, Enabled = true });
+        var wf = Workflow("audit", Raw(call.SnippetId, """{"integration":"billing","action":"charge"}"""), Chain);
+        source.Workflows.Add(wf);
+        await source.SaveChangesAsync();
+        var bundle = await NewService(source).BuildAsync(wf.WorkflowId, default);
+        Assert.Equal(HighId, Assert.Single(bundle.Dependencies.Integrations).Id);
+        Assert.Equal("BILLING", Overrides(bundle.Nodes, "step").GetProperty("integration").GetString());
+
+        // The target spells the slug in lower case; a name reference in a secret, in upper case.
+        var wire = Wire(bundle);
+        var target = NewDb();
+        target.Integrations.Add(new IntegrationEntity { IntegrationId = LowId, Name = "Billing (prod)", Slug = "billing", Type = "generic", BaseUrl = "https://billing.prod", IsActive = true, Enabled = true });
+        target.IntegrationActions.Add(new nashira_backend.Data.Models.IntegrationAction
+        {
+            IntegrationActionId = Guid.NewGuid(), IntegrationId = LowId, Name = "charge", OperationId = "charge", Method = "POST", Path = "/c", Enabled = true, IsActive = true,
+        });
+        await target.SaveChangesAsync();
+        var imported = await NewService(target).ImportAsync(WorkflowBundleReader.Parse(wire), null, null, default);
+        Assert.Equal("Billing (prod)", Overrides(Json(imported.Workflow.NodesJson), "step").GetProperty("integration").GetString());
+
+        // No slug matches there: found by its name, spelled in lower case.
+        var byName = NewDb();
+        byName.Integrations.Add(new IntegrationEntity { IntegrationId = LowId, Name = "billing", Slug = "accounts", Type = "generic", BaseUrl = "https://billing.other", IsActive = true, Enabled = true });
+        byName.IntegrationActions.Add(new nashira_backend.Data.Models.IntegrationAction
+        {
+            IntegrationActionId = Guid.NewGuid(), IntegrationId = LowId, Name = "charge", OperationId = "charge", Method = "POST", Path = "/c", Enabled = true, IsActive = true,
+        });
+        await byName.SaveChangesAsync();
+        var named = await NewService(byName).ImportAsync(WorkflowBundleReader.Parse(wire), null, null, default);
+        Assert.Equal("billing", Overrides(Json(named.Workflow.NodesJson), "step").GetProperty("integration").GetString());
+
+        var db = NewDb();
+        db.McpServers.Add(new nashira_backend.Data.Models.McpServer { McpServerId = Guid.NewGuid(), Name = "docs", Transport = "http", IsActive = true });
+        db.Integrations.Add(new IntegrationEntity { IntegrationId = HighId, Name = "billing", Slug = "billing", Type = "generic", BaseUrl = "https://visible", IsActive = true, Enabled = true });
+        await db.SaveChangesAsync();
+        var outcome = await ImportOutcome(db, McpBundle("[{\"ref\":\"${secret:integration:BILLING:token}\",\"used_by\":[\"ask\"]}]"));
+        Assert.StartsWith("imported", outcome);
+        Assert.DoesNotContain("does not resolve", outcome);
+    });
 
     [Fact]
     public async Task An_import_matches_a_slug_and_a_secret_reference_without_regard_to_case()
@@ -1306,5 +1413,157 @@ public class WorkflowBundleV3Tests
             ["ping", "transform", "rest_call", "integration_action", "ssh", "mcp_call", "python_snippet", "git"];
 
         public ISnippetHandler? Resolve(string type, IServiceProvider scope) => null;
+    }
+
+    [Fact]
+    public async Task A_name_and_a_slug_alias_of_one_integration_export_it_once()
+    {
+        var db = NewDb();
+        var step = Snippet("call", "integration_action");
+        db.Snippets.Add(step);
+        db.Integrations.Add(new IntegrationEntity { IntegrationId = HighId, Name = "Billing", Slug = "billing-api", Type = "generic", BaseUrl = "https://billing", IsActive = true, Enabled = true });
+        db.Integrations.Add(new IntegrationEntity { IntegrationId = LowId, Name = "Other", Slug = "other", Type = "generic", BaseUrl = "https://other", IsActive = true, Enabled = true });
+        // Its slug and its name, each spelled in another case.
+        var nodes = $$$"""
+            [{"id":"start","snippet_id":"__start__"},
+             {"id":"a","snippet_id":"{{{step.SnippetId}}}","config_overrides":{"integration":"BILLING-API","action":"charge"}},
+             {"id":"b","snippet_id":"{{{step.SnippetId}}}","config_overrides":{"integration":"billing","action":"charge"}},
+             {"id":"end","snippet_id":"__end__"}]
+            """;
+        const string edges = """[{"source":"start","target":"a","type":"always"},{"source":"a","target":"b","type":"success"},{"source":"b","target":"end","type":"success"}]""";
+        var wf = Workflow("audit", nodes, edges);
+        db.Workflows.Add(wf);
+        await db.SaveChangesAsync();
+
+        var bundle = await NewService(db).BuildAsync(wf.WorkflowId, default);
+        Assert.Equal(HighId, Assert.Single(bundle.Dependencies.Integrations).Id);
+        Assert.Equal("billing-api", Overrides(bundle.Nodes, "a").GetProperty("integration").GetString());
+        Assert.Equal("billing-api", Overrides(bundle.Nodes, "b").GetProperty("integration").GetString());
+    }
+
+    // ── a row that changes between its head and its full read ──────────────
+
+    // Another user's owner-only integration now, deleted (soft), or gone.
+    private static void ChangeIntegration(Func<AppDbContext> other, Guid id, string change)
+    {
+        using var db = other();
+        var row = db.Integrations.Single(i => i.IntegrationId == id);
+        switch (change)
+        {
+            case "hide":
+                row.Origin = nashira_backend.Data.Models.ConnectionOrigin.Hub;
+                row.Visibility = nashira_backend.Data.Models.ConnectionVisibility.OwnerOnly;
+                row.OwnerUserId = Guid.NewGuid();
+                break;
+            case "deactivate": row.IsActive = false; break;
+            case "delete": db.Integrations.Remove(row); break;
+            default: throw new ArgumentOutOfRangeException(nameof(change));
+        }
+        db.SaveChanges();
+    }
+
+    [Theory]
+    [InlineData("hide")]
+    [InlineData("deactivate")]
+    [InlineData("delete")]
+    public async Task An_integration_that_changes_after_its_head_is_read_is_not_exported(string change)
+    {
+        var seen = nashira_backend.Tests.Security.Integrations.MaterializedIds.Record();
+        var (db, other) = nashira_backend.Tests.Security.Integrations.SetWatchDb.Create();
+        await using var _db = db;
+        var step = Snippet("call", "integration_action");
+        db.Snippets.Add(step);
+        db.Integrations.Add(new IntegrationEntity { IntegrationId = HighId, Name = "Secret Box", Slug = "netbox", Type = "netbox", BaseUrl = "https://secret-box.example.test", IsActive = true, Enabled = true });
+        db.IntegrationActions.Add(new nashira_backend.Data.Models.IntegrationAction
+        {
+            IntegrationActionId = Guid.NewGuid(), IntegrationId = HighId, Name = "secret_action", OperationId = "secret_action", Method = "GET", Path = "/secret-path", Enabled = true, IsActive = true,
+        });
+        var wf = Workflow("audit", Raw(step.SnippetId, """{"integration":"netbox","action":"list_devices"}"""), Chain);
+        db.Workflows.Add(wf);
+        await db.SaveChangesAsync();
+        db.ChangeTracker.Clear();
+        seen.Clear();
+        // The second opening of Integrations in the export is the full read, after the heads.
+        db.Watch = typeof(IntegrationEntity);
+        db.At = db.Opened<IntegrationEntity>() + 2;
+        db.Then = () => ChangeIntegration(other, HighId, change);
+
+        var bundle = await NewService(db).BuildAsync(wf.WorkflowId, default);
+
+        Assert.True(db.Fired);
+        Assert.Empty(bundle.Dependencies.Integrations);
+        // The node keeps the reference as written: unresolved, as an unknown one.
+        Assert.Equal("netbox", Overrides(bundle.Nodes, "step").GetProperty("integration").GetString());
+        var wire = Wire(bundle);
+        Assert.DoesNotContain("Secret Box", wire);
+        Assert.DoesNotContain("secret-box.example.test", wire);
+        Assert.DoesNotContain("secret_action", wire);
+        Assert.DoesNotContain("/secret-path", wire);
+        Assert.DoesNotContain(HighId, seen);
+    }
+
+    [Theory]
+    [InlineData("slug", "hide")]
+    [InlineData("slug", "deactivate")]
+    [InlineData("slug", "delete")]
+    [InlineData("name", "hide")]
+    [InlineData("name", "deactivate")]
+    [InlineData("name", "delete")]
+    public async Task An_integration_that_changes_after_its_head_is_read_is_not_used_by_an_import(string by, string change)
+    {
+        var source = NewDb();
+        var call = Snippet("call", "integration_action");
+        source.Snippets.Add(call);
+        source.Integrations.Add(new IntegrationEntity { IntegrationId = Guid.NewGuid(), Name = "NetBox", Slug = "netbox", Type = "netbox", BaseUrl = "https://nb", IsActive = true, Enabled = true });
+        var wf = Workflow("audit", Raw(call.SnippetId, """{"integration":"NetBox","action":"list_devices"}"""), Chain);
+        source.Workflows.Add(wf);
+        await source.SaveChangesAsync();
+        var wire = Wire(await NewService(source).BuildAsync(wf.WorkflowId, default));
+
+        async Task<string> Outcome(AppDbContext db)
+        {
+            try
+            {
+                var imported = await NewService(db).ImportAsync(WorkflowBundleReader.Parse(wire), null, null, default);
+                return "imported: " + string.Join(" | ", imported.Notes);
+            }
+            catch (nashira_backend.Exceptions.ValidationException e)
+            {
+                return "refused: " + e.Code + ": " + e.Message;
+            }
+        }
+
+        // What an importer with no such integration is told.
+        var unknown = await Outcome(NewDb());
+        Assert.StartsWith("refused: ", unknown);
+
+        var seen = nashira_backend.Tests.Security.Integrations.MaterializedIds.Record();
+        var (target, other) = nashira_backend.Tests.Security.Integrations.SetWatchDb.Create();
+        await using var _target = target;
+        // Found by its slug (another name), or by its name (another slug).
+        target.Integrations.Add(new IntegrationEntity
+        {
+            IntegrationId = HighId, Name = by == "slug" ? "Target Secret" : "NetBox", Slug = by == "slug" ? "netbox" : "target-secret", Type = "netbox",
+            BaseUrl = "https://target-secret.example.test", IsActive = true, Enabled = true,
+        });
+        target.IntegrationActions.Add(new nashira_backend.Data.Models.IntegrationAction
+        {
+            IntegrationActionId = Guid.NewGuid(), IntegrationId = HighId, Name = "list_devices", OperationId = "list_devices", Method = "GET", Path = "/d/", Enabled = true, IsActive = true,
+        });
+        await target.SaveChangesAsync();
+        target.ChangeTracker.Clear();
+        seen.Clear();
+        // The second opening of Integrations in the import is the full read, after the heads.
+        target.Watch = typeof(IntegrationEntity);
+        target.At = target.Opened<IntegrationEntity>() + 2;
+        target.Then = () => ChangeIntegration(other, HighId, change);
+
+        var outcome = await Outcome(target);
+
+        Assert.True(target.Fired);
+        Assert.Equal(unknown, outcome);
+        Assert.DoesNotContain("Target Secret", outcome);
+        Assert.DoesNotContain("target-secret", outcome);
+        Assert.DoesNotContain(HighId, seen);
     }
 }

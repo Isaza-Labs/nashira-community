@@ -16,7 +16,19 @@ public interface IMcpServerService
     Task<McpSyncResult> SyncToolsAsync(Guid serverId, CancellationToken ct);
     Task<IntegrationHealthLike> CheckAsync(Guid serverId, CancellationToken ct);
     Task<McpCallResult> CallAsync(Guid serverId, string toolName, JsonElement arguments, CancellationToken ct);
+
+    /// <summary>
+    /// A hub call the gate allowed: it runs only while the server is still that one (same id and name, live, a
+    /// hub server the caller may see), decided in the query that loads it. Otherwise null, nothing runs, and the
+    /// server's row (credentials included) is not read. McpServerService implements it; the default only serves
+    /// implementations with no stored servers of their own (test doubles).
+    /// </summary>
+    async Task<McpCallResult?> CallGatedAsync(McpCallScope scope, string toolName, JsonElement arguments, CancellationToken ct) =>
+        await CallAsync(scope.ServerId, toolName, arguments, ct);
 }
+
+/// <summary>What a gated MCP call is bound to: the server the gate allowed, the name the call used, and the caller.</summary>
+public sealed record McpCallScope(Guid ServerId, string ExpectedName, nashira_backend.Services.Identity.ICurrentUser Caller);
 
 // Health shape shared with integrations, so the UI renders one status widget.
 // ErrorCode is egress_refused or redirect_refused for a refusal by policy, and null otherwise.
@@ -242,9 +254,24 @@ public sealed class McpServerService : IMcpServerService
         $"{redirect.Message} (the server answered HTTP {redirect.StatusCode})";
 
     public async Task<McpCallResult> CallAsync(
-        Guid serverId, string toolName, JsonElement arguments, CancellationToken ct)
+        Guid serverId, string toolName, JsonElement arguments, CancellationToken ct) =>
+        await CallLoadedAsync(await FindAsync(serverId, ct), toolName, arguments, ct);
+
+    public async Task<McpCallResult?> CallGatedAsync(McpCallScope scope, string toolName, JsonElement arguments, CancellationToken ct)
     {
-        var server = await FindAsync(serverId, ct);
+        // One query decides and loads: a server deleted, renamed, or hidden from the caller since the gate
+        // allowed it is not read at all, and the caller is answered as for a missing one.
+        var server = await _db.McpServers
+            .Where(s => s.McpServerId == scope.ServerId && s.IsActive)
+            .Where(s => s.Origin == ConnectionOrigin.Hub && s.Name == scope.ExpectedName)
+            .VisibleTo(scope.Caller)
+            .FirstOrDefaultAsync(ct);
+        return server is null ? null : await CallLoadedAsync(server, toolName, arguments, ct);
+    }
+
+    private async Task<McpCallResult> CallLoadedAsync(McpServer server, string toolName, JsonElement arguments, CancellationToken ct)
+    {
+        var serverId = server.McpServerId;
         if (!server.Enabled)
             throw new ValidationException($"MCP server '{server.Name}' is disabled");
 

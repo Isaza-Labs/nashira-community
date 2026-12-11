@@ -221,8 +221,11 @@ public sealed class ToolCallGate : IToolCallGate
             .Select(s => s.IntegrationId)
             .FirstOrDefaultAsync(ct);
         if (integrationId is not { } id) return null;
-        var integration = await _db.Integrations.AsNoTracking().FirstOrDefaultAsync(i => i.IntegrationId == id && i.IsActive, ct);
-        if (integration is null || integration.Origin != ConnectionOrigin.Hub) return null;
+        // Its id, name, slug and ownership columns only: the gate needs nothing else, and a hidden
+        // integration's configuration and credentials are never read here.
+        var head = await ConnectionVisibilityFilters.IntegrationHeads(_db.Integrations.Where(i => i.IntegrationId == id && i.IsActive)).FirstOrDefaultAsync(ct);
+        if (head is null || head.Origin != ConnectionOrigin.Hub) return null;
+        var integration = head.ToIntegration();
         // The deny rows see the resolved operation: its id, its API and its integration.
         var gateArgs = JsonSerializer.SerializeToElement(new { operation_id = op.OperationId, source = op.Api, integration = integration.Slug });
         return new HubToolCall(ToRef(integration), OperationTool(exact ? op.OperationId : operationId), OperationArgs(args), "execute_operation",
@@ -328,6 +331,15 @@ public sealed class ToolCallGate : IToolCallGate
         var fresh = await ConnectionAccess.FindAsync(_db, c.Id, ct);
         var canUse = fresh is not null && fresh.IsHub && fresh.Kind == c.Kind && ConnectionAccess.CanUse(fresh, _user);
         var enabled = fresh?.Enabled ?? false;
+
+        // A connection the caller cannot use (someone else's owner-only one, one gone, or not this kind of hub
+        // connection): refused from the facts already in hand, in the gates' usual order (a role the tool is
+        // denied to, then not found), before its manifest, policies, actions or grants are read.
+        if (!canUse)
+            return await RefuseAsync(call, surface, GrantEvaluation.Evaluate(new GateFacts(
+                RoleAllowed: roleAllowed, CanUseConnection: false, ConnectionEnabled: enabled, InActiveManifest: false, ToolEnabled: false,
+                Quarantined: false, Tier: null, GrantExists: false, GrantHashMatches: false, ResourceDenied: false)).RefusalCode!,
+                null, null, null, ct);
 
         // An API connection's tools are pinned here, on use, but only once the role, access and enabled
         // gates have passed: nobody else's call writes anything or learns more than "not found". A tool

@@ -96,6 +96,15 @@ public sealed class IntegrationActionSnippetHandler : ISnippetHandler
         if (integration is null)
             return SnippetResult.Fail($"no integration with the slug or name '{integrationRef}'", "not_found");
 
+        // Someone else's owner-only integration: the gate records the refusal and the step answers as for a
+        // missing one, before anything about its actions is read.
+        if (_gate is not null && integration.Origin == Data.Models.ConnectionOrigin.Hub && await HiddenAsync(integration, ct))
+        {
+            if (await _gate.ResolveActionAsync(integration, actionRef!, null, ActionArgs(request.Input), ct) is { } hiddenCall)
+                await _gate.EvaluateAsync(hiddenCall, ToolCallSurface.Workflow, ct);
+            return SnippetResult.Fail($"no integration with the slug or name '{integrationRef}'", "not_found");
+        }
+
         // Hub integrations: every gate, in order, before anything else about the integration or its
         // actions is looked at or said, and before any secret is resolved.
         // The action is looked up once (its name first, then its operation id) and that row is the one
@@ -319,9 +328,10 @@ public sealed class IntegrationActionSnippetHandler : ISnippetHandler
     {
         // Decided from the ownership columns: no integration's configuration or credentials are read until
         // one is the answer, and a hidden integration's never are.
-        var lowered = reference.ToLowerInvariant();
-        var bySlug = await ConnectionVisibilityFilters.IntegrationHeads(_db.Integrations.Where(i => i.IsActive && i.Slug.ToLower() == lowered)).ToListAsync(ct);
-        var byName = await ConnectionVisibilityFilters.IntegrationHeads(_db.Integrations.Where(i => i.IsActive && i.Name.ToLower() == lowered)).ToListAsync(ct);
+        // One invariant comparison, in memory, over the live integrations' ids, names and slugs.
+        var heads = await ConnectionVisibilityFilters.IntegrationHeads(_db.Integrations.Where(i => i.IsActive)).ToListAsync(ct);
+        var bySlug = heads.Where(i => string.Equals(i.Slug, reference, StringComparison.OrdinalIgnoreCase)).ToList();
+        var byName = heads.Where(i => string.Equals(i.Name, reference, StringComparison.OrdinalIgnoreCase)).ToList();
         foreach (var matches in new[] { bySlug, byName })
         {
             var visible = new List<ConnectionVisibilityFilters.IntegrationHead>();

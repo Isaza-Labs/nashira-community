@@ -2,6 +2,7 @@ using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.AspNetCore.RateLimiting;
 using nashira_backend.Data.DTos.Permission;
+using nashira_backend.Exceptions;
 using nashira_backend.Services.Audit;
 using nashira_backend.Services.Identity;
 using nashira_backend.Services.Navigation;
@@ -54,8 +55,11 @@ public class NavigationPermissionsController : ControllerBase
     [EnableRateLimiting(RateLimitingConfiguration.WriteNormal)]
     [SkipAudit] // self-audits below with the complete before/after scope
     public async Task<ActionResult<IEnumerable<NavigationVisibilityItem>>> UpdateRole(
-        string role, [FromBody] UpdateNavigationVisibilityRequest request, CancellationToken ct)
+        string role, [FromBody] UpdateNavigationVisibilityRequest? request, CancellationToken ct)
     {
+        // An explicit null list, a null body or no body is bad input, before anything is looked up or changed;
+        // the body is optional (a nullable parameter) so that all three get this one answer, not the binder's.
+        if (request?.Permissions is null) throw new ValidationException("permissions (an array) is required");
         var before = await _permissions.ListRoleAsync(role, ct);
         await _permissions.UpdateRoleAsync(role, request.Permissions.Select(ToUpdate).ToList(), ct);
         var after = await _permissions.ListRoleAsync(role, ct);
@@ -84,9 +88,10 @@ public class NavigationPermissionsController : ControllerBase
     [SkipAudit] // self-audits below with the complete before/after scope
     public async Task<ActionResult<IEnumerable<NavigationVisibilityItem>>> UpdateUser(
         Guid userId,
-        [FromBody] UpdateNavigationVisibilityRequest request,
+        [FromBody] UpdateNavigationVisibilityRequest? request,
         CancellationToken ct)
     {
+        if (request?.Permissions is null) throw new ValidationException("permissions (an array) is required");
         var before = await _permissions.ListUserAsync(userId, ct);
         await _permissions.UpdateUserAsync(
             userId, request.Permissions.Select(ToUpdate).ToList(), ct);

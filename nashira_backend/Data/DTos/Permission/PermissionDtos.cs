@@ -18,7 +18,8 @@ public class PermissionItem
 
 public class UpdatePermissionsRequest
 {
-    [JsonPropertyName("permissions")] public List<PermissionItem> Permissions { get; set; } = [];
+    // Nullable on the wire so an explicit null reaches the action, which refuses it in the usual error shape.
+    [JsonPropertyName("permissions")] public List<PermissionItem>? Permissions { get; set; } = [];
 }
 
 // One grantable target. `key` is what goes into a PermissionItem.tool_domain; `kind`

@@ -82,8 +82,11 @@ public class PermissionsController : ControllerBase
     [HttpPut("users/{userId:guid}")]
     [EnableRateLimiting(RateLimitingConfiguration.WriteNormal)]
     public async Task<ActionResult<IEnumerable<PermissionItem>>> UpsertForUser(
-        Guid userId, [FromBody] UpdatePermissionsRequest request, CancellationToken ct)
+        Guid userId, [FromBody] UpdatePermissionsRequest? request, CancellationToken ct)
     {
+        // An explicit null list, a null body or no body is bad input, before anything is looked up or changed;
+        // the body is optional (a nullable parameter) so that all three get this one answer, not the binder's.
+        if (request?.Permissions is null) throw new ValidationException("permissions (an array) is required");
         await EnsureUserAsync(userId, ct);
 
         var existing = await _db.UserToolPermissions
