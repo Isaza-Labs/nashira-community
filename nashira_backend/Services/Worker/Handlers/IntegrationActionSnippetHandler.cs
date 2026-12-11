@@ -196,6 +196,12 @@ public sealed class IntegrationActionSnippetHandler : ISnippetHandler
             CallerCancellation.Throw(ex, ct);
             throw;
         }
+        catch (ConnectionGoneException)
+        {
+            // Gone, or hidden from the caller, before its credential was read: nothing was read or sent, and
+            // the step answers as for an integration that does not exist.
+            return SnippetResult.Fail($"no integration with the slug or name '{integrationRef}'", "not_found");
+        }
         catch (ForbiddenException)
         {
             // A denied secret lookup is an authorization decision, not a broken grant:

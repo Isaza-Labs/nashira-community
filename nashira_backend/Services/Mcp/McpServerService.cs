@@ -27,8 +27,31 @@ public interface IMcpServerService
         await CallAsync(scope.ServerId, toolName, arguments, ct);
 }
 
-/// <summary>What a gated MCP call is bound to: the server the gate allowed, the name the call used, and the caller.</summary>
-public sealed record McpCallScope(Guid ServerId, string ExpectedName, nashira_backend.Services.Identity.ICurrentUser Caller);
+/// <summary>
+/// The server a gated call may run on: its id, the name the call used, and the caller's visibility filter (from
+/// the caller, or from the gate for code that holds no caller), which the query that loads the server carries.
+/// </summary>
+public sealed record McpCallScope(Guid ServerId, string ExpectedName, Func<IQueryable<McpServer>, IQueryable<McpServer>> Visible)
+{
+    public McpCallScope(Guid serverId, string expectedName, nashira_backend.Services.Identity.ICurrentUser caller)
+        : this(serverId, expectedName, servers => servers.VisibleTo(caller)) { }
+
+    /// <summary>The server this scope allows, as one query: still that id and name, live, a hub server, one the caller may see.</summary>
+    internal IQueryable<McpServer> Allowed(IQueryable<McpServer> servers)
+    {
+        var id = ServerId;
+        var name = ExpectedName;
+        return servers.Where(s => s.McpServerId == id && s.IsActive && s.Origin == ConnectionOrigin.Hub && s.Name == name)
+            .Apply(Visible);
+    }
+
+    /// <summary>
+    /// The server a credential or token read may go through: the one the scope allows, or with no scope (a
+    /// legacy call, an administrator's sync or health check) the server with this id while it is live.
+    /// </summary>
+    internal static IQueryable<McpServer> Live(IQueryable<McpServer> servers, Guid serverId, McpCallScope? scope) =>
+        scope is null ? servers.Where(s => s.McpServerId == serverId && s.IsActive) : scope.Allowed(servers);
+}
 
 // Health shape shared with integrations, so the UI renders one status widget.
 // ErrorCode is egress_refused or redirect_refused for a refusal by policy, and null otherwise.
@@ -255,21 +278,20 @@ public sealed class McpServerService : IMcpServerService
 
     public async Task<McpCallResult> CallAsync(
         Guid serverId, string toolName, JsonElement arguments, CancellationToken ct) =>
-        await CallLoadedAsync(await FindAsync(serverId, ct), toolName, arguments, ct);
+        await CallLoadedAsync(await FindAsync(serverId, ct), toolName, arguments, null, ct)
+        ?? throw new NotFoundException("mcp server not found");
 
     public async Task<McpCallResult?> CallGatedAsync(McpCallScope scope, string toolName, JsonElement arguments, CancellationToken ct)
     {
         // One query decides and loads: a server deleted, renamed, or hidden from the caller since the gate
         // allowed it is not read at all, and the caller is answered as for a missing one.
-        var server = await _db.McpServers
-            .Where(s => s.McpServerId == scope.ServerId && s.IsActive)
-            .Where(s => s.Origin == ConnectionOrigin.Hub && s.Name == scope.ExpectedName)
-            .VisibleTo(scope.Caller)
-            .FirstOrDefaultAsync(ct);
-        return server is null ? null : await CallLoadedAsync(server, toolName, arguments, ct);
+        var server = await scope.Allowed(_db.McpServers).FirstOrDefaultAsync(ct);
+        return server is null ? null : await CallLoadedAsync(server, toolName, arguments, scope, ct);
     }
 
-    private async Task<McpCallResult> CallLoadedAsync(McpServer server, string toolName, JsonElement arguments, CancellationToken ct)
+    // Null when the server went away (or out of the caller's sight) before its credentials or tokens were read:
+    // nothing was sent, and the caller answers as for a missing server.
+    private async Task<McpCallResult?> CallLoadedAsync(McpServer server, string toolName, JsonElement arguments, McpCallScope? scope, CancellationToken ct)
     {
         var serverId = server.McpServerId;
         if (!server.Enabled)
@@ -288,7 +310,16 @@ public sealed class McpServerService : IMcpServerService
             throw new ValidationException(
                 $"tool '{toolName}' is no longer offered by '{server.Name}' (last seen {tool.DisappearedAt:u})");
 
-        var result = await _client.CallToolAsync(server, toolName, arguments, ct);
+        McpCallResult result;
+        try
+        {
+            // The scope goes down to the credential and token reads, which carry it in their own queries.
+            result = await _client.CallToolAsync(server, toolName, arguments, scope, ct);
+        }
+        catch (ConnectionGoneException)
+        {
+            return null;
+        }
 
         // tools/list is the health probe, and on a server that authenticates upstream
         // once at startup it keeps answering long after every actual call has started
@@ -297,7 +328,10 @@ public sealed class McpServerService : IMcpServerService
         // as the server's state rather than being left as one tool's bad day.
         if (result.IsError && LooksLikeSessionFailure(result))
         {
-            var detail = Describe(result);
+            // The server's own text is untrusted: stripped of control and format characters and redacted of
+            // credential shapes (the result screening's own rules) before the log or the stored health text
+            // sees any of it, and bounded only after that, so a credential cannot survive cut in half.
+            var detail = Bound(DescribeScreened(result));
             _logger.LogWarning(
                 "mcp.call.session_expired server={Server} tool={Tool} detail={Detail}",
                 server.Name, toolName, detail);
@@ -323,14 +357,30 @@ public sealed class McpServerService : IMcpServerService
         return SessionFailureMarkers.Any(m => text.Contains(m, StringComparison.OrdinalIgnoreCase));
     }
 
-    private static string Describe(McpCallResult result)
+    private static string Describe(McpCallResult result) => Bound(DescribeAll(result));
+
+    private static string DescribeAll(McpCallResult result)
     {
         var text = result.Content ?? string.Empty;
         if (string.IsNullOrWhiteSpace(text) && result.Structured is { } s
             && s.ValueKind is not (JsonValueKind.Undefined or JsonValueKind.Null))
             text = s.GetRawText();
-        return text.Length > 300 ? text[..300] : text;
+        return text;
     }
+
+    // The text, or with none the structured result screened value by value: its strings (and property names)
+    // are decoded before the screening reads them, so a JSON escape cannot hide a credential or a control
+    // character from it; then the whole is screened once more as text.
+    private static string DescribeScreened(McpCallResult result)
+    {
+        var text = result.Content ?? string.Empty;
+        if (string.IsNullOrWhiteSpace(text) && result.Structured is { } s
+            && s.ValueKind is not (JsonValueKind.Undefined or JsonValueKind.Null))
+            text = ResultScreening.Sanitize(s).GetRawText();
+        return ResultScreening.SanitizeText(text);
+    }
+
+    private static string Bound(string text) => text.Length > 300 ? text[..300] : text;
 
     private async Task<McpServer> FindAsync(Guid id, CancellationToken ct)
     {
@@ -348,4 +398,10 @@ public sealed class McpServerService : IMcpServerService
         server.UpdatedAt = server.LastCheckedAt.Value;
         await _db.SaveChangesAsync(ct);
     }
+}
+
+internal static class QueryableScope
+{
+    // Lets a filter handed in as a function sit in a query chain.
+    public static IQueryable<T> Apply<T>(this IQueryable<T> q, Func<IQueryable<T>, IQueryable<T>> filter) => filter(q);
 }

@@ -348,6 +348,7 @@ public class McpServerController : ControllerBase
         // destructive tool of a hub server is refused (until the hub's own try-a-tool exists).
         // Its id, name and ownership columns only: the gate needs nothing else, and the call goes by id.
         var server = await ConnectionVisibilityFilters.McpServerHeadAsync(_db, id, ct);
+        HubToolCall? gated = null;
         if (server is not null && await gate.ResolveMcpAsync(server, req.Tool.Trim(), args, ct) is { } hubCall)
         {
             // Someone else's owner-only server is a missing one, before the role or anything else is
@@ -369,12 +370,19 @@ public class McpServerController : ControllerBase
                 };
             // Runs exactly the canonical arguments the gate checked.
             args = decision.CanonicalArgs!.Value;
+            gated = hubCall;
         }
 
         McpCallResult result;
         try
         {
-            result = await _service.CallAsync(id, req.Tool.Trim(), args, ct);
+            // A hub server runs only while it is still the one the gate allowed (same id and name, live, one the
+            // caller may see), decided in the query that loads it; otherwise it is a missing server, as an
+            // unknown id is (nothing of it is read). A legacy server runs as before.
+            result = gated is null
+                ? await _service.CallAsync(id, req.Tool.Trim(), args, ct)
+                : await _service.CallGatedAsync(new McpCallScope(id, server!.Name, _user), req.Tool.Trim(), args, ct)
+                  ?? throw new NotFoundException("mcp server not found");
         }
         catch (Exception ex) when (CallerCancellation.Applies(ct))
         {
@@ -396,9 +404,25 @@ public class McpServerController : ControllerBase
             throw new ValidationException(McpServerService.RedirectText(redirect), RedirectRefusedException.Code);
         }
 
+        if (gated is null)
+            return new McpCallResponse
+            {
+                Content = result.Content, Structured = result.Structured, IsError = result.IsError,
+            };
+
+        // A hub server's result is screened, text and structured, before anyone sees it: the same screening as
+        // the chat and workflow results (and withheld where those would withhold it).
+        var screened = await gate.ScreenResultAsync(gated,
+            JsonSerializer.SerializeToElement(new { content = result.Content, structured = result.Structured }), ct);
+        if (screened.Outcome == ScreenOutcome.Withheld)
+            return new McpCallResponse { Content = screened.Result.GetRawText(), Structured = null, IsError = true };
+        var structured = screened.Result.TryGetProperty("structured", out var s) && s.ValueKind is not (JsonValueKind.Null or JsonValueKind.Undefined)
+            ? s.Clone() : (JsonElement?)null;
         return new McpCallResponse
         {
-            Content = result.Content, Structured = result.Structured, IsError = result.IsError,
+            Content = screened.Result.TryGetProperty("content", out var c) && c.ValueKind == JsonValueKind.String ? c.GetString()! : string.Empty,
+            Structured = structured,
+            IsError = result.IsError,
         };
     }
 

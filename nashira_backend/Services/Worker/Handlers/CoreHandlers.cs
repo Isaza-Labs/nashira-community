@@ -415,7 +415,9 @@ public sealed class RestCallSnippetHandler : ISnippetHandler
         // catalogued specs sharing an id otherwise resolve to whichever one the index kept,
         // with that upstream's credentials, and the step succeeds either way.
         var source = Str(request.Input, "source");
+        var requestedSource = source;
         var runId = operationId;
+        Guid? gatedConnection = null;
         if (_gate is not null && !ArgumentText.Readable(request.Input))
             return SnippetResult.Fail(UnreadableInput, "bad_input");
         if (_gate is not null)
@@ -444,11 +446,23 @@ public sealed class RestCallSnippetHandler : ISnippetHandler
                 // The operation the gate resolved, by its exact id and source.
                 runId = hubCall.ToolName["operation:".Length..];
                 source = hubCall.Source;
+                gatedConnection = hubCall.Connection.Id;
             }
         }
 
-        var result = await _executor.ExecuteAsync(
-            runId, pathParams, queryParams, body, ct, source: source);
+        // A hub operation runs only on the integration the gate allowed, still live and still one the caller may
+        // see when its spec and configuration are read.
+        var result = gatedConnection is { } connection
+            ? await _executor.ExecuteGatedAsync(connection, runId, pathParams, queryParams, body, source, ct)
+            : await _executor.ExecuteAsync(runId, pathParams, queryParams, body, ct, source: source);
+        if (gatedConnection is not null && result.TargetMissing)
+        {
+            // Gone, or hidden from the caller, since the gate allowed it: exactly an operation that does not exist,
+            // as the caller wrote it (and, as a missing one's, not screened).
+            hub.Set = false;
+            var missing = RestOperationExecutor.OperationNotFound(operationId, requestedSource);
+            return SnippetResult.Fail(missing.Error!, "rest_error", retryable: true);
+        }
 
         // A coded failure (a refused redirect) is a configuration fault, so it is not retried;
         // the uncoded errors (timeouts, transport failures) still are.
@@ -709,6 +723,7 @@ public sealed class McpCallSnippetHandler : ISnippetHandler
 
         var arguments = request.Input.TryGetProperty("arguments", out var a) && a.ValueKind == JsonValueKind.Object
             ? a : EmptyArgs;
+        var gated = false;
         if (_gate is not null && await _gate.ResolveMcpAsync(server, toolName!.Trim(), arguments, ct) is { } hubCall)
         {
             var gate = await _gate.EvaluateAsync(hubCall, ToolCallSurface.Workflow, ct);
@@ -720,11 +735,18 @@ public sealed class McpCallSnippetHandler : ISnippetHandler
             if (!gate.Allowed) return SnippetResult.Fail(gate.Message, gate.RefusalCode, retryable: false);
             // Runs exactly the canonical arguments the gate checked.
             arguments = gate.CanonicalArgs!.Value;
+            gated = true;
         }
 
         try
         {
-            var result = await _mcp.CallAsync(server.McpServerId, toolName!.Trim(), arguments, ct);
+            // A hub server runs only while it is still the one the gate allowed (same id and name, live, one the
+            // caller may see), decided in the query that loads it; otherwise it is an unknown server, and nothing
+            // of it is read. A legacy server runs as before.
+            var result = gated
+                ? await _mcp.CallGatedAsync(new McpCallScope(server.McpServerId, server.Name, _gate!.VisibleServers), toolName!.Trim(), arguments, ct)
+                : await _mcp.CallAsync(server.McpServerId, toolName!.Trim(), arguments, ct);
+            if (result is null) return SnippetResult.Fail(UnknownServer, "not_found");
             return new SnippetResult
             {
                 Success = !result.IsError,

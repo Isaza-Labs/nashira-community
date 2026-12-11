@@ -29,7 +29,12 @@ namespace nashira_backend.Services.Ai.Tools;
 /// </summary>
 public interface IHubOperationHandler
 {
-    Task<JsonElement> ExecuteOperationAsync(string operationId, string source, JsonElement parts, CancellationToken ct);
+    /// <summary>
+    /// Runs the operation on the integration the gate allowed (<paramref name="connectionId"/>). Null when that
+    /// operation, its spec or its integration is not there for the caller any more: the dispatcher answers as
+    /// for a missing one.
+    /// </summary>
+    Task<JsonElement?> ExecuteOperationAsync(Guid connectionId, string operationId, string source, JsonElement parts, CancellationToken ct);
 }
 
 /// <summary>
@@ -38,7 +43,8 @@ public interface IHubOperationHandler
 /// </summary>
 public interface IHubMcpHandler
 {
-    Task<JsonElement> ExecuteOnServerAsync(Guid serverId, JsonElement args, CancellationToken ct);
+    /// <summary>Null when the server is not there for the caller any more: the dispatcher answers as for a missing one.</summary>
+    Task<JsonElement?> ExecuteGatedOnServerAsync(Guid serverId, JsonElement args, CancellationToken ct);
 }
 
 public sealed class ToolDispatcher
@@ -208,10 +214,15 @@ public sealed class ToolDispatcher
 
         var (visible, hidden) = await HubTargetAsync(toolName, args, ct);
         if (visible is not null)
-            return await DispatchHubAsync(entry, toolName, visible, sw, onHubStart, ct);
+        {
+            if (await DispatchHubAsync(entry, toolName, visible, sw, onHubStart, ct) is { } done) return done;
+            // The connection went away, or was hidden from the caller, while the gate handled the call (the gate
+            // found it missing, or its approval or its execution did): from here exactly what a missing one gets.
+            hidden = visible;
+        }
         // Someone else's owner-only connection: the gate records the refusal; everything else (role,
         // confirmation, budget, the answer, the record of the call) is what a missing one gets.
-        if (hidden is not null) await _gate!.EvaluateAsync(hidden, ToolCallSurface.Chat, ct);
+        else if (hidden is not null) await _gate!.EvaluateAsync(hidden, ToolCallSurface.Chat, ct);
 
         var role = _user.Roles.FirstOrDefault() ?? "viewer";
         if (!_permissions.IsAllowed(toolName, role, _user))
@@ -308,7 +319,8 @@ public sealed class ToolDispatcher
         return new ToolCallOutput { Success = false, Result = result };
     }
 
-    private async Task<ToolCallOutput> DispatchHubAsync(
+    // Null: the connection is not there for the caller any more; the caller answers as for a missing one.
+    private async Task<ToolCallOutput?> DispatchHubAsync(
         ToolEntry entry, string toolName, HubToolCall hubCall, System.Diagnostics.Stopwatch sw,
         Func<JsonElement, Task>? onHubStart, CancellationToken ct)
     {
@@ -317,7 +329,7 @@ public sealed class ToolDispatcher
         {
             // A connection that went away between resolution and the gate answers as a missing one.
             _trace.Event(TraceEvent.CategoryTool, $"tool.{toolName}", new { tool = toolName, gate = "hub" }, error: "not found");
-            return new ToolCallOutput { Success = false, Result = HubNotFound(toolName, hubCall, hubCall.GateArgs) };
+            return null;
         }
 
         var mutating = gate.Tier is ToolRiskTier.Write or ToolRiskTier.Destructive;
@@ -329,6 +341,12 @@ public sealed class ToolDispatcher
             // Every gate passed and the tier needs this exact call approved: run only on a consumed
             // approval; otherwise the user is asked (a new pending approval) and nothing runs.
             var approval = await _gate.AuthorizeOrRequestAsync(hubCall, gate, _approvalIds, ConversationId, ct);
+            if (approval.RefusalCode == ToolCallRefusal.NotFound)
+            {
+                // Gone, or hidden from the caller, since the gate allowed it: a missing connection.
+                _trace.Event(TraceEvent.CategoryTool, $"tool.{toolName}", new { tool = toolName, gate = "hub" }, error: "not found");
+                return null;
+            }
             if (approval.Ticket is { } ticket) return ToolCallOutput.NeedsApproval(ticket);
             if (!approval.Authorized)
                 return ToolCallOutput.Refused(approval.RefusalCode!, ToolCallRefusal.Message(approval.RefusalCode!));
@@ -347,13 +365,27 @@ public sealed class ToolDispatcher
 
         var handler = (IToolHandler)_sp.GetRequiredService(entry.HandlerType);
         using var trace = _trace.Begin(TraceEvent.CategoryTool, $"tool.{toolName}", new { tool = toolName, mutating, hub = true });
+        // A target that went away, or was hidden from the caller, after the gate (the handler found nothing when it
+        // read it) is answered exactly as a missing one, unscreened, as the gate's own not-found is.
+        var missing = false;
+        JsonElement Missing()
+        {
+            missing = true;
+            return default;
+        }
         var (result, error, _) = hubCall.Source is { } source && handler is IHubOperationHandler operations
-            ? await RunAsync(toolName, (parts, token) => operations.ExecuteOperationAsync(hubCall.ToolName["operation:".Length..], source, parts, token),
+            ? await RunAsync(toolName, async (parts, token) =>
+                    await operations.ExecuteOperationAsync(hubCall.Connection.Id, hubCall.ToolName["operation:".Length..], source, parts, token) ?? Missing(),
                 canonical, ct)
             : hubCall.Connection.Kind == ConnectionKind.Mcp && handler is IHubMcpHandler servers
-                ? await RunAsync(toolName, (parts, token) => servers.ExecuteOnServerAsync(hubCall.Connection.Id, parts, token),
+                ? await RunAsync(toolName, async (parts, token) => await servers.ExecuteGatedOnServerAsync(hubCall.Connection.Id, parts, token) ?? Missing(),
                     ToolCallGate.ExecutionArgs(hubCall, canonical), ct)
                 : await RunAsync(handler, ToolCallGate.ExecutionArgs(hubCall, canonical), ct);
+        if (missing)
+        {
+            trace.Fail("not found", new { tool = toolName, mutating });
+            return null;
+        }
         if (error is null) trace.Complete(new { tool = toolName, mutating });
         else trace.Fail("the hub tool reported an error", new { tool = toolName, mutating });
         if (mutating) _mutationsUsed++;

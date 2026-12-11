@@ -1,5 +1,6 @@
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Diagnostics;
+using Microsoft.EntityFrameworkCore.Infrastructure;
 using Microsoft.EntityFrameworkCore.InMemory.Query.Internal;
 using Microsoft.EntityFrameworkCore.InMemory.Storage.Internal;
 using Microsoft.EntityFrameworkCore.Query;
@@ -74,9 +75,20 @@ internal sealed class SetWatchDb(DbContextOptions<AppDbContext> options) : AppDb
         var name = $"watch-{Guid.NewGuid()}";
         DbContextOptions<AppDbContext> Options() =>
             new DbContextOptionsBuilder<AppDbContext>().UseInMemoryDatabase(name).AddInterceptors(MaterializedIds.Shared)
-                .ReplaceService<IQueryContextFactory, QueryStartWatch>().Options;
+                .ReplaceService<IQueryContextFactory, QueryStartWatch>()
+                .ReplaceService<IModelCacheKeyFactory, OneModel>().Options;
         return (new SetWatchDb(Options()), () => new AppDbContext(Options()));
     }
+}
+
+/// <summary>
+/// One EF model for the watched context and every plain context on its options (the side context, and any
+/// context production code opens from the request's options, as the gate does to pin a manifest): EF keys its
+/// model by context type, and two models over one in-memory store disagree on a dependent row's key.
+/// </summary>
+internal sealed class OneModel : IModelCacheKeyFactory
+{
+    public object Create(DbContext context, bool designTime) => (typeof(AppDbContext), designTime);
 }
 
 #pragma warning disable EF1001 // the in-memory provider's own factory, extended only to say when a query starts
@@ -98,7 +110,7 @@ internal sealed class QueryStartWatch(QueryContextDependencies dependencies, IIn
 #pragma warning restore EF1001
 
 /// <summary>
-/// The ids of the integrations, MCP servers and integration actions a watched context turned into entities,
+/// The ids of the integrations, MCP servers, integration actions, API specs and prompt skills a watched context turned into entities,
 /// recorded for the test that asked (one instance for every test: a materialization interceptor is part of
 /// EF's internal provider, so an instance per test would build a provider per test).
 /// </summary>
@@ -126,6 +138,8 @@ internal sealed class MaterializedIds : IMaterializationInterceptor
                 case nashira_backend.Data.Models.Integration i: ids.Add(i.IntegrationId); break;
                 case nashira_backend.Data.Models.McpServer m: ids.Add(m.McpServerId); break;
                 case nashira_backend.Data.Models.IntegrationAction a: ids.Add(a.IntegrationActionId); break;
+                case nashira_backend.Data.Models.AiApiSpec spec: ids.Add(spec.AiApiSpecId); break;
+                case nashira_backend.Data.Models.AiPromptSkill skill: ids.Add(skill.AiPromptSkillId); break;
             }
         return entity;
     }

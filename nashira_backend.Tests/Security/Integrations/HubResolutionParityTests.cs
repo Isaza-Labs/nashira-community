@@ -705,7 +705,7 @@ public class HubResolutionParityTests
         }
         async Task<string> StoredAsync(Guid id) =>
             (await store.Db.CallApprovals.AsNoTracking().SingleAsync(a => a.ApprovalId == id)).CredentialBindingId;
-        Task<string> NowAsync() => store.Gate(user).CredentialBindingAsync(call, default);
+        Task<string?> NowAsync() => store.Gate(user).CredentialBindingAsync(call, default);
         async Task RotateAsync(string api)
         {
             var spec = await store.Db.AiApiSpecs.SingleAsync(x => x.Api == api);

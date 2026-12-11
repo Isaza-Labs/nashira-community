@@ -14,6 +14,15 @@ public interface IMcpClient
 {
     Task<IReadOnlyList<McpToolDescriptor>> ListToolsAsync(McpServer server, CancellationToken ct);
     Task<McpCallResult> CallToolAsync(McpServer server, string toolName, JsonElement arguments, CancellationToken ct);
+
+    /// <summary>
+    /// A call whose server's credentials and tokens are read only through <paramref name="scope"/> (null: the
+    /// server while it is live): if it is no longer there for the caller, <see cref="Ai.Enforcement.ConnectionGoneException"/>
+    /// before anything is read or sent. McpClient implements it; the default serves test doubles, which hold no
+    /// stored credentials.
+    /// </summary>
+    Task<McpCallResult> CallToolAsync(McpServer server, string toolName, JsonElement arguments, McpCallScope? scope, CancellationToken ct) =>
+        CallToolAsync(server, toolName, arguments, ct);
 }
 
 // Talks to a remote MCP server over Streamable HTTP using the official SDK.
@@ -73,7 +82,7 @@ public sealed class McpClient : IMcpClient
     internal TimeSpan CallDeadline => _callDeadline;
 
     public Task<IReadOnlyList<McpToolDescriptor>> ListToolsAsync(McpServer server, CancellationToken ct)
-        => WithClientAsync(server, async (client, opCt) =>
+        => WithClientAsync(server, null, async (client, opCt) =>
         {
             var tools = await client.ListToolsAsync((RequestOptions?)null, opCt);
             // Clone: the schema has to outlive the SDK's session document.
@@ -90,7 +99,11 @@ public sealed class McpClient : IMcpClient
 
     public Task<McpCallResult> CallToolAsync(
         McpServer server, string toolName, JsonElement arguments, CancellationToken ct)
-        => WithClientAsync(server, async (client, opCt) =>
+        => CallToolAsync(server, toolName, arguments, null, ct);
+
+    public Task<McpCallResult> CallToolAsync(
+        McpServer server, string toolName, JsonElement arguments, McpCallScope? scope, CancellationToken ct)
+        => WithClientAsync(server, scope, async (client, opCt) =>
         {
             var callParams = new CallToolRequestParams { Name = toolName, Arguments = ToArguments(arguments) };
             var result = await client.CallToolAsync(callParams, opCt);
@@ -100,16 +113,16 @@ public sealed class McpClient : IMcpClient
     // The call deadline and the operation timeout are budgets shorter than the caller's: a redirect
     // whose target check they cut off is a final refusal (GuardedSend), not a timeout.
     private Task<T> WithClientAsync<T>(
-        McpServer server, Func<SdkClient, CancellationToken, Task<T>> op, CancellationToken ct) =>
-        GuardedSend.FinalOnInterruptedRedirectAsync(() => WithClientCoreAsync(server, op, ct), ct);
+        McpServer server, McpCallScope? scope, Func<SdkClient, CancellationToken, Task<T>> op, CancellationToken ct) =>
+        GuardedSend.FinalOnInterruptedRedirectAsync(() => WithClientCoreAsync(server, scope, op, ct), ct);
 
     private async Task<T> WithClientCoreAsync<T>(
-        McpServer server, Func<SdkClient, CancellationToken, Task<T>> op, CancellationToken ct)
+        McpServer server, McpCallScope? scope, Func<SdkClient, CancellationToken, Task<T>> op, CancellationToken ct)
     {
         // One deadline over the whole call, started before the connection is built.
         using var deadline = RequestBudget.Start(ct, _callDeadline);
 
-        var conn = await _factory.CreateAsync(server, deadline.Token);
+        var conn = await _factory.CreateAsync(server, scope, deadline.Token);
 
         using var cts = RequestBudget.Start(deadline.Token, OperationTimeout);
 

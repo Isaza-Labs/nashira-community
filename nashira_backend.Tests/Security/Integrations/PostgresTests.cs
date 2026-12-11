@@ -340,62 +340,89 @@ public sealed class PostgresTests(PostgresDatabase pg) : IClassFixture<PostgresD
         Assert.Equal(Enumerable.Range(1, sequences.Count).Select(i => (long)i), sequences);
     }
 
-    // Holds a decision's commit, after its audit row is saved, until another writer has started its own
-    // write; then gives that writer a bounded moment to read the chain's last sequence. Holding the chain's
-    // lock through the commit, it cannot: the commit goes first and the writer reads after it. Without
-    // that, it reads the stale sequence before the commit, and its own append fails.
+    // Holds a decision's commit, after its audit row is saved, until the test's other writer has started its
+    // own write; then until that writer is waiting for the chain's lock, or has read the chain's last sequence.
+    // Holding the chain's lock through the commit, it cannot read it: the commit goes first and the writer reads
+    // after it. Without that, it reads the stale sequence before the commit, and its own append fails. Only the
+    // test's own writer counts (the audit hooks say which context is writing): any other audit write in the
+    // process, here a decoy writer, is ignored. Release lets the commit go whatever happened (the test's cleanup).
     private sealed class HeldCommit : Microsoft.EntityFrameworkCore.Diagnostics.DbTransactionInterceptor
     {
         public TaskCompletionSource AuditSaved { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
-        public TaskCompletionSource OtherWriterStarted { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
-        public TaskCompletionSource OtherWriterReadSequence { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public TaskCompletionSource<AppDbContext> OtherWriterStarted { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public TaskCompletionSource<AppDbContext> OtherWriterWaiting { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public TaskCompletionSource<AppDbContext> OtherWriterReadSequence { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private readonly TaskCompletionSource _released = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public bool ObservedWaiting { get; private set; }
+        public void Release() => _released.TrySetResult();
         public override async ValueTask<Microsoft.EntityFrameworkCore.Diagnostics.InterceptionResult> TransactionCommittingAsync(
             System.Data.Common.DbTransaction transaction, Microsoft.EntityFrameworkCore.Diagnostics.TransactionEventData eventData,
             Microsoft.EntityFrameworkCore.Diagnostics.InterceptionResult result, CancellationToken cancellationToken = default)
         {
             AuditSaved.TrySetResult();
-            await OtherWriterStarted.Task.WaitAsync(TimeSpan.FromSeconds(10), cancellationToken);
-            // Released only once the other writer is observed waiting for the chain's lock, or has read the
-            // chain's last sequence (which it can only do when the lock is not held through this commit).
-            var deadline = DateTime.UtcNow.AddSeconds(10);
-            while (AuditLogger.WaitingForChain == 0 && !OtherWriterReadSequence.Task.IsCompleted)
-            {
-                if (DateTime.UtcNow > deadline) throw new TimeoutException("the other writer neither waited for the lock nor read the sequence");
-                await Task.Delay(5, cancellationToken);
-            }
-            ObservedWaiting = AuditLogger.WaitingForChain > 0;
+            await Task.WhenAny(OtherWriterStarted.Task, _released.Task).WaitAsync(cancellationToken);
+            // Released only once the writer is observed waiting for the chain's lock, or has read the chain's last
+            // sequence (which it can only do when the lock is not held through this commit), or by the cleanup.
+            await Task.WhenAny(OtherWriterWaiting.Task, OtherWriterReadSequence.Task, _released.Task).WaitAsync(cancellationToken);
+            ObservedWaiting = OtherWriterWaiting.Task.IsCompleted;
             return result;
         }
     }
 
     // Deterministic: while the decision's audit row is written but not committed, another required audit
     // write starts. Holding the chain's lock through the commit makes it wait and append after; releasing
-    // the lock first would let it take the same sequence number and fail.
+    // the lock first would let it take the same sequence number and fail. Every task is started inside one
+    // cleanup scope, under one deadline, and has finished (the held commit released) before the contexts are
+    // disposed or the hooks cleared.
     [PostgresFact]
     public async Task Another_audit_write_during_a_decisions_commit_waits_and_appends_after_it()
     {
+        using var deadline = Deadline();
         var (id, requester) = await PendingOnHubAsync();
         var held = new HeldCommit();
         await using var db1 = pg.NewContext(held);
         await using var db2 = pg.NewContext();
-
-        var deciding = Task.Run(() => Service(db1, requester).DecideAsync(id, true, null, default));
-        await held.AuditSaved.Task;
-        // The other writer starts while the decision is still uncommitted; the decision commits only then.
-        AuditLogger.BeforeChainLock = () => held.OtherWriterStarted.TrySetResult();
-        AuditLogger.ChainSequenceRead = () => held.OtherWriterReadSequence.TrySetResult();
+        await using var decoy = pg.NewContext();
+        var decoyWaiting = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        // Only the test's own writer (db2) moves the held commit; the decoy is only watched for.
+        bool Ours(AppDbContext writer) => ReferenceEquals(writer, db2);
+        Task<CallApproval>? deciding = null;
+        Task? decoyWrite = null;
+        Task? probeWrite = null;
         try
         {
-            await Kit.Audit(db2, new Kit.User(Guid.NewGuid())).LogRequiredAsync("probe", Guid.NewGuid(), "written", new { during = true });
+            deciding = Task.Run(() => Service(db1, requester).DecideAsync(id, true, null, deadline.Token));
+            await held.AuditSaved.Task.WaitAsync(deadline.Token);
+            AuditLogger.BeforeChainLock = writer => { if (Ours(writer)) held.OtherWriterStarted.TrySetResult(writer); };
+            AuditLogger.WaitingForChainChanged = (writer, waiting) =>
+            {
+                if (waiting && ReferenceEquals(writer, decoy)) decoyWaiting.TrySetResult();
+                if (waiting && Ours(writer)) held.OtherWriterWaiting.TrySetResult(writer);
+            };
+            AuditLogger.ChainSequenceRead = writer => { if (Ours(writer)) held.OtherWriterReadSequence.TrySetResult(writer); };
+            // An unrelated audit write first, while the decision is still uncommitted: it waits for the chain's
+            // lock, and must not release the held commit.
+            decoyWrite = Kit.Audit(decoy, new Kit.User(Guid.NewGuid())).LogRequiredAsync("decoy", Guid.NewGuid(), "written", new { decoy = true }, deadline.Token);
+            await decoyWaiting.Task.WaitAsync(deadline.Token);
+            Assert.False(held.OtherWriterStarted.Task.IsCompleted);
+            Assert.False(deciding.IsCompleted);
+            // The test's writer starts while the decision is still uncommitted; the decision commits only then.
+            probeWrite = Kit.Audit(db2, new Kit.User(Guid.NewGuid())).LogRequiredAsync("probe", Guid.NewGuid(), "written", new { during = true }, deadline.Token);
+            await probeWrite.WaitAsync(deadline.Token);
+            await decoyWrite.WaitAsync(deadline.Token);
+            await deciding.WaitAsync(deadline.Token);
         }
         finally
         {
+            held.Release();
+            await SettleAsync(deadline, deciding, decoyWrite, probeWrite);
             AuditLogger.BeforeChainLock = null;
+            AuditLogger.WaitingForChainChanged = null;
             AuditLogger.ChainSequenceRead = null;
         }
-        Assert.True(held.OtherWriterStarted.Task.IsCompleted);
+        Assert.Same(db2, await held.OtherWriterStarted.Task);
         Assert.True(held.ObservedWaiting);
+        Assert.Same(db2, await held.OtherWriterWaiting.Task);
         Assert.Equal(CallApprovalStatus.Approved, (await deciding).Status);
 
         await using var check = pg.NewContext();
@@ -406,31 +433,132 @@ public sealed class PostgresTests(PostgresDatabase pg) : IClassFixture<PostgresD
         Assert.True(probe.Sequence > decision.Sequence);
     }
 
-    // A row lock held elsewhere makes the statement wait past the expiry; the database clock decides.
-    private async Task<NpgsqlTransaction> LockAsync(NpgsqlConnection connection, Guid approvalId)
+    // ── held up past the expiry by a row lock ───────────────────────────────
+
+    // One deadline for a whole test: the lock, every probe and the operation under test.
+    private static CancellationTokenSource Deadline() => new(TimeSpan.FromSeconds(60));
+
+    // A row lock held elsewhere, so that the statement under test waits on it.
+    private static async Task<NpgsqlTransaction> LockAsync(NpgsqlConnection connection, Guid approvalId, CancellationToken ct)
     {
-        await connection.OpenAsync();
-        var tx = await connection.BeginTransactionAsync();
+        await connection.OpenAsync(ct);
+        var tx = await connection.BeginTransactionAsync(ct);
         await using var cmd = new NpgsqlCommand("SELECT 1 FROM call_approvals WHERE \"ApprovalId\" = @id FOR UPDATE", connection, tx);
         cmd.Parameters.AddWithValue("id", approvalId);
-        await cmd.ExecuteScalarAsync();
+        await cmd.ExecuteScalarAsync(ct);
         return tx;
+    }
+
+    // The expiry, set from the database's own clock (committed, before anything is locked): far enough ahead that
+    // the setup is done well before it, near enough that the test does not wait long.
+    private async Task ExpireByDatabaseClockInAsync(Guid approvalId, int seconds, CancellationToken ct)
+    {
+        await using var connection = new NpgsqlConnection(pg.ConnectionString);
+        await connection.OpenAsync(ct);
+        await using var cmd = new NpgsqlCommand(
+            "UPDATE call_approvals SET \"ExpiresAt\" = clock_timestamp() + make_interval(secs => @s) WHERE \"ApprovalId\" = @id", connection);
+        cmd.Parameters.AddWithValue("s", seconds);
+        cmd.Parameters.AddWithValue("id", approvalId);
+        Assert.Equal(1, await cmd.ExecuteNonQueryAsync(ct));
+    }
+
+    // The backend the operation under test will run its statements on (the context keeps this connection open).
+    private static async Task<int> BackendOfAsync(AppDbContext db, CancellationToken ct)
+    {
+        await db.Database.OpenConnectionAsync(ct);
+        return ((NpgsqlConnection)db.Database.GetDbConnection()).ProcessID;
+    }
+
+    // Until the operation's own backend is running its UPDATE of call_approvals and is blocked by the locker,
+    // observed together with the database clock in one statement: the precondition is that this happens while
+    // the approval is still unexpired, so the update passed its own WHERE clause before the expiry and only the
+    // check after its wait can refuse it. Anything else (expired first, or the operation finished without
+    // waiting) is a failed setup, and the test fails rather than passing on the ordinary expiry path.
+    private async Task WaitUntilBlockedWhileUnexpiredAsync(int operationPid, int lockerPid, Guid approvalId, Task operation, CancellationToken ct)
+    {
+        await using var probe = new NpgsqlConnection(pg.ConnectionString);
+        await probe.OpenAsync(ct);
+        while (true)
+        {
+            await using var cmd = new NpgsqlCommand("""
+                SELECT EXISTS (SELECT 1 FROM pg_stat_activity
+                                WHERE pid = @op AND @locker = ANY(pg_blocking_pids(pid)) AND query ILIKE '%UPDATE call_approvals%'),
+                       (SELECT "ExpiresAt" > clock_timestamp() FROM call_approvals WHERE "ApprovalId" = @id)
+                """, probe);
+            cmd.Parameters.AddWithValue("op", operationPid);
+            cmd.Parameters.AddWithValue("locker", lockerPid);
+            cmd.Parameters.AddWithValue("id", approvalId);
+            await using var reader = await cmd.ExecuteReaderAsync(ct);
+            await reader.ReadAsync(ct);
+            var (blocked, unexpired) = (reader.GetBoolean(0), reader.GetBoolean(1));
+            if (blocked && unexpired) return;
+            if (!unexpired) Assert.Fail("setup: the approval expired before its update was seen waiting on the lock");
+            if (operation.IsCompleted) Assert.Fail("setup: the operation finished without waiting on the lock");
+            await Task.Delay(25, ct);
+        }
+    }
+
+    // Until the database's own clock is past the approval's expiry (read without the row lock).
+    private async Task WaitUntilExpiredByDatabaseClockAsync(Guid approvalId, CancellationToken ct)
+    {
+        await using var probe = new NpgsqlConnection(pg.ConnectionString);
+        await probe.OpenAsync(ct);
+        while (true)
+        {
+            await using var cmd = new NpgsqlCommand(
+                "SELECT \"ExpiresAt\" <= clock_timestamp() FROM call_approvals WHERE \"ApprovalId\" = @id", probe);
+            cmd.Parameters.AddWithValue("id", approvalId);
+            if ((bool)(await cmd.ExecuteScalarAsync(ct))!) return;
+            await Task.Delay(25, ct);
+        }
+    }
+
+    // Every task the test started has finished before its contexts are disposed or its hooks cleared: waited
+    // for (bounded), and if one overruns, the test's deadline is cancelled and it is waited for again (bounded).
+    // Their outcomes are asserted by the test, or were the reason it is leaving early.
+    private static async Task SettleAsync(CancellationTokenSource deadline, params Task?[] started)
+    {
+        var tasks = started.OfType<Task>().ToArray();
+        if (tasks.Length == 0) return;
+        var all = Task.WhenAll(tasks);
+        if (await Task.WhenAny(all, Task.Delay(TimeSpan.FromSeconds(15))) != all)
+        {
+            await deadline.CancelAsync();
+            await Task.WhenAny(all, Task.Delay(TimeSpan.FromSeconds(15)));
+        }
+        _ = all.Exception;
     }
 
     [PostgresFact]
     public async Task A_decision_held_up_past_the_expiry_by_the_database_leaves_the_approval_expired()
     {
-        var (id, requester) = await PendingOnHubAsync(TimeSpan.FromSeconds(2));
+        using var deadline = Deadline();
+        var (id, requester) = await PendingOnHubAsync();
+        await ExpireByDatabaseClockInAsync(id, 5, deadline.Token);
         await using var locker = new NpgsqlConnection(pg.ConnectionString);
-        var tx = await LockAsync(locker, id);
         await using var db = pg.NewContext();
-        var deciding = Task.Run(() => Service(db, requester).DecideAsync(id, true, null, default));
+        var pid = await BackendOfAsync(db, deadline.Token);
+        // The service's own clock is fixed now, before the expiry: only the database's clock can see it pass.
+        var service = Service(db, requester);
+        NpgsqlTransaction? tx = null;
+        Task<CallApproval>? deciding = null;
+        try
+        {
+            tx = await LockAsync(locker, id, deadline.Token);
+            deciding = Task.Run(() => service.DecideAsync(id, true, null, deadline.Token));
+            // The decision's update is waiting on the row lock while the approval is unexpired, and still
+            // waiting once the database clock is past the expiry.
+            await WaitUntilBlockedWhileUnexpiredAsync(pid, locker.ProcessID, id, deciding, deadline.Token);
+            await WaitUntilExpiredByDatabaseClockAsync(id, deadline.Token);
+            Assert.False(deciding.IsCompleted);
+        }
+        finally
+        {
+            if (tx is not null) await tx.RollbackAsync();
+            await SettleAsync(deadline, deciding);
+        }
 
-        await Task.Delay(TimeSpan.FromSeconds(3));
-        Assert.False(deciding.IsCompleted);
-        await tx.RollbackAsync();
-
-        var refused = await Assert.ThrowsAsync<nashira_backend.Exceptions.ValidationException>(() => deciding);
+        var refused = await Assert.ThrowsAsync<nashira_backend.Exceptions.ValidationException>(() => deciding!);
         Assert.Equal(CallApprovalService.ExpiredCode, refused.Code);
         await using var check = pg.NewContext();
         var row = await check.CallApprovals.AsNoTracking().SingleAsync(a => a.ApprovalId == id);
@@ -441,17 +569,32 @@ public sealed class PostgresTests(PostgresDatabase pg) : IClassFixture<PostgresD
     [PostgresFact]
     public async Task A_consume_held_up_past_the_expiry_by_the_database_authorizes_nothing()
     {
-        var (id, b) = await ApprovedAsync(DateTime.UtcNow.AddSeconds(2));
+        using var deadline = Deadline();
+        var (id, b) = await ApprovedAsync(DateTime.UtcNow.AddMinutes(10));
+        await ExpireByDatabaseClockInAsync(id, 5, deadline.Token);
         await using var locker = new NpgsqlConnection(pg.ConnectionString);
-        var tx = await LockAsync(locker, id);
         await using var db = pg.NewContext();
-        var consuming = Task.Run(() => Service(db, b.RequesterUserId).ConsumeAsync(id, b, default));
+        var pid = await BackendOfAsync(db, deadline.Token);
+        var service = Service(db, b.RequesterUserId);
+        NpgsqlTransaction? tx = null;
+        Task<bool>? consuming = null;
+        try
+        {
+            tx = await LockAsync(locker, id, deadline.Token);
+            consuming = Task.Run(() => service.ConsumeAsync(id, b, deadline.Token));
+            // The consume's update is waiting on the row lock while the approval is unexpired, and still waiting
+            // once the database clock is past the expiry.
+            await WaitUntilBlockedWhileUnexpiredAsync(pid, locker.ProcessID, id, consuming, deadline.Token);
+            await WaitUntilExpiredByDatabaseClockAsync(id, deadline.Token);
+            Assert.False(consuming.IsCompleted);
+        }
+        finally
+        {
+            if (tx is not null) await tx.RollbackAsync();
+            await SettleAsync(deadline, consuming);
+        }
 
-        await Task.Delay(TimeSpan.FromSeconds(3));
-        Assert.False(consuming.IsCompleted);
-        await tx.RollbackAsync();
-
-        Assert.False(await consuming);
+        Assert.False(await consuming!);
         await using var check = pg.NewContext();
         Assert.Null((await check.CallApprovals.AsNoTracking().SingleAsync(a => a.ApprovalId == id)).ConsumedAt);
     }
@@ -926,6 +1069,255 @@ public sealed class PostgresTests(PostgresDatabase pg) : IClassFixture<PostgresD
         {
             await using var db = pg.NewContext();
             db.Integrations.RemoveRange(await db.Integrations.Where(i => i.Name.EndsWith(" " + tag)).ToListAsync());
+            await db.SaveChangesAsync();
+        }
+    }
+
+    // ── the catalogs and the reloads decide visibility in the query that reads ──
+
+    // Records every command as sent (the database still answers it).
+    private sealed class SqlLog : Microsoft.EntityFrameworkCore.Diagnostics.DbCommandInterceptor
+    {
+        public List<string> Text { get; } = [];
+        public override ValueTask<Microsoft.EntityFrameworkCore.Diagnostics.InterceptionResult<System.Data.Common.DbDataReader>> ReaderExecutingAsync(
+            System.Data.Common.DbCommand command, Microsoft.EntityFrameworkCore.Diagnostics.CommandEventData eventData,
+            Microsoft.EntityFrameworkCore.Diagnostics.InterceptionResult<System.Data.Common.DbDataReader> result, CancellationToken cancellationToken = default)
+        {
+            lock (Text) Text.Add(command.CommandText);
+            return base.ReaderExecutingAsync(command, eventData, result, cancellationToken);
+        }
+    }
+
+    private sealed class OneApiIndex(string api) : Services.Ai.Specs.IApiSpecIndex
+    {
+        private readonly Services.Ai.Specs.ApiOperation[] _ops = [new() { OperationId = "get_" + api, Api = api, Method = "GET", Path = "/status" }];
+        public Task EnsureLoadedAsync(CancellationToken ct = default) => Task.CompletedTask;
+        public Task ReloadAsync(CancellationToken ct = default) => Task.CompletedTask;
+        public IReadOnlyList<Services.Ai.Specs.ApiOperation> All() => _ops;
+        public IReadOnlyList<Services.Ai.Specs.ApiOperation> Search(string keyword, string? api = null, string? method = null) => _ops;
+        public Services.Ai.Specs.ApiOperation? GetByOperationId(string operationId) => _ops.FirstOrDefault(o => o.OperationId == operationId);
+    }
+
+    private static Data.Models.Integration HubRow(string name, string visibility, Guid owner, bool active = true) => new()
+    {
+        IntegrationId = Guid.NewGuid(), Name = name, Slug = name, Type = "generic", BaseUrl = "https://" + name + ".example.test", IsActive = active,
+        Enabled = true, Origin = ConnectionOrigin.Hub, OwnerUserId = owner, Visibility = visibility, AuthConfig = """{"token":"integration-secret"}""",
+        CreatedAt = DateTime.UtcNow, UpdatedAt = DateTime.UtcNow,
+    };
+
+    private static AiApiSpec SpecRow(string api, Guid? integration) => new()
+    {
+        AiApiSpecId = Guid.NewGuid(), Api = api, Content = "openapi: 3.0.0", OperationCount = 1, IntegrationId = integration, AuthType = "bearer",
+        AuthConfig = """{"token":"spec-secret"}""", IsActive = true, CreatedAt = DateTime.UtcNow, UpdatedAt = DateTime.UtcNow,
+    };
+
+    // The spec list and the skill catalog on Npgsql: only what the caller may see, and the SQL selects the
+    // protected columns (spec content and auth configuration never; skill content) only under the caller's
+    // visibility predicate, in the same command.
+    [PostgresFact]
+    public async Task The_catalogs_read_protected_columns_only_under_the_callers_visibility()
+    {
+        var tag = Guid.NewGuid().ToString("N")[..8];
+        var me = Kit.NewUser("operator");
+        var shared = HubRow("shared-" + tag, ConnectionVisibility.Shared, Guid.NewGuid());
+        var mine = HubRow("mine-" + tag, ConnectionVisibility.OwnerOnly, me.UserId);
+        var hidden = HubRow("hidden-" + tag, ConnectionVisibility.OwnerOnly, Guid.NewGuid());
+        var gone = HubRow("gone-" + tag, ConnectionVisibility.Shared, Guid.NewGuid(), active: false);
+        try
+        {
+            await using (var db = pg.NewContext())
+            {
+                db.Integrations.AddRange(shared, mine, hidden, gone);
+                foreach (var i in new[] { shared, mine, hidden, gone })
+                {
+                    db.AiApiSpecs.Add(SpecRow("api-" + i.Name, i.IntegrationId));
+                    db.AiPromptSkills.Add(new AiPromptSkill
+                    {
+                        AiPromptSkillId = Guid.NewGuid(), Name = "skill-" + i.Name, Content = "# skill\nbody", IntegrationId = i.IntegrationId, IsActive = true,
+                        CreatedAt = DateTime.UtcNow, UpdatedAt = DateTime.UtcNow,
+                    });
+                }
+                await db.SaveChangesAsync();
+            }
+            var log = new SqlLog();
+            await using (var db = pg.NewContext(log))
+            {
+                var list = await new Services.Ai.Tools.Handlers.ListSpecsHandler(db, me, Configuration.Modules.ModuleSelection.Parse(null), new OneApiIndex("none"))
+                    .ExecuteAsync(System.Text.Json.JsonSerializer.SerializeToElement(new { }), default);
+                var apis = list.GetProperty("specs").EnumerateArray().Select(e => e.GetProperty("api").GetString()!).Where(a => a.EndsWith(tag)).OrderBy(a => a, StringComparer.Ordinal);
+                Assert.Equal(new[] { "api-mine-" + tag, "api-shared-" + tag }, apis);
+                var skills = (await new Services.Ai.Skills.ScopedSkillCatalog(db, new OneApiIndex("none"), me).ListAsync(default))
+                    .Select(k => k.Name).Where(n => n.EndsWith(tag)).OrderBy(n => n, StringComparer.Ordinal);
+                Assert.Equal(new[] { "skill-mine-" + tag, "skill-shared-" + tag }, skills);
+            }
+            var specSql = Assert.Single(log.Text, t => t.Contains("FROM ai_api_specs", StringComparison.Ordinal));
+            Assert.DoesNotContain(".\"Content\"", specSql);
+            Assert.DoesNotContain(".\"AuthConfig\"", specSql);
+            Assert.Contains("integrations", specSql);
+            var skillSql = Assert.Single(log.Text, t => t.Contains("FROM ai_prompt_skills", StringComparison.Ordinal) && t.Contains(".\"Content\"", StringComparison.Ordinal));
+            Assert.Contains("integrations", skillSql);
+            Assert.Contains("\"OwnerUserId\"", skillSql);
+        }
+        finally
+        {
+            await using var db = pg.NewContext();
+            db.AiPromptSkills.RemoveRange(await db.AiPromptSkills.Where(k => k.Name.EndsWith(tag)).ToListAsync());
+            db.AiApiSpecs.RemoveRange(await db.AiApiSpecs.Where(x => x.Api.EndsWith(tag)).ToListAsync());
+            db.Integrations.RemoveRange(await db.Integrations.Where(i => i.Name.EndsWith(tag)).ToListAsync());
+            await db.SaveChangesAsync();
+        }
+    }
+
+    // The caller-aware reloads translate and decide on Npgsql: the REST executor's spec and integration, the MCP
+    // lookup by name, the gated MCP load, and the credential binding of an approval (with an owner and without).
+    [PostgresFact]
+    public async Task The_reloads_carry_the_callers_visibility_on_postgres()
+    {
+        var tag = Guid.NewGuid().ToString("N")[..8];
+        var me = Kit.NewUser("operator");
+        var visible = HubRow("visible-" + tag, ConnectionVisibility.Shared, Guid.NewGuid());
+        var hidden = HubRow("hidden-" + tag, ConnectionVisibility.OwnerOnly, Guid.NewGuid());
+        McpServer Server(string name, string visibility, Guid? owner, string origin) => new()
+        {
+            McpServerId = Guid.NewGuid(), Name = name, Url = "https://" + name + ".example.test/mcp", IsActive = true, Enabled = true, Origin = origin,
+            OwnerUserId = owner, Visibility = visibility, Status = Data.Models.Integration.StatusHealthy, CreatedAt = DateTime.UtcNow, UpdatedAt = DateTime.UtcNow,
+        };
+        var shownServer = Server("srv-" + tag, ConnectionVisibility.Shared, Guid.NewGuid(), ConnectionOrigin.Hub);
+        var legacyServer = Server("legacy-" + tag, ConnectionVisibility.Shared, null, ConnectionOrigin.Legacy);
+        var hiddenServer = Server("secret-" + tag, ConnectionVisibility.OwnerOnly, Guid.NewGuid(), ConnectionOrigin.Hub);
+        try
+        {
+            await using (var db = pg.NewContext())
+            {
+                db.Integrations.AddRange(visible, hidden);
+                db.AiApiSpecs.AddRange(SpecRow("rest-visible-" + tag, visible.IntegrationId), SpecRow("rest-hidden-" + tag, hidden.IntegrationId));
+                db.McpServers.AddRange(shownServer, legacyServer, hiddenServer);
+                foreach (var s in new[] { shownServer, hiddenServer })
+                    db.McpTools.Add(new McpTool { McpToolId = Guid.NewGuid(), McpServerId = s.McpServerId, Name = "list_vms", Enabled = true, IsActive = true, CreatedAt = DateTime.UtcNow, UpdatedAt = DateTime.UtcNow });
+                await db.SaveChangesAsync();
+            }
+            await using (var db = pg.NewContext())
+            {
+                async Task<Services.Ai.RestExecutor.RestExecutionResult> Run(string api, ReloadVisibilityTests.OkHttp http) =>
+                    await ReloadVisibilityTests.Executor(db, me, new OneApiIndex(api), new(), http, new())
+                        .ExecuteAsync("get_" + api, System.Text.Json.JsonDocument.Parse("{}").RootElement, System.Text.Json.JsonDocument.Parse("{}").RootElement,
+                            System.Text.Json.JsonDocument.Parse("null").RootElement, default);
+                var http = new ReloadVisibilityTests.OkHttp();
+                Assert.True((await Run("rest-visible-" + tag, http)).Success);
+                Assert.Equal(1, http.Requests);
+                var refused = await Run("rest-hidden-" + tag, http);
+                Assert.Equal($"operation 'get_rest-hidden-{tag}' not found", refused.Error);
+                Assert.Equal(1, http.Requests);
+
+                Assert.Equal(shownServer.McpServerId, (await ConnectionVisibilityFilters.LookupMcpServerAsync(db, me, shownServer.Name, default)).Server!.McpServerId);
+                Assert.Equal(legacyServer.McpServerId, (await ConnectionVisibilityFilters.LookupMcpServerAsync(db, null, legacyServer.Name, default)).Server!.McpServerId);
+
+                var transport = new ReloadVisibilityTests.Transport();
+                var service = new Services.Mcp.McpServerService(db, transport, Microsoft.Extensions.Logging.Abstractions.NullLogger<Services.Mcp.McpServerService>.Instance);
+                var args = System.Text.Json.JsonDocument.Parse("{}").RootElement;
+                Assert.NotNull(await service.CallGatedAsync(new Services.Mcp.McpCallScope(shownServer.McpServerId, shownServer.Name, me), "list_vms", args, default));
+                Assert.Null(await service.CallGatedAsync(new Services.Mcp.McpCallScope(hiddenServer.McpServerId, hiddenServer.Name, me), "list_vms", args, default));
+                Assert.Equal(1, transport.Calls);
+
+                var gate = ReloadVisibilityTests.RealGate(db, me, new OneApiIndex("none"));
+                var shownCall = (await gate.ResolveMcpAsync(shownServer, "list_vms", args, default))!;
+                var hiddenCall = (await gate.ResolveMcpAsync(hiddenServer, "list_vms", args, default))!;
+                Assert.NotNull(await gate.CredentialBindingAsync(shownCall, default));
+                Assert.Null(await gate.CredentialBindingAsync(hiddenCall, default));
+            }
+        }
+        finally
+        {
+            await using var db = pg.NewContext();
+            db.McpTools.RemoveRange(await db.McpTools.Where(t => t.McpServerId == shownServer.McpServerId || t.McpServerId == hiddenServer.McpServerId).ToListAsync());
+            db.McpServers.RemoveRange(await db.McpServers.Where(x => x.Name.EndsWith(tag)).ToListAsync());
+            db.AiApiSpecs.RemoveRange(await db.AiApiSpecs.Where(x => x.Api.EndsWith(tag)).ToListAsync());
+            db.Integrations.RemoveRange(await db.Integrations.Where(i => i.Name.EndsWith(tag)).ToListAsync());
+            await db.SaveChangesAsync();
+        }
+    }
+
+    // The credential reads below the call, on the relational provider: the MCP connection factory's linked credential
+    // and the integration auth applier's are read through their connection as it is now (live, visible to the
+    // caller, still linked), and the approval binding reads a credential's fields and an operation's spec (bound
+    // to the connection) the same way. Someone else's owner-only connection, linked to the same credential, is a
+    // missing one.
+    [PostgresFact]
+    public async Task The_credential_reads_go_through_the_callers_live_connection_on_postgres()
+    {
+        var tag = Guid.NewGuid().ToString("N")[..8];
+        var me = Kit.NewUser("operator");
+        var credential = new Credential
+        {
+            CredentialId = Guid.NewGuid(), Name = "cred-" + tag, Type = "token", AuthMethod = Credential.AuthMethodToken, EncryptedToken = [1, 2, 3],
+            IsActive = true, CreatedAt = DateTime.UtcNow, UpdatedAt = DateTime.UtcNow,
+        };
+        var visible = HubRow("visible-" + tag, ConnectionVisibility.Shared, Guid.NewGuid());
+        var hidden = HubRow("hidden-" + tag, ConnectionVisibility.OwnerOnly, Guid.NewGuid());
+        visible.AuthCredentialId = hidden.AuthCredentialId = credential.CredentialId;
+        visible.AuthConfig = hidden.AuthConfig = """{"method":"bearer"}""";
+        McpServer Server(string name, string visibility) => new()
+        {
+            McpServerId = Guid.NewGuid(), Name = name, Url = "https://" + name + ".example.test/mcp", IsActive = true, Enabled = true, Origin = ConnectionOrigin.Hub,
+            OwnerUserId = Guid.NewGuid(), Visibility = visibility, AuthType = McpServer.AuthBearer, AuthCredentialId = credential.CredentialId,
+            Status = Data.Models.Integration.StatusHealthy, CreatedAt = DateTime.UtcNow, UpdatedAt = DateTime.UtcNow,
+        };
+        var shownServer = Server("srv-" + tag, ConnectionVisibility.Shared);
+        var hiddenServer = Server("secret-" + tag, ConnectionVisibility.OwnerOnly);
+        try
+        {
+            await using (var db = pg.NewContext())
+            {
+                db.Credentials.Add(credential);
+                db.Integrations.AddRange(visible, hidden);
+                db.AiApiSpecs.Add(SpecRow("rest-visible-" + tag, visible.IntegrationId));
+                db.McpServers.AddRange(shownServer, hiddenServer);
+                foreach (var s in new[] { shownServer, hiddenServer })
+                    db.McpTools.Add(new McpTool { McpToolId = Guid.NewGuid(), McpServerId = s.McpServerId, Name = "list_vms", Enabled = true, IsActive = true, CreatedAt = DateTime.UtcNow, UpdatedAt = DateTime.UtcNow });
+                await db.SaveChangesAsync();
+            }
+            await using (var db = pg.NewContext())
+            {
+                var protector = new CredentialReloadTests.CountingProtector();
+                var factory = new Services.Mcp.McpConnectionFactory(protector, new RedirectRefusalMappingTests.AllowAllGuard(), new CredentialReloadTests.CountingTokens(), db,
+                    Microsoft.Extensions.Logging.Abstractions.NullLogger<Services.Mcp.McpConnectionFactory>.Instance);
+                var connection = await factory.CreateAsync(shownServer, new Services.Mcp.McpCallScope(shownServer.McpServerId, shownServer.Name, me), default);
+                Assert.StartsWith("Bearer ", connection.Headers["Authorization"]);
+                var decrypts = protector.Decrypts;
+                await Assert.ThrowsAsync<ConnectionGoneException>(() =>
+                    factory.CreateAsync(hiddenServer, new Services.Mcp.McpCallScope(hiddenServer.McpServerId, hiddenServer.Name, me), default));
+                Assert.Equal(decrypts, protector.Decrypts);
+
+                var applier = new Services.Integration.IntegrationAuthApplier(new RedirectRefusalMappingTests.PassthroughSecrets(),
+                    new CredentialReloadTests.NoIntegrationOAuth(), db, protector, me,
+                    Microsoft.Extensions.Logging.Abstractions.NullLogger<Services.Integration.IntegrationAuthApplier>.Instance);
+                using var shown = new HttpRequestMessage(HttpMethod.Get, "https://visible.example.test/");
+                await applier.ApplyAsync(shown, visible, default);
+                Assert.Equal("Bearer", shown.Headers.Authorization?.Scheme);
+                decrypts = protector.Decrypts;
+                using var refused = new HttpRequestMessage(HttpMethod.Get, "https://hidden.example.test/");
+                await Assert.ThrowsAsync<ConnectionGoneException>(() => applier.ApplyAsync(refused, hidden, default));
+                Assert.Equal(decrypts, protector.Decrypts);
+                Assert.Null(refused.Headers.Authorization);
+
+                var args = System.Text.Json.JsonDocument.Parse("{}").RootElement;
+                var gate = ReloadVisibilityTests.RealGate(db, me, new OneApiIndex("rest-visible-" + tag));
+                var mcpCall = (await gate.ResolveMcpAsync(shownServer, "list_vms", args, default))!;
+                Assert.NotNull(await gate.CredentialBindingAsync(mcpCall, default));
+                var operationCall = (await gate.ResolveOperationAsync("get_rest-visible-" + tag, null, args, default))!;
+                Assert.NotNull(await gate.CredentialBindingAsync(operationCall, default));
+                var hiddenCall = (await gate.ResolveMcpAsync(hiddenServer, "list_vms", args, default))!;
+                Assert.Null(await gate.CredentialBindingAsync(hiddenCall, default));
+            }
+        }
+        finally
+        {
+            await using var db = pg.NewContext();
+            db.McpTools.RemoveRange(await db.McpTools.Where(t => t.McpServerId == shownServer.McpServerId || t.McpServerId == hiddenServer.McpServerId).ToListAsync());
+            db.McpServers.RemoveRange(await db.McpServers.Where(x => x.Name.EndsWith(tag)).ToListAsync());
+            db.AiApiSpecs.RemoveRange(await db.AiApiSpecs.Where(x => x.Api.EndsWith(tag)).ToListAsync());
+            db.Integrations.RemoveRange(await db.Integrations.Where(i => i.Name.EndsWith(tag)).ToListAsync());
+            db.Credentials.RemoveRange(await db.Credentials.Where(c => c.Name.EndsWith(tag)).ToListAsync());
             await db.SaveChangesAsync();
         }
     }

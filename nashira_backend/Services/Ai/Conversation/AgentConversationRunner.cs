@@ -400,7 +400,7 @@ public sealed class AgentConversationRunner
                     }
                     callWatch.Stop();
                     toolCalls.Add(new ToolTelemetryEntry(
-                        tc.Name, hubDisplay ?? tc.Arguments, output.Success, output.Result, (int)callWatch.ElapsedMilliseconds));
+                        tc.Name, hubDisplay ?? tc.Arguments, output.Success, output.Result, (int)callWatch.ElapsedMilliseconds, output.Untrusted));
                     await sink.ToolResultAsync(tc.Name, output, ct);
                     roundResults.Add(new LlmMessage
                     {

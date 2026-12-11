@@ -46,11 +46,16 @@ public sealed class McpCallHandler : IToolHandler, IHubMcpHandler
         "first to get the server name, the tool name and the argument schema.";
     public JsonElement ParametersSchema => Schema;
 
-    public Task<JsonElement> ExecuteAsync(JsonElement args, CancellationToken ct) => RunAsync(args, null, ct);
+    public async Task<JsonElement> ExecuteAsync(JsonElement args, CancellationToken ct) => (await RunAsync(args, null, ct))!.Value;
 
-    public Task<JsonElement> ExecuteOnServerAsync(Guid serverId, JsonElement args, CancellationToken ct) => RunAsync(args, serverId, ct);
+    /// <summary>The hub path by server id; a server that is not there for the caller answers as a missing one.</summary>
+    public async Task<JsonElement> ExecuteOnServerAsync(Guid serverId, JsonElement args, CancellationToken ct) =>
+        await RunAsync(args, serverId, ct) ?? UnknownServer(Str(args, "server")?.Trim() ?? string.Empty);
 
-    private async Task<JsonElement> RunAsync(JsonElement args, Guid? gateServerId, CancellationToken ct)
+    public Task<JsonElement?> ExecuteGatedOnServerAsync(Guid serverId, JsonElement args, CancellationToken ct) => RunAsync(args, serverId, ct);
+
+    // Null only on the hub path, for a server that is not there for the caller (gone, renamed, hidden).
+    private async Task<JsonElement?> RunAsync(JsonElement args, Guid? gateServerId, CancellationToken ct)
     {
         var serverName = Str(args, "server")?.Trim();
         if (string.IsNullOrWhiteSpace(serverName)) return Err("server is required");
@@ -74,7 +79,7 @@ public sealed class McpCallHandler : IToolHandler, IHubMcpHandler
             // Renamed since, it is no longer the server the call named.
             if (server is null || server.Origin != Data.Models.ConnectionOrigin.Hub || server.Name != serverName
                 || Enforcement.ConnectionVisibilityFilters.HiddenFrom(server, _user))
-                return UnknownServer(serverName);
+                return null;
         }
         else
         {
@@ -101,7 +106,7 @@ public sealed class McpCallHandler : IToolHandler, IHubMcpHandler
             var result = gateServerId is null
                 ? await _service.CallAsync(server.McpServerId, toolName!, arguments, ct)
                 : await _service.CallGatedAsync(new Mcp.McpCallScope(server.McpServerId, serverName, _user), toolName!, arguments, ct);
-            if (result is null) return UnknownServer(serverName);
+            if (result is null) return gateServerId is null ? UnknownServer(serverName) : null;
 
             // The server's own error flag is surfaced as a normal result, not an
             // exception: "the tool ran and reported a problem" is information the

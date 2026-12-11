@@ -36,7 +36,7 @@ public static class ArgScreening
 
         // Credentials go nowhere from here, whatever the tier.
         foreach (var s in strings)
-            if (CredentialShapes.LooksLikeCredential(s) || HighEntropy(s))
+            if (SensitiveValue(s))
                 return ArgVerdict.Refused("credential", "credential_value");
 
         if (inputSchemaJson is not null)
@@ -103,6 +103,13 @@ public static class ArgScreening
             return true;
         }
     }
+
+    /// <summary>
+    /// A value that is, or looks like, secret material: a recognized credential shape, or a high-entropy token. The
+    /// one predicate behind both the refusal above and the redaction of what is shown or recorded of the arguments
+    /// (<see cref="ArgsPreview"/>), so nothing refused as a secret can still appear in a preview.
+    /// </summary>
+    public static bool SensitiveValue(string s) => CredentialShapes.LooksLikeCredential(s) || HighEntropy(s);
 
     /// <summary>
     /// A long, unbroken, mixed-class token with the entropy of a random secret (base64 or similar). Hex

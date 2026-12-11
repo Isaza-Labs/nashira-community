@@ -4,6 +4,7 @@ using System.Text.Json;
 using System.Text.Json.Serialization;
 using Microsoft.EntityFrameworkCore;
 using nashira_backend.Data.Db;
+using nashira_backend.Services.Ai.Enforcement;
 using nashira_backend.Services.Ai.Secrets;
 using nashira_backend.Services.Identity;
 using nashira_backend.Services.Security;
@@ -206,8 +207,18 @@ public sealed class IntegrationAuthApplier : IIntegrationAuthApplier
 
         if (integration.AuthCredentialId is { } credentialId)
         {
+            // The linked credential is read only through its integration as it is now: live, one the caller may
+            // see, and still linked to this credential, decided in the query that reads it. An integration gone
+            // since it was loaded is a missing one: nothing about the credential is read, nothing is sent.
+            var integrationId = integration.IntegrationId;
+            var through = _db.Integrations.AsNoTracking()
+                .Where(i => i.IntegrationId == integrationId && i.IsActive && i.AuthCredentialId == credentialId)
+                .VisibleTo(_user)
+                .Select(i => i.AuthCredentialId);
             var credential = await _db.Credentials.AsNoTracking()
-                .FirstOrDefaultAsync(c => c.CredentialId == credentialId && c.IsActive, ct);
+                .FirstOrDefaultAsync(c => c.CredentialId == credentialId && c.IsActive && through.Any(id => id == c.CredentialId), ct);
+            // No credential: either it was deleted (as before, below), or the integration is gone for the caller.
+            if (credential is null && !await through.AnyAsync(ct)) throw new ConnectionGoneException();
 
             if (credential is null)
             {

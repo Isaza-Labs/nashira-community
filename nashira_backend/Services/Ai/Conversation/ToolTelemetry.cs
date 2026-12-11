@@ -5,8 +5,9 @@ namespace nashira_backend.Services.Ai.Conversation;
 
 // One tool call as it will be recorded: the arguments that went out, whether it
 // worked, and what came back.
+// Untrusted: the result is a hub connection's data (screened, read by the model only inside a fence).
 public sealed record ToolTelemetryEntry(
-    string Name, JsonElement Arguments, bool Ok, JsonElement Result, int ElapsedMs);
+    string Name, JsonElement Arguments, bool Ok, JsonElement Result, int ElapsedMs, bool Untrusted = false);
 
 // Turns tool calls into something safe and bounded to store.
 //

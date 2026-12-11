@@ -33,13 +33,13 @@ public sealed class AuditLogger : ITransactionalAuditLogger
     // and written atomically or two concurrent writes would fork the chain.
     private static readonly SemaphoreSlim Gate = new(1, 1);
 
-    // Tests only: called by a writer just before it waits for the chain's lock, and once it has read the
-    // chain's last sequence (holding the lock), so a test can order another writer's commit against them.
-    internal static Action? BeforeChainLock;
-    internal static Action? ChainSequenceRead;
-    // How many writers are waiting for the chain's lock right now (tests read it).
-    internal static int WaitingForChain => Volatile.Read(ref _waitingForChain);
-    private static int _waitingForChain;
+    // Tests only (null in production, so nothing runs): called with the writer's own context just before it
+    // waits for the chain's lock, when it starts and stops waiting for it (only while someone else holds it),
+    // and once it has read the chain's last sequence (holding the lock). The context says which writer it is,
+    // so a test can order exactly its own writers and ignore every other audit write in the process.
+    internal static Action<AppDbContext>? BeforeChainLock;
+    internal static Action<AppDbContext, bool>? WaitingForChainChanged;
+    internal static Action<AppDbContext>? ChainSequenceRead;
 
     private readonly AppDbContext _db;
     private readonly ICurrentUser _user;
@@ -110,7 +110,7 @@ public sealed class AuditLogger : ITransactionalAuditLogger
             .Select(a => new { a.Sequence, a.Hash })
             .FirstOrDefaultAsync(ct);
 
-        ChainSequenceRead?.Invoke();
+        ChainSequenceRead?.Invoke(_db);
         var sequence = (last?.Sequence ?? 0) + 1;
         var prevHash = last?.Hash;
         var hash = AuditChain.ComputeHash(
@@ -159,19 +159,19 @@ public sealed class AuditLogger : ITransactionalAuditLogger
         // the same hash.
         var at = AuditChain.ToStorageResolution(DateTime.UtcNow);
 
-        BeforeChainLock?.Invoke();
+        BeforeChainLock?.Invoke(_db);
         var acquiring = Gate.WaitAsync(ct);
         if (!acquiring.IsCompleted)
         {
-            // Counted only while the lock is actually held by someone else.
-            Interlocked.Increment(ref _waitingForChain);
+            // Reported only while the lock is actually held by someone else.
+            WaitingForChainChanged?.Invoke(_db, true);
             try
             {
                 await acquiring;
             }
             finally
             {
-                Interlocked.Decrement(ref _waitingForChain);
+                WaitingForChainChanged?.Invoke(_db, false);
             }
         }
         else

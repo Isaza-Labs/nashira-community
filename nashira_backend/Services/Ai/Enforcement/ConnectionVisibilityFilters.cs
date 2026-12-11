@@ -26,6 +26,18 @@ public static class ConnectionVisibilityFilters
                             || (signedIn && (i.Visibility == ConnectionVisibility.Shared || i.OwnerUserId == userId)));
     }
 
+    /// <summary>
+    /// The specs a caller may reach: unbound, or bound to a live integration the caller may see (legacy integrations as
+    /// before; no caller sees no hub integration). The same rule as <see cref="SpecHiddenFromAsync(Data.Db.AppDbContext, AiApiSpec, ICurrentUser, CancellationToken)"/>,
+    /// as a filter the query that reads a spec carries, so a hidden spec's content and credentials are never selected.
+    /// </summary>
+    public static IQueryable<AiApiSpec> VisibleTo(this IQueryable<AiApiSpec> q, IQueryable<IntegrationEntity> integrations, ICurrentUser? user)
+    {
+        var live = integrations.Where(i => i.IsActive);
+        live = user is null ? live.Where(i => i.Origin != ConnectionOrigin.Hub) : live.VisibleTo(user);
+        return q.Where(s => s.IntegrationId == null || live.Any(i => i.IntegrationId == s.IntegrationId));
+    }
+
     public static bool HiddenFrom(this McpServer s, ICurrentUser user) =>
         s.Origin == ConnectionOrigin.Hub && !ConnectionAccess.CanSee(
             new ConnectionRef(ConnectionKind.Mcp, s.McpServerId, s.Name, s.OwnerUserId, s.Visibility, s.TrustState, s.Origin, s.Enabled), user);
@@ -58,9 +70,16 @@ public static class ConnectionVisibilityFilters
         var visible = heads.Where(h => user is null ? h.Origin != ConnectionOrigin.Hub : !Hidden(h.Ownership, user)).ToList();
         if (visible.Count > 1) return new McpLookup(null, Ambiguous: true);
         if (visible.Count == 1)
-            return new McpLookup(await Microsoft.EntityFrameworkCore.EntityFrameworkQueryableExtensions.FirstOrDefaultAsync(
-                Microsoft.EntityFrameworkCore.EntityFrameworkQueryableExtensions.AsNoTracking(db.McpServers),
-                s => s.McpServerId == visible[0].McpServerId && s.IsActive, ct), Ambiguous: false);
+        {
+            // Loaded only if it is live and the caller may see it when it is read: the query that loads it carries
+            // the caller's visibility (no caller: legacy servers only), not the decision above. Hidden, deactivated
+            // or deleted since: no server, as for a name that names none.
+            var id = visible[0].McpServerId;
+            var reload = Microsoft.EntityFrameworkCore.EntityFrameworkQueryableExtensions.AsNoTracking(db.McpServers)
+                .Where(s => s.McpServerId == id && s.IsActive);
+            reload = user is null ? reload.Where(s => s.Origin != ConnectionOrigin.Hub) : reload.VisibleTo(user);
+            return new McpLookup(await Microsoft.EntityFrameworkCore.EntityFrameworkQueryableExtensions.FirstOrDefaultAsync(reload, ct), Ambiguous: false);
+        }
         // Hidden only: the row the gate refuses, built from its ownership columns alone.
         return new McpLookup(heads.OrderBy(h => h.McpServerId).Select(ToServer).FirstOrDefault(), Ambiguous: false);
     }
@@ -178,3 +197,11 @@ public static class ConnectionVisibilityFilters
         i.Origin == ConnectionOrigin.Hub && !ConnectionAccess.CanSee(
             new ConnectionRef(ConnectionKind.Api, i.IntegrationId, i.Name, i.OwnerUserId, i.Visibility, i.TrustState, i.Origin, i.Enabled), user);
 }
+
+/// <summary>
+/// The connection a call was allowed to use is no longer there for its caller when its credentials or tokens
+/// are read: deleted, deactivated, hidden from the caller, or no longer linked to the credential. Thrown
+/// before anything about the credential is read and before anything is sent; every caller answers it exactly
+/// as it answers a connection that does not exist. Its text is never shown to anyone.
+/// </summary>
+public sealed class ConnectionGoneException() : Exception("the connection is not available");

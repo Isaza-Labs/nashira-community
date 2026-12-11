@@ -73,8 +73,15 @@ public sealed class ScopedSkillCatalog
     // the prompt where it would have landed before scoping.
     public async Task<IReadOnlyList<ScopedSkill>> ListAsync(CancellationToken ct)
     {
+        // A skill's content is selected only for a skill whose integration the caller may see, decided in the
+        // query that reads it: a legacy integration (live or not, as before), or a live hub integration that is
+        // shared or the caller's own (none without a caller). A skill whose integration row is gone is left out.
+        var allowed = _user is null
+            ? _db.Integrations.Where(i => i.Origin != ConnectionOrigin.Hub)
+            : _db.Integrations.Where(i => i.Origin != ConnectionOrigin.Hub || i.IsActive).VisibleTo(_user);
         var rows = await _db.AiPromptSkills.AsNoTracking()
             .Where(s => s.IsActive && s.IntegrationId != null)
+            .Where(s => allowed.Any(i => i.IntegrationId == s.IntegrationId))
             .OrderBy(s => s.Priority).ThenBy(s => s.Name)
             .Select(s => new { s.AiPromptSkillId, s.Name, s.Content, s.Priority, IntegrationId = s.IntegrationId!.Value })
             .ToListAsync(ct);

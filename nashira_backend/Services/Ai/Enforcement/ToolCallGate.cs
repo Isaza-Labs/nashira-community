@@ -98,6 +98,9 @@ public interface IToolCallGate
     /// </summary>
     IQueryable<IntegrationEntity> VisibleIntegrations(IQueryable<IntegrationEntity> integrations);
 
+    /// <summary>The same for MCP servers: the filter a full-row read of a server carries. Reads nothing itself.</summary>
+    IQueryable<McpServer> VisibleServers(IQueryable<McpServer> servers);
+
     /// <summary>
     /// Screens what a hub call returned (deterministic: stripped, redacted, Location and Set-Cookie dropped)
     /// and decides whether it is delivered. Without a classifier (P1) it always is; when one cannot answer
@@ -325,6 +328,8 @@ public sealed class ToolCallGate : IToolCallGate
     public IQueryable<IntegrationEntity> VisibleIntegrations(IQueryable<IntegrationEntity> integrations) =>
         integrations.VisibleTo(_user);
 
+    public IQueryable<McpServer> VisibleServers(IQueryable<McpServer> servers) => servers.VisibleTo(_user);
+
     public async Task<bool> IsHiddenAsync(HubToolCall call, CancellationToken ct)
     {
         var fresh = await ConnectionAccess.FindAsync(_db, call.Connection.Id, ct);
@@ -510,17 +515,26 @@ public sealed class ToolCallGate : IToolCallGate
 
         // Who may approve a destructive call is decided again now, on the connection as it is now: on
         // anything but an owner-only connection only an administrator's own call can run.
+        // Gone, or hidden from the caller, since the gate allowed the call: a missing connection, before any
+        // approval policy is applied (no refusal is recorded for it, and nothing is minted or consumed).
         var fresh = await ConnectionAccess.FindAsync(_db, c.Id, ct);
+        if (fresh is null || (fresh.Origin == ConnectionOrigin.Hub && !ConnectionAccess.CanSee(fresh, _user)))
+            return ApprovalOutcome.Refused(ToolCallRefusal.NotFound);
         if (evaluated.Tier == ToolRiskTier.Destructive
-            && (fresh is null || fresh.Visibility != ConnectionVisibility.OwnerOnly) && !ConnectionAccess.IsAdmin(_user))
+            && fresh.Visibility != ConnectionVisibility.OwnerOnly && !ConnectionAccess.IsAdmin(_user))
         {
             var refused = await RefuseAsync(call, ToolCallSurface.Chat, ToolCallRefusal.ApprovalRequiresAdmin,
                 evaluated.Tier, evaluated.ToolSha256, evaluated.ArgsSha256, ct);
             return ApprovalOutcome.Refused(refused.RefusalCode!);
         }
 
+        // The connection's credential sources are read only while it is live and the caller may see it; gone, or
+        // hidden from the caller, since the gate allowed the call: a missing connection (nothing minted, consumed
+        // or recorded for it).
+        if (await CredentialBindingAsync(call, ct) is not { } credentials)
+            return ApprovalOutcome.Refused(ToolCallRefusal.NotFound);
         var binding = new ApprovalBinding(_user.UserId, conversationId, null, null, c.Kind, c.Id,
-            await CredentialBindingAsync(call, ct), call.ToolName, evaluated.ToolSha256, evaluated.ArgsSha256, evaluated.Tier);
+            credentials, call.ToolName, evaluated.ToolSha256, evaluated.ArgsSha256, evaluated.Tier);
 
         var ids = offered.Distinct().Take(MaxOfferedApprovals).ToList();
         var rows = ids.Count == 0 ? [] : await _db.CallApprovals.AsNoTracking().Where(a => ids.Contains(a.ApprovalId)).ToListAsync(ct);
@@ -607,43 +621,61 @@ public sealed class ToolCallGate : IToolCallGate
     /// the connection's auth type, a hash of its stored auth material, the linked credential's id,
     /// state, last change and a hash of its encrypted fields, and for a catalogued operation the linked
     /// spec's own auth type and material. Rotating, replacing or removing any of them changes it, which
-    /// voids an approval given under the old one.
+    /// voids an approval given under the old one. Null when the connection is not live or not one the caller
+    /// may see (decided in the queries that read the material).
     /// </summary>
-    internal async Task<string> CredentialBindingAsync(HubToolCall call, CancellationToken ct)
+    internal async Task<string?> CredentialBindingAsync(HubToolCall call, CancellationToken ct)
     {
         var c = call.Connection;
         var parts = new List<string?> { c.Kind };
         Guid? credentialId;
         if (c.Kind == ConnectionKind.Mcp)
         {
-            var s = await _db.McpServers.AsNoTracking().Where(x => x.McpServerId == c.Id)
+            var s = await _db.McpServers.AsNoTracking().Where(x => x.McpServerId == c.Id && x.IsActive).VisibleTo(_user)
                 .Select(x => new { x.AuthType, x.AuthCredentialId, x.AuthConfigEncrypted }).FirstOrDefaultAsync(ct);
-            parts.Add(s?.AuthType);
-            parts.Add(Hash(s?.AuthConfigEncrypted));
-            credentialId = s?.AuthCredentialId;
+            if (s is null) return null;
+            parts.Add(s.AuthType);
+            parts.Add(Hash(s.AuthConfigEncrypted));
+            credentialId = s.AuthCredentialId;
         }
         else
         {
-            var i = await _db.Integrations.AsNoTracking().Where(x => x.IntegrationId == c.Id)
+            var i = await _db.Integrations.AsNoTracking().Where(x => x.IntegrationId == c.Id && x.IsActive).VisibleTo(_user)
                 .Select(x => new { x.AuthCredentialId, x.AuthConfig }).FirstOrDefaultAsync(ct);
-            parts.Add(Hash(i?.AuthConfig));
-            credentialId = i?.AuthCredentialId;
+            if (i is null) return null;
+            parts.Add(Hash(i.AuthConfig));
+            credentialId = i.AuthCredentialId;
             if (call.ToolName.StartsWith("operation:", StringComparison.Ordinal))
             {
                 // The operation the call resolved to (its source, exactly), through the shared resolution:
                 // never a hidden or stale spec, whatever the index still holds.
+                // An operation or spec that no longer resolves, or a spec no longer bound to this integration, is
+                // a missing target: no binding, so no approval is requested or consumed for it.
                 var op = await Specs.OperationResolution.ResolveAsync(_db, _specs, _user, call.ToolName["operation:".Length..], call.Source,
                     includeHidden: false, ct);
-                var spec = op is null ? null : await _db.AiApiSpecs.AsNoTracking().Where(x => x.Api == op.Api && x.IsActive)
+                if (op is null) return null;
+                var connectionId = c.Id;
+                var spec = await _db.AiApiSpecs.AsNoTracking().Where(x => x.Api == op.Api && x.IsActive && x.IntegrationId == connectionId)
+                    .VisibleTo(_db.Integrations, _user)
                     .Select(x => new { x.AuthType, x.AuthConfig }).FirstOrDefaultAsync(ct);
-                parts.Add(spec?.AuthType);
-                parts.Add(Hash(spec?.AuthConfig));
+                if (spec is null) return null;
+                parts.Add(spec.AuthType);
+                parts.Add(Hash(spec.AuthConfig));
             }
         }
         parts.Add(credentialId?.ToString("N"));
         if (credentialId is { } id)
         {
-            var cr = await _db.Credentials.AsNoTracking().Where(x => x.CredentialId == id)
+            // The credential's fields only through its connection as it is now: live, one the caller may see, and
+            // still linked to this credential, decided in the query that reads them. Otherwise the connection is
+            // gone for the caller (a missing target); a credential that was deleted is bound as missing, as before.
+            var connectionId = c.Id;
+            var through = c.Kind == ConnectionKind.Mcp
+                ? _db.McpServers.AsNoTracking().Where(x => x.McpServerId == connectionId && x.IsActive && x.AuthCredentialId == id)
+                    .VisibleTo(_user).Select(x => x.AuthCredentialId)
+                : _db.Integrations.AsNoTracking().Where(x => x.IntegrationId == connectionId && x.IsActive && x.AuthCredentialId == id)
+                    .VisibleTo(_user).Select(x => x.AuthCredentialId);
+            var cr = await _db.Credentials.AsNoTracking().Where(x => x.CredentialId == id && through.Any(l => l == x.CredentialId))
                 .Select(x => new
                 {
                     x.IsActive, x.UpdatedAt, x.AuthMethod, x.Username, x.EncryptedPassword, x.EncryptedPrivateKey,
@@ -651,6 +683,7 @@ public sealed class ToolCallGate : IToolCallGate
                     x.Scopes,
                 })
                 .FirstOrDefaultAsync(ct);
+            if (cr is null && !await through.AnyAsync(ct)) return null;
             if (cr is null) parts.Add("credential-missing");
             else
             {

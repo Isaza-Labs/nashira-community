@@ -158,6 +158,12 @@ public sealed class IntegrationHealthChecker : IIntegrationHealthChecker
             // it into "unreachable" would persist a false status; let it surface as a 403.
             throw;
         }
+        catch (Ai.Enforcement.ConnectionGoneException)
+        {
+            // The integration went away, or out of the caller's sight, before its credential was read: the
+            // answer for an integration that does not exist, and no status is stored for it.
+            throw new NotFoundException("integration not found");
+        }
         catch (Exception ex) when (EgressRefusedException.Find(ex) is { } refused)
         {
             // The egress policy refused the address. Unreachable from here, said with

@@ -457,11 +457,13 @@ public static class ArgsPreview
         return WordSeparators.Split(CamelBoundary.Replace(k, "$1 $2")).Any(SecretKeyWords.Contains);
     });
 
-    private static bool SecretValue(string s) => Either(s, v => CredentialShapes.LooksLikeCredential(v) || SecretWords.IsMatch(v));
+    // The screening's own predicate (credential shapes and high entropy), so a value refused as a secret is never
+    // shown either; and a value that talks about a secret.
+    private static bool SecretValue(string s) => Either(s, v => ArgScreening.SensitiveValue(v) || SecretWords.IsMatch(v));
 
-    // A key that is itself a secret, or a sentence about one.
+    // A key that is itself a secret (the same predicate), or a sentence about one.
     private static bool SecretName(string name) =>
-        Either(name, n => CredentialShapes.LooksLikeCredential(n) || (SecretWords.IsMatch(n) && n.Any(char.IsWhiteSpace)));
+        Either(name, n => ArgScreening.SensitiveValue(n) || (SecretWords.IsMatch(n) && n.Any(char.IsWhiteSpace)));
 
     public static string For(JsonElement args)
     {

@@ -12,6 +12,14 @@ namespace nashira_backend.Services.Mcp;
 public interface IMcpTokenService
 {
     Task<string?> GetValidAccessTokenAsync(McpServer server, CancellationToken ct);
+
+    /// <summary>
+    /// The token, with the server's stored configuration re-read only through <paramref name="scope"/> (null: the
+    /// server while it is live); <see cref="Ai.Enforcement.ConnectionGoneException"/>, with no refresh or grant,
+    /// when it is no longer there for the caller. McpTokenService implements it; the default serves test doubles.
+    /// </summary>
+    Task<string?> GetValidAccessTokenAsync(McpServer server, McpCallScope? scope, CancellationToken ct) =>
+        GetValidAccessTokenAsync(server, ct);
 }
 
 // OAuth client-credentials tokens for MCP servers.
@@ -50,7 +58,10 @@ public sealed class McpTokenService : IMcpTokenService
         _logger = logger;
     }
 
-    public async Task<string?> GetValidAccessTokenAsync(McpServer server, CancellationToken ct)
+    public Task<string?> GetValidAccessTokenAsync(McpServer server, CancellationToken ct) =>
+        GetValidAccessTokenAsync(server, null, ct);
+
+    public async Task<string?> GetValidAccessTokenAsync(McpServer server, McpCallScope? scope, CancellationToken ct)
     {
         var auth = McpAuthConfigCodec.Decrypt(server.AuthConfigEncrypted, _protector);
         if (IsUsable(auth, server.AuthType)) return auth.AccessToken;
@@ -58,11 +69,14 @@ public sealed class McpTokenService : IMcpTokenService
         await _gate.WaitAsync(ct);
         try
         {
-            // Re-read: another caller may have refreshed and persisted while we waited.
-            using var scope = _scopes.CreateScope();
-            var db = scope.ServiceProvider.GetRequiredService<AppDbContext>();
-            var row = await db.McpServers.FirstOrDefaultAsync(s => s.McpServerId == server.McpServerId, ct);
-            if (row is null) return null;
+            // Re-read: another caller may have refreshed and persisted while we waited. Only while the server
+            // is still there for the caller (live, and the one the scope allows), decided in the query that
+            // reads it: gone since it was loaded, or while this call waited its turn, it is a missing server, and
+            // nothing of it is decrypted, refreshed or granted.
+            using var services = _scopes.CreateScope();
+            var db = services.ServiceProvider.GetRequiredService<AppDbContext>();
+            var row = await McpCallScope.Live(db.McpServers, server.McpServerId, scope).FirstOrDefaultAsync(ct);
+            if (row is null) throw new Ai.Enforcement.ConnectionGoneException();
 
             auth = McpAuthConfigCodec.Decrypt(row.AuthConfigEncrypted, _protector);
             if (IsUsable(auth, server.AuthType))

@@ -1,6 +1,7 @@
 using System.Text.Json;
 using Microsoft.EntityFrameworkCore;
 using nashira_backend.Configuration.Modules;
+using nashira_backend.Services.Ai.Enforcement;
 using nashira_backend.Services.Ai.Seed;
 using nashira_backend.Services.Ai.Specs;
 using nashira_backend.Data.Db;
@@ -43,17 +44,17 @@ public sealed class ListSpecsHandler : IToolHandler
             .GroupBy(operation => operation.Api, StringComparer.Ordinal)
             .ToDictionary(group => group.Key, group => group.Count(), StringComparer.Ordinal);
 
+        // Someone else's owner-only hub spec, or one whose integration is gone, is not listed: the listing is the
+        // one without it. Decided in the query that reads the specs, which selects only the metadata listed (never
+        // a spec's content or auth configuration), so a hidden spec is never read.
         var stored = (await _db.AiApiSpecs.AsNoTracking()
             .Where(spec => spec.IsActive)
+            .VisibleTo(_db.Integrations, _user)
+            .Select(spec => new { spec.AiApiSpecId, spec.Api, spec.BaseUrl, spec.AuthType, spec.VerifySsl, spec.CreatedAt, spec.UpdatedAt })
             .ToListAsync(ct))
             .OrderBy(spec => spec.Api, StringComparer.Ordinal)
             .ToList();
-        // Someone else's owner-only hub spec, or one whose integration is gone, is not listed: the
-        // listing is the one without it.
-        var notShown = await OperationResolution.HiddenApisAsync(_db, _user,
-            stored.Select(spec => spec.Api).Distinct(StringComparer.Ordinal).ToList(), ct);
         var rows = stored
-            .Where(spec => !notShown.Contains(spec.Api))
             .Where(spec => ModuleContentCatalog.IsSpecAvailable(spec.Api, _modules))
             .Select(spec => new
             {

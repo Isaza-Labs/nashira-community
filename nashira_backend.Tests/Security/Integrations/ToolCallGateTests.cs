@@ -227,7 +227,7 @@ public class ToolCallGateTests
     }
 
     [Fact]
-    public async Task An_owner_only_server_of_someone_else_is_not_found_and_a_viewer_is_refused_by_role()
+    public async Task An_owner_only_server_of_someone_else_is_not_found()
     {
         var rig = await HubAsync(ConnectionVisibility.OwnerOnly);
         await using var owned = rig.Db;
@@ -238,12 +238,28 @@ public class ToolCallGateTests
         var hidden = await asOutsider.DispatchAsync("mcp_call", McpArgs("list_vms"), default);
         Assert.False(hidden.Success);
         Assert.Equal("""{"error":"no MCP server named \u0027srv\u0027 is registered"}""", hidden.Result.GetRawText());
-
-        var viewer = new Kit.User(rig.Owner.UserId, "viewer");
-        var (asViewer, _) = Dispatcher(rig, viewer);
-        var output = await asViewer.DispatchAsync("mcp_call", McpArgs("list_vms"), default);
-        Assert.False(output.Success);
         Assert.Equal(0, handler.Calls);
+    }
+
+    // The role is the only thing between this caller and the call: the server is theirs, the tool is granted to
+    // them. As a viewer they are refused for their role (and nothing runs); the same user and grant as an operator run it.
+    [Fact]
+    public async Task A_viewer_with_a_grant_is_refused_by_role_and_an_operator_with_the_same_grant_runs()
+    {
+        var rig = await HubAsync(ConnectionVisibility.OwnerOnly);
+        await using var owned = rig.Db;
+        await rig.GrantAsync("list_vms", rig.Owner.UserId);
+
+        var (asViewer, viewerHandler) = Dispatcher(rig, new Kit.User(rig.Owner.UserId, "viewer"));
+        var refused = await asViewer.DispatchAsync("mcp_call", McpArgs("list_vms"), default);
+        Assert.False(refused.Success);
+        Assert.Equal(ToolCallRefusal.RoleDenied, Code(refused));
+        Assert.Equal(0, viewerHandler.Calls);
+
+        var (asOperator, operatorHandler) = Dispatcher(rig, new Kit.User(rig.Owner.UserId, "operator"));
+        var ran = await asOperator.DispatchAsync("mcp_call", McpArgs("list_vms"), default);
+        Assert.True(ran.Success, ran.Result.GetRawText());
+        Assert.Equal(1, operatorHandler.Calls);
     }
 
     [Fact]

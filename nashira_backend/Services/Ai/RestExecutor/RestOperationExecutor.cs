@@ -4,6 +4,7 @@ using System.Text.Json;
 using Microsoft.EntityFrameworkCore;
 using nashira_backend.Data.Db;
 using nashira_backend.Data.Models;
+using nashira_backend.Services.Ai.Enforcement;
 using nashira_backend.Services.Ai.Secrets;
 using nashira_backend.Services.Ai.Specs;
 using nashira_backend.Services.Net;
@@ -38,6 +39,12 @@ public sealed class RestExecutionResult
     public string? Diagnosis { get; init; }
 
     public bool Success => Error is null && StatusCode is >= 200 and < 400;
+
+    /// <summary>
+    /// The operation, its spec or its integration is not there for this caller (never was, or went away, or was
+    /// hidden from them, after resolution): answered exactly as an operation that does not exist.
+    /// </summary>
+    internal bool TargetMissing { get; init; }
 }
 
 public interface IRestOperationExecutor
@@ -51,6 +58,17 @@ public interface IRestOperationExecutor
     Task<RestExecutionResult> ExecuteAsync(
         string operationId, JsonElement pathParams, JsonElement queryParams, JsonElement body,
         CancellationToken ct, string? source = null);
+
+    /// <summary>
+    /// The hub path: runs the operation only on the integration the gate allowed (<paramref name="connectionId"/>),
+    /// still live and still one the caller may see when its spec and configuration are read; otherwise it is an
+    /// operation that does not exist. The default (test doubles) runs it as <see cref="ExecuteAsync"/>; the
+    /// executor itself implements it.
+    /// </summary>
+    Task<RestExecutionResult> ExecuteGatedAsync(
+        Guid connectionId, string operationId, JsonElement pathParams, JsonElement queryParams, JsonElement body,
+        string? source, CancellationToken ct) =>
+        ExecuteAsync(operationId, pathParams, queryParams, body, ct, source);
 }
 
 // Executes one operation against the live API. The target base URL + auth come
@@ -102,9 +120,19 @@ public sealed class RestOperationExecutor : IRestOperationExecutor
         _logger = logger;
     }
 
-    public async Task<RestExecutionResult> ExecuteAsync(
+    public Task<RestExecutionResult> ExecuteAsync(
         string operationId, JsonElement pathParams, JsonElement queryParams, JsonElement body,
-        CancellationToken ct, string? source = null)
+        CancellationToken ct, string? source = null) =>
+        RunAsync(null, operationId, pathParams, queryParams, body, ct, source);
+
+    public Task<RestExecutionResult> ExecuteGatedAsync(
+        Guid connectionId, string operationId, JsonElement pathParams, JsonElement queryParams, JsonElement body,
+        string? source, CancellationToken ct) =>
+        RunAsync(connectionId, operationId, pathParams, queryParams, body, ct, source);
+
+    private async Task<RestExecutionResult> RunAsync(
+        Guid? connectionId, string operationId, JsonElement pathParams, JsonElement queryParams, JsonElement body,
+        CancellationToken ct, string? source)
     {
         using var cts = RequestBudget.Start(ct, RequestTimeout);
 
@@ -116,9 +144,14 @@ public sealed class RestOperationExecutor : IRestOperationExecutor
             // mis-resolution the scope exists to prevent.
             return OperationNotFound(operationId, source);
 
+        // The spec, its configuration and its credentials are read only if the caller may see it now (unbound, or
+        // bound to a live integration the caller may see), decided in the query that reads it; on the hub path,
+        // only the spec of the integration the gate allowed. Otherwise the operation does not exist for them.
         var spec = await _db.AiApiSpecs.AsNoTracking()
-            .FirstOrDefaultAsync(s => s.Api == op.Api && s.IsActive, cts.Token);
-        if (spec is null) return Fail($"spec '{op.Api}' not available");
+            .Where(s => s.Api == op.Api && s.IsActive)
+            .VisibleTo(_db.Integrations, _user)
+            .FirstOrDefaultAsync(cts.Token);
+        if (spec is null || (connectionId is { } gated && spec.IntegrationId != gated)) return OperationNotFound(operationId, source);
 
         // A spec linked to an integration inherits that integration's base URL and
         // credentials, so NetBox is configured once instead of once per spec. The
@@ -128,9 +161,11 @@ public sealed class RestOperationExecutor : IRestOperationExecutor
         if (spec.IntegrationId is { } integrationId)
         {
             integration = await _db.Integrations.AsNoTracking()
-                .FirstOrDefaultAsync(i => i.IntegrationId == integrationId && i.IsActive, cts.Token);
-            // Gone since the operation was resolved: the spec goes with it. Never another base URL or the
-            // self base URL in its place.
+                .Where(i => i.IntegrationId == integrationId && i.IsActive)
+                .VisibleTo(_user)
+                .FirstOrDefaultAsync(cts.Token);
+            // Gone, or hidden from the caller, since the operation was resolved: the spec goes with it. Never
+            // another base URL or the self base URL in its place.
             if (integration is null) return OperationNotFound(operationId, source);
             if (integration is { Enabled: false })
                 return Fail($"integration '{integration.Name}' is disabled");
@@ -234,6 +269,12 @@ public sealed class RestOperationExecutor : IRestOperationExecutor
                 // The caller stopped waiting: cancellation, not a refusal or a timeout result.
                 CallerCancellation.Throw(ex, ct);
                 throw;
+            }
+            catch (ConnectionGoneException)
+            {
+                // The integration went away, or out of the caller's sight, before its credential was read:
+                // nothing was read or sent, and the operation does not exist for this caller.
+                return OperationNotFound(operationId, source);
             }
             catch (Exception ex) when (EgressRefusedException.Find(ex) is { } authRefused)
             {
@@ -522,9 +563,15 @@ public sealed class RestOperationExecutor : IRestOperationExecutor
     }
 
     // An operation id that names nothing (in this source, when one is given).
-    internal static RestExecutionResult OperationNotFound(string operationId, string? source) => Fail(string.IsNullOrWhiteSpace(source)
-        ? $"operation '{operationId}' not found"
-        : $"operation '{operationId}' not found in source '{source}'");
+    internal static RestExecutionResult OperationNotFound(string operationId, string? source) => new()
+    {
+        StatusCode = 0,
+        Body = JsonDocument.Parse("null").RootElement.Clone(),
+        Error = string.IsNullOrWhiteSpace(source)
+            ? $"operation '{operationId}' not found"
+            : $"operation '{operationId}' not found in source '{source}'",
+        TargetMissing = true,
+    };
 
     private static RestExecutionResult Fail(string error, string? code = null) => new()
     {
