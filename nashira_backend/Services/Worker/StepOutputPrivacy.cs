@@ -9,8 +9,10 @@ public static class StepOutputPrivacy
     public const string Redacted = "[redacted]";
 
     // Codes the host itself decides, before or instead of running any snippet or
-    // integration code: the authorization decision on stored secrets and the Python
-    // sandbox gates. They name a fixed condition and carry no payload, so keeping
+    // integration code: the authorization decision on stored secrets, the refusal to use
+    // a credential outside its allowed hosts (decided before anything is sent), the policy
+    // refusals made before a command, playbook or script runs, and the Python sandbox
+    // gates. They name a fixed condition and carry no payload, so keeping
     // them lets the caller tell "denied" or "sandbox not configured" from a generic
     // withheld failure. Anything else, including every code a handler builds from
     // a script, a remote response or a status line, is replaced with
@@ -20,6 +22,16 @@ public static class StepOutputPrivacy
     private static readonly HashSet<string> HostCodes = new(StringComparer.Ordinal)
     {
         SecretResolver.AccessDeniedCode,
+        Security.CredentialScope.OutOfScopeCode,
+        // The policy refusals, written as literals by their emitters: a destructive command the
+        // SSH command policy blocks (SshSnippetHandler); a device the run's environment may not
+        // reach (SshSnippetHandler, AnsiblePlaybookSnippetHandler); dynamic import machinery and an
+        // import not on the module allowlist (PythonSnippetHandler). Each is decided before
+        // anything runs; its message names commands, devices or modules and stays withheld.
+        "policy_blocked",
+        "environment_denied",
+        "dynamic_import",
+        "module_denied",
         "unsandboxed_admin_required",
         "sandbox_not_configured",
         "sandbox_invalid",

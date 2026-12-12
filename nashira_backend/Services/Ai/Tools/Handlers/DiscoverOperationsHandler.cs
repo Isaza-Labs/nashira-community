@@ -1,6 +1,7 @@
 using System.Text.Json;
 using Microsoft.EntityFrameworkCore;
 using nashira_backend.Data.Db;
+using nashira_backend.Services.Ai.Enforcement;
 using nashira_backend.Services.Ai.Specs;
 using nashira_backend.Services.Identity;
 
@@ -85,8 +86,11 @@ public sealed class DiscoverOperationsHandler : IToolHandler
         }
 
         var apis = matches.Select(o => o.Api).Distinct().ToList();
+        // The content only of specs the caller may still reach when it is read (the same rule as the check above, in the
+        // query that reads it): a spec re-linked to a hidden integration in between gives no details.
         var yamls = await _db.AiApiSpecs.AsNoTracking()
             .Where(s => s.IsActive && apis.Contains(s.Api))
+            .VisibleTo(_db.Integrations, _user)
             .ToDictionaryAsync(s => s.Api, s => s.Content, ct);
 
         var expanded = matches.Select(o =>

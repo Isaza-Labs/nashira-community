@@ -23,16 +23,21 @@ public static class ToolCallRefusal
 
     /// <summary>
     /// Every code the host decides for a hub call: the gate's refusals above, the egress and redirect refusals enforced
-    /// on the wire, and the refusal to call an OAuth MCP server whose authorization is not available (nothing is sent).
-    /// Each names a fixed condition and carries nothing of the call's payload, so a workflow step whose output is
-    /// withheld still reports it (<see cref="Worker.StepOutputPrivacy"/>). Exact and case-sensitive.
+    /// on the wire, a failure whose exception graph could not be inspected in full (reported with fixed text, never
+    /// retried), the refusal to call an OAuth MCP server whose authorization is not available (nothing is sent), and an
+    /// ambiguous connection reference (two connections the caller may see match; nothing is run). Each names a fixed
+    /// condition and carries nothing of the call's payload, so a workflow step whose output is withheld still reports it
+    /// (<see cref="Worker.StepOutputPrivacy"/>). Exact and case-sensitive. A new host-decided code of these paths belongs
+    /// here; a test holds every such constant to this set.
     /// </summary>
     public static readonly IReadOnlySet<string> HostCodes = new HashSet<string>(StringComparer.Ordinal)
     {
         RoleDenied, NotFound, Disabled, ManifestMismatch, ToolDisabled, ToolBlocked, ToolQuarantined, NotGranted, ResourceDenied,
         ScreenRefused, ApprovalRequired, ApprovalRefused, ApprovalRequiresAdmin, ManualWriteRefused, AuditFailed,
         nashira_backend.Services.Net.EgressRefusedException.Code, nashira_backend.Services.Net.RedirectRefusedException.Code,
+        nashira_backend.Services.Net.RedirectSearch.IncompleteCode,
         nashira_backend.Services.Mcp.McpAuthUnavailableException.FailureCode,
+        ConnectionVisibilityFilters.AmbiguousCode,
     };
 
     /// <summary>The text for each code. None of it names a host, a path, an argument or a secret.</summary>

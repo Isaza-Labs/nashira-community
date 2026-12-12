@@ -155,9 +155,10 @@ public class ReloadVisibilityTests
         }
     }
 
-    /// <summary>The real gate, with a change made at a fixed point of a call: after it evaluates, after its hidden check, or before an approval.</summary>
+    /// <summary>The real gate, with a change made at a fixed point of a call: before or after it evaluates, after its hidden check, or before an approval.</summary>
     internal sealed class FlippingGate(IToolCallGate inner) : IToolCallGate
     {
+        public Action? BeforeEvaluate { get; set; }
         public Action? AfterEvaluate { get; set; }
         public Action? AfterHiddenCheck { get; set; }
         public Action? BeforeAuthorize { get; set; }
@@ -182,6 +183,9 @@ public class ReloadVisibilityTests
             inner.ResolveOperationAsync(operationId, source, args, ct);
         public async Task<GateResult> EvaluateAsync(HubToolCall call, string surface, CancellationToken ct)
         {
+            var before = BeforeEvaluate;
+            Run(ref before);
+            BeforeEvaluate = before;
             var result = await inner.EvaluateAsync(call, surface, ct);
             var a = AfterEvaluate;
             Run(ref a);

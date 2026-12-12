@@ -774,21 +774,458 @@ public class HubExecutionBindingTests
         Assert.DoesNotContain("\"ok\"", step.Output ?? "");
     }
 
-    [Theory]
-    [InlineData("tool_not_granted")]
-    [InlineData("tool_quarantined")]
-    [InlineData("approval_required")]
-    [InlineData("screen_refused")]
-    [InlineData("manifest_mismatch")]
-    [InlineData("egress_refused")]
-    [InlineData("redirect_refused")]
-    [InlineData("mcp_auth_unavailable")]
-    public void Every_host_decided_hub_refusal_survives_withholding(string code)
+    // ── every host-decided code survives withholding ────────────────────────
+
+    // A step that fails with this code, nothing else.
+    private sealed class Failing(string code) : ISnippetHandler
     {
-        Assert.Contains(code, ToolCallRefusal.HostCodes);
-        var withheld = StepOutputPrivacy.Withhold(SnippetResult.Fail("refused, with upstream text", code));
-        Assert.Equal(code, withheld.ErrorCode);
-        Assert.Equal(StepOutputPrivacy.Redacted, withheld.Error);
+        public string Type => Snippet.TypeRestCall;
+        public IdempotencyKind DefaultIdempotency => IdempotencyKind.Idempotent;
+        public Task<SnippetResult> ExecuteAsync(SnippetRequest request, CancellationToken ct) =>
+            Task.FromResult(SnippetResult.Fail("refused, with upstream text", code));
+    }
+
+    // One node of this handler's type, through the real node executor and workflow executor, with these settings (and,
+    // when given, the snippet's code and the environment the run executes in).
+    internal static async Task<NodeExecution> RunNodeAsync(AppDbContext db, ISnippetHandler handler, object overrides,
+        string? environment = null, string? code = null)
+    {
+        var snippet = new Snippet { SnippetId = Guid.NewGuid(), Name = "node", Type = handler.Type, Idempotency = "idempotent", ChangesState = false, Code = code };
+        db.Snippets.Add(snippet);
+        await db.SaveChangesAsync();
+        db.ChangeTracker.Clear();
+        await using var services = new ServiceCollection().BuildServiceProvider();
+        var scope = new WorkflowExecutionScope();
+        using var entered = environment is null ? null : scope.Enter(environment);
+        var nodes = new SnippetNodeExecutor(db, new Registry(handler), services,
+            new VariableResolver(NullLogger<VariableResolver>.Instance), scope, NullLogger<SnippetNodeExecutor>.Instance);
+        var config = JsonSerializer.SerializeToElement(new[] { new { id = "step", snippet_id = snippet.SnippetId, config_overrides = overrides } });
+        using var edges = JsonDocument.Parse("[]");
+        var run = await new WorkflowExecutor().RunAsync(Dag.Parse(config, edges.RootElement), nodes,
+            new WorkflowExecutionContext(Guid.NewGuid(), "test", "operator", DateTime.UtcNow), stopOnFailure: true, CancellationToken.None);
+        return Assert.Single(run.Steps);
+    }
+
+    // Every code in the set, not a hand-kept list: a step whose output is withheld (redact_output=true) still reports it,
+    // and nothing else of the failure.
+    public static TheoryData<string> HostCodes() => new(ToolCallRefusal.HostCodes.Order(StringComparer.Ordinal));
+
+    [Theory]
+    [MemberData(nameof(HostCodes))]
+    public async Task Every_host_decided_hub_refusal_survives_withholding(string code)
+    {
+        await using var db = Kit.NewDb();
+
+        var step = await RunNodeAsync(db, new Failing(code), new { redact_output = true });
+
+        Assert.Equal(code, step.ErrorCode);
+        Assert.Equal(StepOutputPrivacy.Redacted, step.Error);
+        Assert.DoesNotContain("upstream text", (step.Output ?? "") + step.Logs + step.Error);
+    }
+
+    // The constants the hub and workflow paths report a host decision with: the gate's refusals, the codes of the egress
+    // and redirect refusals, an incomplete failure search, an unavailable OAuth authorization, an ambiguous reference, a
+    // credential refused outside its allowed hosts, and every code the dispatcher treats as final. A new one that is not kept under withholding fails here.
+    private static IEnumerable<string> HostDecidedConstants()
+    {
+        static IEnumerable<string> Consts(Type t, bool all) =>
+            t.GetFields(System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.Static)
+                .Where(f => f.IsLiteral && f.FieldType == typeof(string) && (all || f.Name.EndsWith("Code", StringComparison.Ordinal)))
+                .Select(f => (string)f.GetRawConstantValue()!);
+        var codes = Consts(typeof(ToolCallRefusal), all: true)
+            .Concat(Consts(typeof(nashira_backend.Services.Net.EgressRefusedException), all: false))
+            .Concat(Consts(typeof(nashira_backend.Services.Net.RedirectRefusedException), all: false))
+            .Concat(Consts(typeof(nashira_backend.Services.Net.RedirectSearch), all: false))
+            .Concat(Consts(typeof(nashira_backend.Services.Mcp.McpAuthUnavailableException), all: false))
+            .Concat(Consts(typeof(ConnectionVisibilityFilters), all: false))
+            .Concat(Consts(typeof(nashira_backend.Services.Security.CredentialScope), all: false));
+        var final = (IEnumerable<string>)typeof(ToolFailure).GetField("FinalCodes", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static)!.GetValue(null)!;
+        return codes.Concat(final).Concat(LiteralPolicyRefusals).Distinct();
+    }
+
+    // The host's policy refusals that their emitters write as literals (no constant for reflection to find), written out
+    // here on their own, not read from the allow-list: a destructive command the SSH command policy blocks, a device the
+    // run's environment may not reach (SSH and Ansible), and dynamic import machinery or an import off the allowlist
+    // (Python).
+    internal static readonly string[] LiteralPolicyRefusals = ["policy_blocked", "environment_denied", "dynamic_import", "module_denied"];
+
+    [Fact]
+    public void Every_host_decided_code_constant_is_kept_under_withholding()
+    {
+        var codes = HostDecidedConstants().ToList();
+        Assert.Contains(nashira_backend.Services.Net.RedirectSearch.IncompleteCode, codes);
+        Assert.Contains(nashira_backend.Services.Security.CredentialScope.OutOfScopeCode, codes);
+        foreach (var literal in LiteralPolicyRefusals) Assert.Contains(literal, codes);
+        Assert.True(codes.Count >= 20, string.Join(", ", codes));
+        foreach (var code in codes)
+            Assert.True(StepOutputPrivacy.Withhold(SnippetResult.Fail("x", code)).ErrorCode == code, $"{code} is replaced under withholding");
+    }
+
+    // An MCP failure whose exception graph is too deep to inspect, through the real step and workflow executor with the
+    // output withheld: the step still says failure_unclassified (final), and nothing of the failure.
+    private sealed class Unsearchable : nashira_backend.Services.Mcp.IMcpClient
+    {
+        public Task<IReadOnlyList<nashira_backend.Services.Mcp.McpToolDescriptor>> ListToolsAsync(McpServer server, CancellationToken ct) =>
+            Task.FromResult<IReadOnlyList<nashira_backend.Services.Mcp.McpToolDescriptor>>([]);
+        public Task<nashira_backend.Services.Mcp.McpCallResult> CallToolAsync(McpServer server, string toolName, JsonElement arguments, CancellationToken ct)
+        {
+            Exception inner = new TimeoutException("upstream text");
+            for (var i = 0; i < nashira_backend.Services.Net.RedirectRefusedException.MaxSearchDepth + 4; i++)
+                inner = new IOException("upstream text " + i, inner);
+            throw inner;
+        }
+    }
+
+    [Fact]
+    public async Task A_withheld_mcp_step_whose_failure_could_not_be_inspected_still_reports_failure_unclassified()
+    {
+        var world = await World.McpWorldAsync();
+        await using var _db = world.Db;
+        var service = new nashira_backend.Services.Mcp.McpServerService(world.Db, new Unsearchable(), NullLogger<nashira_backend.Services.Mcp.McpServerService>.Instance);
+        var handler = new McpCallSnippetHandler(world.Db, service, World.RealGate(world.Db, world.Me, new World.TwoOperationIndex()));
+
+        var step = await RunNodeAsync(world.Db, handler, new { server = "srv", tool = "list_vms", redact_output = true });
+
+        Assert.Equal(nashira_backend.Services.Net.RedirectSearch.IncompleteCode, step.ErrorCode);
+        Assert.False(step.Retryable);
+        Assert.Equal(StepOutputPrivacy.Redacted, step.Error);
+        Assert.DoesNotContain("upstream text", (step.Output ?? "") + step.Logs + step.Error);
+    }
+
+    // ── the action a workflow step runs is the one the gate checked ─────────
+
+    private static readonly Guid ActionId = new("00000000-0000-0000-0000-0000000000d1");
+    private static readonly SnippetRequest ActionRequest = World.Step("integration_action", new { integration = "example-api", action = "check_status" });
+
+    private static void SetAction(Func<AppDbContext> other, string method, string path)
+    {
+        using var db = other();
+        var a = db.IntegrationActions.Single(x => x.IntegrationActionId == ActionId);
+        (a.Method, a.Path) = (method, path);
+        db.SaveChanges();
+    }
+
+    private static IntegrationActionSnippetHandler ActionStep(World.ApiWorld world, IToolCallGate gate, World.CountingSecrets secrets,
+        IHttpClientFactory http, World.CountingAuth auth) =>
+        new(world.Db, auth, secrets, new Mapping.AllowAllGuard(), http, NullLogger<IntegrationActionSnippetHandler>.Instance, gate);
+
+    // The shared hub integration with a catalogued read action (GET /status): pinned by the real gate on a first use (which
+    // the caller, holding no grant yet, is refused), then granted to the caller as pinned.
+    private static async Task<World.ApiWorld> ActionWorldAsync()
+    {
+        var world = await World.ApiWorldAsync();
+        await using (var db = world.Other())
+        {
+            db.IntegrationActions.Add(new IntegrationAction
+            {
+                IntegrationActionId = ActionId, IntegrationId = Low, Name = "check_status", Method = "GET", Path = "/status", Enabled = true, IsActive = true,
+            });
+            await db.SaveChangesAsync();
+        }
+        var first = await ActionStep(world, World.RealGate(world.Db, world.Me, world.Index), new(), new World.OkHttp(), new()).ExecuteAsync(ActionRequest, default);
+        Assert.Equal(ToolCallRefusal.NotGranted, first.ErrorCode);
+        var admin = Kit.NewUser("admin");
+        await new ToolGrantService(world.Db, admin, Kit.Audit(world.Db, admin)).SetGrantAsync(Low, ToolCallGate.ActionTool("check_status"), world.Me.UserId, true, default);
+        world.Db.ChangeTracker.Clear();
+        return world;
+    }
+
+    // The step reads its action (before the gate) while it is edited (another method or path under the same name); the
+    // gate, right after, reads the checked definition again and allows it. What the step holds is not what the gate
+    // checked: refused as manifest_mismatch, final, with no secret or credential read and nothing sent. Unchanged, it runs.
+    [Theory]
+    [InlineData("none")]
+    [InlineData("method")]
+    [InlineData("path")]
+    public async Task A_workflow_action_step_runs_only_the_action_the_gate_checked(string edit)
+    {
+        var world = await ActionWorldAsync();
+        await using var _db = world.Db;
+        if (edit != "none") SetAction(world.Other, edit == "method" ? "DELETE" : "GET", edit == "path" ? "/status/admin" : "/status");
+        var (secrets, http, auth) = (new World.CountingSecrets(), new World.OkHttp(), new World.CountingAuth());
+        var gate = new World.FlippingGate(World.RealGate(world.Db, world.Me, world.Index)) { BeforeEvaluate = () => SetAction(world.Other, "GET", "/status") };
+
+        var result = await ActionStep(world, gate, secrets, http, auth).ExecuteAsync(ActionRequest, default);
+
+        Assert.Equal(1, gate.Flipped);
+        if (edit == "none")
+        {
+            Assert.True(result.Success, result.Error);
+            Assert.Equal(1, http.Requests);
+            return;
+        }
+        Assert.False(result.Success);
+        Assert.Equal(ToolCallRefusal.ManifestMismatch, result.ErrorCode);
+        Assert.Equal(ToolCallRefusal.Message(ToolCallRefusal.ManifestMismatch), result.Error);
+        Assert.False(result.Retryable);
+        Assert.Equal(0, http.Requests);
+        Assert.Equal(0, auth.Calls);
+        Assert.Equal(0, secrets.Calls);
+    }
+
+    // ── the caller cancels while an action's body is read ──────────────────
+
+    // Answers at once with headers, then a body whose first read runs `onRead` and fails as a broken connection does.
+    private sealed class BrokenBodyHttp(Action onRead) : IHttpClientFactory
+    {
+        public int Requests;
+        public HttpClient CreateClient(string name) => new(new Handler(this));
+        private sealed class Handler(BrokenBodyHttp owner) : HttpMessageHandler
+        {
+            protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
+            {
+                Interlocked.Increment(ref owner.Requests);
+                var content = new StreamContent(new BrokenBody(owner.OnRead));
+                content.Headers.ContentType = System.Net.Http.Headers.MediaTypeHeaderValue.Parse("application/json");
+                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = content });
+            }
+        }
+        private Action OnRead => onRead;
+    }
+
+    private sealed class BrokenBody(Action onRead) : Stream
+    {
+        public override bool CanRead => true;
+        public override bool CanSeek => false;
+        public override bool CanWrite => false;
+        public override long Length => throw new NotSupportedException();
+        public override long Position { get => 0; set => throw new NotSupportedException(); }
+        public override void Flush() { }
+        public override int Read(byte[] buffer, int offset, int count) => Fail();
+        public override Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken ct) => Task.FromResult(Fail());
+        public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken ct) => ValueTask.FromResult(Fail());
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+        public override void SetLength(long value) => throw new NotSupportedException();
+        public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+        private int Fail()
+        {
+            onRead();
+            throw new IOException("connection reset, upstream text");
+        }
+    }
+
+    // The caller cancels while the step reads the body, and the read then fails as an I/O error: the step is cancelled
+    // (a fixed cancellation carrying nothing of the failure), never a retryable error result. Without the cancellation the
+    // same failure is the fixed, retryable http_error.
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task A_broken_action_body_read_after_the_caller_cancelled_is_cancellation_not_an_error(bool cancelled)
+    {
+        var world = await ActionWorldAsync();
+        await using var _db = world.Db;
+        using var caller = new CancellationTokenSource();
+        var http = new BrokenBodyHttp(() => { if (cancelled) caller.Cancel(); });
+        var step = ActionStep(world, World.RealGate(world.Db, world.Me, world.Index), new(), http, new());
+
+        if (cancelled)
+        {
+            var ex = await Assert.ThrowsAnyAsync<OperationCanceledException>(() => step.ExecuteAsync(ActionRequest, caller.Token));
+            Assert.Equal(nashira_backend.Services.Net.CallerCancellation.Message, ex.Message);
+            Assert.Null(ex.InnerException);
+            Assert.Equal(1, http.Requests);
+            return;
+        }
+        var result = await step.ExecuteAsync(ActionRequest, caller.Token);
+
+        Assert.False(result.Success);
+        Assert.Equal("http_error", result.ErrorCode);
+        Assert.True(result.Retryable);
+        Assert.Equal("http error: the response body could not be read", result.Error);
+        Assert.Equal(1, http.Requests);
+    }
+
+    // ── an action's and an MCP tool's result is held to its cap safely ─────
+
+    private static Task<NodeExecution> RunActionStepAsync(World.ApiWorld world, IHttpClientFactory http) =>
+        RunNodeAsync(world.Db, ActionStep(world, World.RealGate(world.Db, world.Me, world.Index), new(), http, new()),
+            new { integration = "example-api", action = "check_status", redact_output = false });
+
+    // The first string property of this name at any depth.
+    private static string Field(JsonElement e, string name)
+    {
+        if (e.ValueKind == JsonValueKind.Object)
+            foreach (var p in e.EnumerateObject())
+            {
+                if (p.Name == name && p.Value.ValueKind == JsonValueKind.String) return p.Value.GetString()!;
+                if (Field(p.Value, name) is { Length: > 0 } inner) return inner;
+            }
+        if (e.ValueKind == JsonValueKind.Array)
+            foreach (var v in e.EnumerateArray())
+                if (Field(v, name) is { Length: > 0 } inner) return inner;
+        return string.Empty;
+    }
+
+    // A body over the read cap with a secret the cap cuts through: the action step reads only up to the cap, and its output
+    // keeps exactly what the shared cut-back keeps (nothing of the secret, not one character), through the workflow.
+    public static TheoryData<string, int> ActionCuts()
+    {
+        var data = new TheoryData<string, int>();
+        foreach (var kind in new[] { "cut-text-token", "cut-json-access_token", "cut-json-password" })
+            foreach (var inside in new[] { 1, 2, 3, 8, 16, 31, 32 })
+                data.Add(kind, inside);
+        return data;
+    }
+
+    [Theory]
+    [MemberData(nameof(ActionCuts))]
+    public async Task An_action_body_the_read_cap_cuts_keeps_no_part_of_a_secret(string kind, int inside)
+    {
+        var world = await ActionWorldAsync();
+        await using var _db = world.Db;
+        var (body, media, secret, kept) = CutBody(kind, inside);
+        var http = new BodyHttp(body, media);
+
+        var step = await RunActionStepAsync(world, http);
+
+        Assert.Null(step.ErrorCode);
+        Assert.InRange(Assert.Single(http.Bodies).BytesRead, Cap, Cap + 1);
+        using var output = JsonDocument.Parse(step.Output!);
+        Assert.Equal(body[..kept] + RestOperationExecutor.TruncatedMarker, Raw(output.RootElement));
+        NoFragment(step.Output!, secret);
+    }
+
+    // A text body under the read cap but over the action's 8,000-character text cap, with a secret the text cap cuts
+    // through: kept exactly up to the secret, marked. A benign body is kept up to its last whole word.
+    [Theory]
+    [InlineData(1)]
+    [InlineData(2)]
+    [InlineData(3)]
+    [InlineData(8)]
+    [InlineData(16)]
+    [InlineData(31)]
+    [InlineData(32)]
+    [InlineData(0)]
+    public async Task An_action_text_body_the_text_cap_cuts_keeps_no_part_of_a_secret(int inside)
+    {
+        const int TextCap = IntegrationActionSnippetHandler.MaxTextChars;
+        var world = await ActionWorldAsync();
+        await using var _db = world.Db;
+        var body = inside == 0
+            ? "all good " + Prose(20_000)
+            : "all good " + Prose(TextCap - inside - 9) + Opaque + " " + Prose(4_000);
+        if (inside > 0) Assert.Equal(TextCap - inside, body.IndexOf(Opaque, StringComparison.Ordinal));
+        var cut = body[..TextCap];
+        var kept = inside == 0 ? cut[..(cut.LastIndexOf(' ') + 1)] : body[..(TextCap - inside)];
+
+        var step = await RunActionStepAsync(world, new BodyHttp(body, "text/plain; charset=utf-8"));
+
+        Assert.Null(step.ErrorCode);
+        using var output = JsonDocument.Parse(step.Output!);
+        Assert.Equal(kept + RestOperationExecutor.TruncatedMarker, Field(output.RootElement, "text"));
+        NoFragment(step.Output!, Opaque);
+    }
+
+    // Everything an MCP result reaches, for one normalized result: the chat result, the model's fence, the event stream,
+    // the stored telemetry preview, and a workflow step's output (redact_output=false), with the real gate and screening.
+    private sealed record McpSinks(JsonElement Chat, string Model, string Events, string Stored, JsonElement Step, string StepText);
+
+    private static async Task<McpSinks> McpEverywhereAsync(nashira_backend.Services.Mcp.McpCallResult answer)
+    {
+        var world = await World.McpWorldAsync();
+        await using var _db = world.Db;
+        world.Transport.Answer = answer;
+        var service = new nashira_backend.Services.Mcp.McpServerService(world.Db, world.Transport, NullLogger<nashira_backend.Services.Mcp.McpServerService>.Instance);
+        var gate = World.RealGate(world.Db, world.Me, new World.TwoOperationIndex());
+        var args = JsonSerializer.SerializeToElement(new { server = "srv", tool = "list_vms", arguments = new { } });
+        var output = await World.Dispatcher(world.Db, world.Me, new McpCallHandler(world.Db, world.Me, service, NullLogger<McpCallHandler>.Instance), gate)
+            .DispatchAsync("mcp_call", args, default);
+        Assert.True(output.Success, output.Result.GetRawText());
+        using var events = new MemoryStream();
+        await new SseAgentEventSink(events).ToolResultAsync("mcp_call", output, default);
+        var stored = ToolTelemetry.Serialize([new ToolTelemetryEntry("mcp_call", Empty, output.Success, output.Result, 1)]);
+        var step = await RunNodeAsync(world.Db, new McpCallSnippetHandler(world.Db, service, gate), new { server = "srv", tool = "list_vms", redact_output = false });
+        Assert.Null(step.ErrorCode);
+        return new McpSinks(output.Result, ResultScreening.Fence(output.Result.GetRawText(), output.UntrustedWarning), Encoding.UTF8.GetString(events.ToArray()),
+            stored, JsonDocument.Parse(step.Output!).RootElement.Clone(), step.Output!);
+    }
+
+    // The decoded "content" of the first event stream frame that has one.
+    private static string SseField(string events, string name)
+    {
+        foreach (var line in events.Split('\n'))
+            if (line.StartsWith("data: ", StringComparison.Ordinal))
+            {
+                using var frame = JsonDocument.Parse(line["data: ".Length..]);
+                if (Field(frame.RootElement, name) is { Length: > 0 } value) return value;
+            }
+        return string.Empty;
+    }
+
+    private const int McpCap = ResultScreening.MaxResultChars;
+    private const string McpMarker = "\n…(truncated)";
+
+    // An MCP tool's text over the cap with a secret the cap cuts through, through the real client's normalization: exactly
+    // what the shared cut-back keeps, in the chat result, the event stream and the workflow output, and nothing of the
+    // secret in any sink.
+    [Theory]
+    [InlineData(1)]
+    [InlineData(2)]
+    [InlineData(3)]
+    [InlineData(8)]
+    [InlineData(16)]
+    [InlineData(31)]
+    [InlineData(32)]
+    public async Task An_mcp_text_result_the_cap_cuts_keeps_no_part_of_a_secret_in_any_sink(int inside)
+    {
+        var body = "all good " + Prose(McpCap - inside - 9) + Opaque + " " + Prose(2_000);
+        Assert.Equal(McpCap - inside, body.IndexOf(Opaque, StringComparison.Ordinal));
+        var normalized = nashira_backend.Services.Mcp.McpClient.Normalize(new ModelContextProtocol.Protocol.CallToolResult
+        {
+            Content = [new ModelContextProtocol.Protocol.TextContentBlock { Text = body }],
+        });
+
+        var seen = await McpEverywhereAsync(normalized);
+
+        var expected = body[..(McpCap - inside)] + McpMarker;
+        Assert.Equal(expected, normalized.Content);
+        Assert.Equal(expected, Field(seen.Chat, "content"));
+        Assert.Equal(expected, SseField(seen.Events, "content"));
+        Assert.Equal(expected, Field(seen.Step, "content"));
+        foreach (var text in new[] { seen.Chat.GetRawText(), seen.Events, seen.StepText, seen.Stored, seen.Model })
+            NoFragment(text, Opaque);
+    }
+
+    // The same for structured content over the cap: kept as the cut JSON text (never parsed again), exactly what the
+    // cut-back keeps, marked. Structured content within the cap is kept as it came.
+    [Theory]
+    [InlineData(1)]
+    [InlineData(2)]
+    [InlineData(3)]
+    [InlineData(8)]
+    [InlineData(16)]
+    [InlineData(31)]
+    [InlineData(32)]
+    [InlineData(0)]
+    public async Task An_mcp_structured_result_the_cap_cuts_keeps_no_part_of_a_secret_in_any_sink(int inside)
+    {
+        const string head = "{\"status\":\"all good\",\"note\":\"";
+        var raw = inside == 0
+            ? head + "short and fine\"}"
+            : head + Prose(McpCap - inside - head.Length) + Opaque + " " + Prose(2_000) + "\"}";
+        using var doc = JsonDocument.Parse(raw);
+        var normalized = nashira_backend.Services.Mcp.McpClient.Normalize(new ModelContextProtocol.Protocol.CallToolResult
+        {
+            Content = [new ModelContextProtocol.Protocol.TextContentBlock { Text = "ok" }],
+            StructuredContent = doc.RootElement.Clone(),
+        });
+
+        var seen = await McpEverywhereAsync(normalized);
+
+        if (inside == 0)
+        {
+            Assert.Equal(raw, normalized.Structured!.Value.GetRawText());
+            Assert.Equal("short and fine", Field(seen.Chat, "note"));
+            return;
+        }
+        Assert.Equal(McpCap - inside, raw.IndexOf(Opaque, StringComparison.Ordinal));
+        var expected = raw[..(McpCap - inside)] + McpMarker;
+        Assert.Equal(expected, Field(normalized.Structured!.Value, "raw"));
+        Assert.Equal(expected, Raw(seen.Chat));
+        Assert.Equal(expected, SseRaw(seen.Events));
+        Assert.Equal(expected, Raw(seen.Step));
+        foreach (var text in new[] { seen.Chat.GetRawText(), seen.Events, seen.StepText, seen.Stored, seen.Model })
+            NoFragment(text, Opaque);
     }
 
     // ── secret material in a hub REST result ────────────────────────────────

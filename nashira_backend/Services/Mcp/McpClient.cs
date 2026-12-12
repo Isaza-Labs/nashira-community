@@ -7,6 +7,7 @@ using ModelContextProtocol.Protocol;
 using SdkClient = ModelContextProtocol.Client.McpClient;
 
 using nashira_backend.Services.Net;
+using nashira_backend.Services.Ai.Enforcement;
 
 namespace nashira_backend.Services.Mcp;
 
@@ -168,12 +169,26 @@ public sealed class McpClient : IMcpClient
             sb.Append(text.Text);
         }
 
-        var content = sb.ToString();
-        if (content.Length > MaxContentChars)
-            content = content[..MaxContentChars] + "\n…(truncated)";
+        // Both parts are held to the cap before anything screens them, through the shared cut-back (TruncatedText), never
+        // a raw slice: a cut through a secret keeps nothing of it that screening would no longer recognize, and what
+        // cannot be cut back safely is withheld.
+        var (content, cut) = TruncatedText.Capped(sb.ToString(), MaxContentChars);
+        if (cut) content += CutMarker;
 
-        JsonElement? structured = result.StructuredContent is { } s ? s.Clone() : null;
+        JsonElement? structured = result.StructuredContent is { } s ? Structured(s) : null;
         return new McpCallResult(content, structured, result.IsError ?? false);
+    }
+
+    private const string CutMarker = "\n…(truncated)";
+
+    // Structured content within the cap, as it came; beyond it, the kept JSON text as a string (a cut document is never
+    // parsed again), marked.
+    private static JsonElement Structured(JsonElement s)
+    {
+        var raw = s.GetRawText();
+        if (raw.Length <= MaxContentChars) return s.Clone();
+        var (kept, _) = TruncatedText.Capped(raw, MaxContentChars);
+        return JsonSerializer.SerializeToElement(new { raw = kept + CutMarker });
     }
 
     internal static Dictionary<string, JsonElement>? ToArguments(JsonElement arguments)

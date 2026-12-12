@@ -494,6 +494,14 @@ public static class TruncatedText
     }
 
     /// <summary>
+    /// Text held to <paramref name="cap"/> characters the safe way: whole when it fits; otherwise what <see cref="SafePrefix"/>
+    /// keeps of its first <paramref name="cap"/> characters (empty when that has to be withheld), and Cut true, so the
+    /// caller marks it. Every cap on a result before screening goes through here, never through a raw slice.
+    /// </summary>
+    public static (string Text, bool Cut) Capped(string text, int cap) =>
+        text.Length <= cap ? (text, false) : (SafePrefix(text[..cap]) ?? string.Empty, true);
+
+    /// <summary>
     /// The part of <paramref name="text"/> (a body cut at the read cap, a half character at the cut already dropped)
     /// that may be screened, or null when the body has to be withheld.
     /// </summary>

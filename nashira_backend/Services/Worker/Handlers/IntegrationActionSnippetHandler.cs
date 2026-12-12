@@ -26,6 +26,7 @@ namespace nashira_backend.Services.Worker.Handlers;
 public sealed class IntegrationActionSnippetHandler : ISnippetHandler
 {
     private static readonly TimeSpan MaxTimeout = TimeSpan.FromSeconds(120);
+    internal const int MaxTextChars = 8000;
 
     private readonly AppDbContext _db;
     private readonly IIntegrationAuthApplier _auth;
@@ -127,6 +128,16 @@ public sealed class IntegrationActionSnippetHandler : ISnippetHandler
                     return SnippetResult.Fail($"no integration with the slug or name '{integrationRef}'", "not_found");
                 hub.Set = true;
                 if (!gate.Allowed) return SnippetResult.Fail(gate.Message, gate.RefusalCode, retryable: false);
+                // The action this step runs is the row it loaded above, before the gate read its own. It must be the
+                // definition the gate checked (the same pinned hash, on the same integration): one edited in between
+                // (another method, path or description under the same name) is not what the grant and any approval
+                // were issued for. Refused, final, before any secret or credential is read and before anything is sent.
+                if (action is null || action.IntegrationId != hubCall.Connection.Id || gate.ToolSha256 is null
+                    || ToolCallGate.ActionToolSha256(action) != gate.ToolSha256)
+                {
+                    _logger.LogWarning("integration.action.changed integration={Integration}", integration.IntegrationId);
+                    return SnippetResult.Fail(ToolCallRefusal.Message(ToolCallRefusal.ManifestMismatch), ToolCallRefusal.ManifestMismatch, retryable: false);
+                }
                 canonicalArgs = gate.CanonicalArgs;
             }
         }
@@ -237,8 +248,12 @@ public sealed class IntegrationActionSnippetHandler : ISnippetHandler
 
         try
         {
-            using var response = await client.SendGuardedAsync(message, cts.Token, ct);
-            var raw = await response.Content.ReadAsStringAsync(cts.Token);
+            // The body is read only up to the result cap (one byte more, to know it was cut), as the REST executor reads
+            // it: never buffered whole. A cut body is never parsed: what of it may be shown is decided by the shared
+            // cut-back (TruncatedText), and the rest is withheld; it is then screened as every result is.
+            using var response = await client.SendGuardedAsync(message, HttpCompletionOption.ResponseHeadersRead, cts.Token, ct);
+            var (raw, truncated) = await Ai.RestExecutor.RestOperationExecutor.ReadBoundedAsync(response.Content, ResultScreening.MaxResultChars, cts.Token);
+            var kept = truncated && TruncatedText.Textual(response.Content.Headers.ContentType?.MediaType) ? TruncatedText.SafePrefix(raw) : null;
             var code = (int)response.StatusCode;
             var ok = code is >= 200 and < 400;
 
@@ -256,7 +271,9 @@ public sealed class IntegrationActionSnippetHandler : ISnippetHandler
                     method = action.Method,
                     status_code = code,
                     success = ok,
-                    body = TryParse(raw),
+                    body = truncated
+                        ? JsonSerializer.SerializeToElement(new { raw = (kept ?? string.Empty) + Ai.RestExecutor.RestOperationExecutor.TruncatedMarker })
+                        : TryParse(raw),
                     headers = ResponseHeaders(response),
                 }),
                 Error = ok ? string.Empty : $"HTTP {code}",
@@ -271,6 +288,13 @@ public sealed class IntegrationActionSnippetHandler : ISnippetHandler
                     ? StepChange.Changed
                     : StepChange.Unchanged,
             };
+        }
+        catch (Exception ex) when (CallerCancellation.Applies(ct))
+        {
+            // The caller stopped waiting: cancellation, whatever shape the failure took (the body is read as it arrives,
+            // so a broken read can surface as an I/O error after the caller cancelled), never a retryable result.
+            CallerCancellation.Throw(ex, ct);
+            throw;
         }
         catch (OperationCanceledException) when (!ct.IsCancellationRequested)
         {
@@ -289,6 +313,11 @@ public sealed class IntegrationActionSnippetHandler : ISnippetHandler
         catch (HttpRequestException ex)
         {
             return SnippetResult.Fail($"http error: {ex.Message}", "http_error", retryable: true);
+        }
+        catch (IOException)
+        {
+            // The connection broke while the body was read (it is read as it arrives): fixed text, retryable as above.
+            return SnippetResult.Fail("http error: the response body could not be read", "http_error", retryable: true);
         }
     }
 
@@ -400,8 +429,10 @@ public sealed class IntegrationActionSnippetHandler : ISnippetHandler
         catch (JsonException)
         {
             // Not JSON (an HTML error page, a plain-text body). Keep it addressable
-            // instead of discarding the only diagnostic the upstream gave.
-            return JsonSerializer.SerializeToElement(new { text = raw.Length > 8000 ? raw[..8000] : raw });
+            // instead of discarding the only diagnostic the upstream gave. Capped through the shared cut-back, never a
+            // raw slice: a cut through a secret leaves nothing of it for the screening that follows to miss.
+            var (text, cut) = TruncatedText.Capped(raw, MaxTextChars);
+            return JsonSerializer.SerializeToElement(new { text = cut ? text + Ai.RestExecutor.RestOperationExecutor.TruncatedMarker : text });
         }
     }
 

@@ -70,7 +70,7 @@ public sealed class EntityRestoreService
         // Whose first, from the ownership columns only; the record is loaded only once the caller may reach it.
         if (await HiddenAsync(entityType, entityId, ct))
             throw new NotFoundException("record not found — it may have been permanently removed");
-        var entity = await _db.FindAsync(clr, [entityId], ct);
+        var entity = await LoadAsync(entityType, clr, entityId, ct);
         if (entity is not BaseModel row)
             throw new NotFoundException("record not found — it may have been permanently removed");
         if (row.IsActive)
@@ -131,6 +131,22 @@ public sealed class EntityRestoreService
         };
         return owner is { } integrationId && await _db.IntegrationHiddenFromAsync(integrationId, _user, ct);
     }
+
+    // The record, tracked, for the change below. A hub connection, or an action, spec or skill bound to one, is loaded by a
+    // query that carries the visibility rule of the check above (someone else's owner-only hub integration or server,
+    // active or not, is never selected), so a record re-linked or hidden after the check is not loaded and not restored:
+    // it answers as a missing one. Every other type has no owner to check and is found by its key as before.
+    private async Task<object?> LoadAsync(string entityType, Type clr, Guid id, CancellationToken ct) =>
+        entityType.ToLowerInvariant() switch
+        {
+            "mcp_server" => await _db.McpServers.Where(s => s.McpServerId == id).VisibleTo(_user).FirstOrDefaultAsync(ct),
+            "integration" => await _db.Integrations.Where(i => i.IntegrationId == id).VisibleTo(_user).FirstOrDefaultAsync(ct),
+            "integration_action" => await _db.IntegrationActions.Where(a => a.IntegrationActionId == id)
+                .NotHiddenFrom(_db.Integrations, _user).FirstOrDefaultAsync(ct),
+            "ai_api_spec" => await _db.AiApiSpecs.Where(s => s.AiApiSpecId == id).NotHiddenFrom(_db.Integrations, _user).FirstOrDefaultAsync(ct),
+            "ai_prompt_skill" => await _db.AiPromptSkills.Where(s => s.AiPromptSkillId == id).NotHiddenFrom(_db.Integrations, _user).FirstOrDefaultAsync(ct),
+            _ => await _db.FindAsync(clr, [id], ct),
+        };
 
     // Best-effort display name for the toast and the audit row; each entity names
     // itself differently and none of this is load-bearing.

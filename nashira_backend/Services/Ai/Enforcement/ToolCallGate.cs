@@ -744,8 +744,7 @@ public sealed class ToolCallGate : IToolCallGate
             .Where(a => a.IntegrationId == integrationId && a.IsActive)
             .ToListAsync(ct);
         foreach (var a in actions)
-            inputs.Add(new ToolManifestInput(ActionTool(a), a.Description, Target(a.Method, a.Path), null,
-                TierHeuristic.ForApiOperation(a.Method, a.OperationId ?? a.Name)));
+            inputs.Add(ActionInput(a));
 
         var apis = await _db.AiApiSpecs.AsNoTracking()
             .Where(s => s.IntegrationId == integrationId && s.IsActive)
@@ -803,6 +802,21 @@ public sealed class ToolCallGate : IToolCallGate
     public static string OperationToolSha256(Specs.ApiOperation op)
     {
         var input = OperationInput(op);
+        return ToolManifests.ToolSha256(input.Name, input.Description, input.InputSchemaJson, out _);
+    }
+
+    // A catalogued action as its connection's manifest pins it: its name, description, method and path.
+    private static ToolManifestInput ActionInput(IntegrationAction a) =>
+        new(ActionTool(a), a.Description, Target(a.Method, a.Path), null, TierHeuristic.ForApiOperation(a.Method, a.OperationId ?? a.Name));
+
+    /// <summary>
+    /// The pinned hash of a catalogued action (its name, description, method and path), as the gate checks it against
+    /// the active manifest and the caller's grant. The integration_action step compares the action it is about to run
+    /// with it.
+    /// </summary>
+    public static string ActionToolSha256(IntegrationAction action)
+    {
+        var input = ActionInput(action);
         return ToolManifests.ToolSha256(input.Name, input.Description, input.InputSchemaJson, out _);
     }
 

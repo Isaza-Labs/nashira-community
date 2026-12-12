@@ -1,6 +1,7 @@
 using System.Text.Json;
 using Microsoft.EntityFrameworkCore;
 using nashira_backend.Data.Db;
+using nashira_backend.Services.Ai.Enforcement;
 using nashira_backend.Services.Ai.Specs;
 using nashira_backend.Services.Identity;
 
@@ -46,8 +47,11 @@ public sealed class OperationDetailHandler : IToolHandler
         var meta = await Specs.OperationResolution.ResolveAsync(_db, _index, _user, operationId, null, includeHidden: false, ct);
         if (meta is null) return Error($"operation '{operationId}' not found");
 
+        // Read only while the caller may still reach the spec, decided in the query that reads it (the resolution above
+        // decided it before): a spec re-linked to a hidden integration in between is not available.
         var yaml = await _db.AiApiSpecs.AsNoTracking()
             .Where(s => s.Api == meta.Api && s.IsActive)
+            .VisibleTo(_db.Integrations, _user)
             .Select(s => s.Content)
             .FirstOrDefaultAsync(ct);
         if (yaml is null) return Error($"spec '{meta.Api}' not available");

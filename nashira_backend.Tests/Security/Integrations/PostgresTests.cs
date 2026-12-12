@@ -1388,6 +1388,64 @@ public sealed class PostgresTests(PostgresDatabase pg) : IClassFixture<PostgresD
         }
     }
 
+    // The admin skill tools carry the hidden-integration exclusion in their own SQL on Npgsql, with the admin routes'
+    // exception: an administrator who owns none of the integrations lists, gets, updates and deletes the skill of a live,
+    // an inactive and a missing integration; the skill of a hidden integration (live or inactive) is not listed, answers
+    // as missing by id and by name, and is left exactly as it was.
+    [PostgresFact]
+    public async Task The_admin_skill_tools_exclude_a_hidden_integrations_skill_in_their_own_sql_on_postgres()
+    {
+        var w = await LoadWorldAsync();
+        var admin = Kit.NewUser("admin");
+        try
+        {
+            static Task<System.Text.Json.JsonElement> Tool(AppDbContext db, Kit.User user, string tool, object args) => tool switch
+            {
+                "get" => new Services.Ai.Tools.Handlers.GetSkillHandler(db, user).ExecuteAsync(Args(args), default),
+                "update" => new Services.Ai.Tools.Handlers.UpdateSkillHandler(db, user, new Services.Ai.Loader.TemplateSecurityValidator(),
+                    new HiddenAdminRoutesTests.NoRecorder(), new HiddenAdminRoutesTests.NoLoader()).ExecuteAsync(Args(args), default),
+                "delete" => new Services.Ai.Tools.Handlers.DeleteSkillHandler(db, user, new HiddenAdminRoutesTests.NoLoader()).ExecuteAsync(Args(args), default),
+                _ => new Services.Ai.Tools.Handlers.ListSkillsHandler(db, user).ExecuteAsync(Args(args), default),
+            };
+            await using (var db = pg.NewContext())
+            {
+                var listed = (await Tool(db, admin, "list", new { })).GetProperty("skills").EnumerateArray()
+                    .Select(s => s.GetProperty("ai_prompt_skill_id").GetGuid()).ToHashSet();
+                foreach (var parent in new[] { w.Live, w.Inactive, w.Gone }) Assert.Contains(w.SkillOf[parent], listed);
+                foreach (var parent in new[] { w.Hidden, w.HiddenInactive }) Assert.DoesNotContain(w.SkillOf[parent], listed);
+            }
+            foreach (var parent in new[] { w.Live, w.Inactive, w.Gone, w.Hidden, w.HiddenInactive })
+            {
+                var reachable = parent != w.Hidden && parent != w.HiddenInactive;
+                var (id, name) = (w.SkillOf[parent], (await RowsAsync(w, parent)).Skill.Name);
+                foreach (var tool in new[] { "get", "update", "delete" })
+                    foreach (var by in new[] { "id", "name" })
+                    {
+                        if (reachable && (tool, by) is ("delete", "id")) continue; // deleted once, by name, below
+                        await using var db = pg.NewContext();
+                        object args = by == "id" ? new { skill_id = id.ToString(), priority = 7 } : new { name, priority = 7 };
+                        if (tool != "update") args = by == "id" ? new { skill_id = id.ToString() } : new { name };
+                        var answer = await Tool(db, admin, tool, args);
+                        var row = (await RowsAsync(w, parent)).Skill;
+                        if (!reachable)
+                        {
+                            Assert.Equal("skill not found (pass a valid skill_id or name)", answer.GetProperty("error").GetString());
+                            Assert.Equal(100, row.Priority);
+                            Assert.True(row.IsActive);
+                            continue;
+                        }
+                        Assert.False(answer.TryGetProperty("error", out _), answer.GetRawText());
+                        if (tool == "update") Assert.Equal(7, row.Priority);
+                        if (tool == "delete") Assert.False(row.IsActive);
+                    }
+            }
+        }
+        finally
+        {
+            await DropAsync(w);
+        }
+    }
+
     // The caller-aware reloads translate and decide on Npgsql: the REST executor's spec and integration, the MCP
     // lookup by name, the gated MCP load, and the credential binding of an approval (with an owner and without).
     [PostgresFact]

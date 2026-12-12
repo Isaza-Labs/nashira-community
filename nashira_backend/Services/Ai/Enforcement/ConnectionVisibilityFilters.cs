@@ -44,12 +44,13 @@ public static class ConnectionVisibilityFilters
     /// hidden integration when it is read is never selected. Unbound specs, and specs whose integration row is gone,
     /// are reachable as before.
     /// <para>
-    /// A deliberate exception, for the admin-only spec and skill routes and nothing else: an administrator can still
-    /// read and manage a spec or skill whose integration is inactive or gone (to rebind or remove it), exactly as before
-    /// these filters existed. A hidden integration's specs and skills stay excluded for administrators too, and nothing
-    /// is reachable here that those routes did not already reach. Every other load (the spec tools, the catalogs, the
-    /// executor) uses <see cref="VisibleTo(IQueryable{AiApiSpec}, IQueryable{IntegrationEntity}, ICurrentUser?)"/>,
-    /// which needs a live integration.
+    /// A deliberate exception, for the admin-only spec and skill routes, the admin skill tools (list, get, update and
+    /// delete_skill), restore and skill import, and nothing else: an administrator can still read and manage a spec or
+    /// skill whose integration is inactive or gone (to rebind or remove it), exactly as before these filters existed. A
+    /// hidden integration's specs and skills stay excluded for administrators too, and nothing is reachable here that
+    /// those paths did not already reach. Every other load (the spec tools, the catalogs, the executor) uses
+    /// <see cref="VisibleTo(IQueryable{AiApiSpec}, IQueryable{IntegrationEntity}, ICurrentUser?)"/>, which needs a live
+    /// integration.
     /// </para>
     /// </summary>
     public static IQueryable<AiApiSpec> NotHiddenFrom(this IQueryable<AiApiSpec> q, IQueryable<IntegrationEntity> integrations, ICurrentUser user)
@@ -63,6 +64,13 @@ public static class ConnectionVisibilityFilters
     {
         var hidden = HiddenOnes(integrations, user);
         return q.Where(s => s.IntegrationId == null || !hidden.Any(i => i.IntegrationId == s.IntegrationId));
+    }
+
+    /// <summary>The same for catalogued actions (restore): never an action of someone else's owner-only hub integration.</summary>
+    public static IQueryable<IntegrationAction> NotHiddenFrom(this IQueryable<IntegrationAction> q, IQueryable<IntegrationEntity> integrations, ICurrentUser user)
+    {
+        var hidden = HiddenOnes(integrations, user);
+        return q.Where(a => !hidden.Any(i => i.IntegrationId == a.IntegrationId));
     }
 
     // Someone else's owner-only hub integrations, active or not (no caller sees any hub integration).

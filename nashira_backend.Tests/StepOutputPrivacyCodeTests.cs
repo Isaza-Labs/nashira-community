@@ -37,6 +37,11 @@ public class StepOutputPrivacyCodeTests
     [InlineData("sandbox_not_configured")]
     [InlineData("sandbox_invalid")]
     [InlineData("runtime_unavailable")]
+    [InlineData("credential_out_of_scope")]
+    [InlineData("policy_blocked")]
+    [InlineData("environment_denied")]
+    [InlineData("dynamic_import")]
+    [InlineData("module_denied")]
     public void Host_decided_codes_survive_but_payload_logs_and_error_are_withheld(string code)
     {
         var withheld = StepOutputPrivacy.Withhold(Failure(code));
@@ -164,5 +169,37 @@ public class StepOutputPrivacyCodeTests
         Assert.Equal("output_redacted", result.ErrorCode);
         Assert.Equal(kind == "timeout", result.Retryable);
         Assert.DoesNotContain(Secret, JsonSerializer.Serialize(result));
+    }
+
+    // Never reached: the import policy refuses before the sandbox is asked to run anything.
+    private sealed class UnreachedSandbox : IPythonSandbox
+    {
+        public Task<PythonRunResult> RunAsync(PythonRunRequest request, CancellationToken ct) =>
+            throw new InvalidOperationException("the sandbox must not be reached when an import is refused");
+    }
+
+    // The import policy's refusals from the real Python step, with its output withheld (redact_output=true), through the
+    // real node executor and workflow executor: dynamic import machinery, and an import that is not on the (empty)
+    // module allowlist. Each still reports its code; the message (which names what the script imports) stays withheld.
+    [Theory]
+    [InlineData("dynamic_import", "import importlib\nmodule = importlib.import_module('example_private_mod')\nresult = 1")]
+    [InlineData("module_denied", "import example_private_mod\nresult = 1")]
+    public async Task A_withheld_python_step_still_reports_its_import_refusal(string code, string script)
+    {
+        await using var db = new AppDbContext(new DbContextOptionsBuilder<AppDbContext>()
+            .UseInMemoryDatabase($"stepoutput-imports-{Guid.NewGuid()}").Options);
+        var handler = new PythonSnippetHandler(db, new UnreachedSandbox(), new NoSecrets(), new ConfigurationBuilder().Build(),
+            NullLogger<PythonSnippetHandler>.Instance);
+
+        var step = await nashira_backend.Tests.Security.Integrations.HubExecutionBindingTests.RunNodeAsync(db, handler,
+            new { redact_output = true }, environment: "draft", code: script);
+
+        Assert.Equal("failed", step.Result);
+        Assert.Equal(code, step.ErrorCode);
+        Assert.Equal(StepOutputPrivacy.Redacted, step.Error);
+        Assert.Equal(StepOutputPrivacy.Redacted, step.Logs);
+        using (var output = JsonDocument.Parse(step.Output!))
+            Assert.Equal(StepOutputPrivacy.Redacted, output.RootElement.GetString());
+        Assert.DoesNotContain("example_private_mod", JsonSerializer.Serialize(step));
     }
 }

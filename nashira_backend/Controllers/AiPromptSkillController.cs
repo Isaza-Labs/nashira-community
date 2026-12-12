@@ -182,13 +182,16 @@ public class AiPromptSkillController : ControllerBase
                 var holder = await _db.AiPromptSkills.AsNoTracking().Where(s => s.Name == name && s.IsActive)
                     .Select(s => new { s.AiPromptSkillId, s.IntegrationId }).FirstOrDefaultAsync(ct);
                 var hiddenExisting = holder?.IntegrationId is { } eid && await _db.IntegrationHiddenFromAsync(eid, _user, ct);
+                // The load carries the same rule (ConnectionVisibilityFilters.NotHiddenFrom), so a skill re-linked to a
+                // hidden integration, or deactivated, after the check is not loaded and not changed.
                 var existing = holder is not null && !hiddenExisting && overwrite
-                    ? await _db.AiPromptSkills.FirstOrDefaultAsync(s => s.AiPromptSkillId == holder.AiPromptSkillId, ct)
+                    ? await _db.AiPromptSkills.Where(s => s.AiPromptSkillId == holder.AiPromptSkillId && s.IsActive)
+                        .NotHiddenFrom(_db.Integrations, _user).FirstOrDefaultAsync(ct)
                     : null;
 
                 // Every skip is one body, whoever holds the name: no id, no hint about overwriting (which a
-                // hidden holder would never allow).
-                if (holder is not null && (hiddenExisting || !overwrite))
+                // hidden holder would never allow). A holder that could not be loaded is skipped the same way.
+                if (holder is not null && existing is null)
                 {
                     result.Status = "skipped";
                     result.Error = SkillNameExists;

@@ -644,6 +644,100 @@ public class DeviceTrustPolicyTests
         Assert.Equal(0, w.Protector.Decrypts);
     }
 
+    // The same refusal from a step whose output is withheld (redact_output=true), through the real node executor and
+    // workflow executor: refusing a credential outside its allowed hosts is a host decision, so the step still reports
+    // credential_out_of_scope, while its error text (which names the credential and the device), output and logs stay
+    // redacted. Nothing was decrypted or sent.
+    [Fact]
+    public async Task A_withheld_ssh_step_still_reports_a_credential_out_of_scope()
+    {
+        using var w = new World();
+        var (handler, runner) = w.Ssh(Operator);
+
+        var step = await nashira_backend.Tests.Security.Integrations.HubExecutionBindingTests.RunNodeAsync(w.Db(), handler,
+            new { device = "moved-box", command = "show version", redact_output = true });
+
+        AssertWithheld(step, CredentialScope.OutOfScopeCode, "moved-box", "ops-ssh");
+        Assert.Equal(0, runner.Calls);
+        Assert.Equal(0, w.Protector.Decrypts);
+    }
+
+    // A withheld step that reports exactly this code: its error, logs and output (decoded) are the redaction marker, and
+    // none of these names (devices, credentials, commands the message would carry) appears in what the step returned
+    // (its code, error, logs and output). The step's recorded input is the author's own configuration and is not result.
+    private static void AssertWithheld(nashira_backend.Services.Workflow.NodeExecution step, string code, params string[] names)
+    {
+        Assert.Equal("failed", step.Result);
+        Assert.Equal(code, step.ErrorCode);
+        Assert.Equal(StepOutputPrivacy.Redacted, step.Error);
+        Assert.Equal(StepOutputPrivacy.Redacted, step.Logs);
+        Assert.NotNull(step.Output);
+        using (var output = JsonDocument.Parse(step.Output!))
+            Assert.Equal(StepOutputPrivacy.Redacted, output.RootElement.GetString());
+        var result = step.ErrorCode + "\n" + step.Error + "\n" + step.Logs + "\n" + step.Output;
+        foreach (var name in names) Assert.DoesNotContain(name, result);
+    }
+
+    // The policy refusals of the ssh step, each from its real emitter, with the step's output withheld
+    // (redact_output=true) and through the real node executor and workflow executor: a destructive command the command
+    // policy blocks, and a device the run's environment (qa, which no fixture device allows) may not reach. Each still
+    // reports its code; nothing ran, and no device, command or environment detail is in the step. The ansible_playbook
+    // step's environment refusal is the Linux-only test below.
+    [Theory]
+    [InlineData("ssh-policy_blocked")]
+    [InlineData("ssh-environment_denied")]
+    public async Task A_withheld_step_still_reports_its_policy_refusal(string row)
+    {
+        using var w = new World();
+        var code = row[(row.IndexOf('-') + 1)..];
+        CountingRunner runner;
+        nashira_backend.Services.Workflow.NodeExecution step;
+        switch (row)
+        {
+            case "ssh-policy_blocked":
+            {
+                var (handler, r) = w.Ssh(Operator, new BlockAll());
+                runner = r;
+                step = await nashira_backend.Tests.Security.Integrations.HubExecutionBindingTests.RunNodeAsync(w.Db(), handler,
+                    new { device = "core-sw", command = "reload", redact_output = true }, environment: "draft");
+                AssertWithheld(step, code, "reload", "core-sw");
+                break;
+            }
+            case "ssh-environment_denied":
+            {
+                var (handler, r) = w.Ssh(Operator);
+                runner = r;
+                step = await nashira_backend.Tests.Security.Integrations.HubExecutionBindingTests.RunNodeAsync(w.Db(), handler,
+                    new { device = "core-sw", command = "show version", redact_output = true }, environment: "qa");
+                AssertWithheld(step, code, "core-sw", "allowed:");
+                break;
+            }
+            default:
+                throw new ArgumentOutOfRangeException(nameof(row), row, "Unknown row.");
+        }
+        Assert.Equal(0, runner.Calls);
+        Assert.Equal(0, w.Protector.Decrypts);
+    }
+
+    // The ansible_playbook step's environment refusal, from its real emitter, with the step's output withheld
+    // (redact_output=true) and through the real node executor and workflow executor: a device the run's environment
+    // (qa) may not reach. The handler only runs on Linux (elsewhere it stops first with unsupported_platform), so this
+    // test is reported as skipped on other hosts. The target resolution it relies on is covered on every host by the
+    // ResolveTargetsAsync tests, and the code's survival under withholding by the sentinel theory.
+    [LinuxOnlyFact]
+    public async Task A_withheld_ansible_step_still_reports_its_environment_refusal_on_linux()
+    {
+        using var w = new World();
+        var runner = new CountingRunner();
+
+        var step = await nashira_backend.Tests.Security.Integrations.HubExecutionBindingTests.RunNodeAsync(w.Db(), w.Ansible(),
+            new { hosts = new[] { "core-sw" }, redact_output = true }, environment: "qa", code: "---");
+
+        AssertWithheld(step, "environment_denied", "core-sw", "allowed:");
+        Assert.Equal(0, runner.Calls);
+        Assert.Equal(0, w.Protector.Decrypts);
+    }
+
     [Fact]
     public async Task A_devices_own_credential_in_scope_is_sent()
     {
@@ -1190,10 +1284,10 @@ public class DeviceTrustPolicyTests
             Assert.Equal(Pin, row.ExpectedSshHostKeyFingerprint);
         }
 
-        public (SshSnippetHandler Handler, CountingRunner Runner) Ssh(HardeningTestUser user)
+        public (SshSnippetHandler Handler, CountingRunner Runner) Ssh(HardeningTestUser user, ISshCommandPolicy? policy = null)
         {
             var runner = new CountingRunner();
-            var handler = new SshSnippetHandler(Db(), _protector, new NoSecrets(), runner, new AllowAll(),
+            var handler = new SshSnippetHandler(Db(), _protector, new NoSecrets(), runner, policy ?? new AllowAll(),
                 user, NullLogger<SshSnippetHandler>.Instance);
             return (handler, runner);
         }
@@ -1221,6 +1315,18 @@ public class DeviceTrustPolicyTests
         }
     }
 
+    // A test that needs a Linux host. Elsewhere it is reported as skipped, with the reason, instead of returning
+    // early and counting as a pass for code it never ran.
+    [AttributeUsage(AttributeTargets.Method)]
+    private sealed class LinuxOnlyFactAttribute : FactAttribute
+    {
+        public LinuxOnlyFactAttribute()
+        {
+            if (!OperatingSystem.IsLinux())
+                Skip = "The ansible_playbook step only runs on Linux; this host is not Linux.";
+        }
+    }
+
     private sealed class CountingRunner : ISshCommandRunner
     {
         public int Calls;
@@ -1242,6 +1348,14 @@ public class DeviceTrustPolicyTests
     {
         public string Classify(string command) => "read";
         public CommandPolicyDecision Evaluate(IReadOnlyList<string> commands) => new(true, [], []);
+    }
+
+    // Blocks every command as destructive, as the real policy blocks `reload` while destructive commands are off.
+    private sealed class BlockAll : ISshCommandPolicy
+    {
+        public string Classify(string command) => "destructive";
+        public CommandPolicyDecision Evaluate(IReadOnlyList<string> commands) =>
+            new(false, commands.Select(c => new CommandIntent(c, "destructive")).ToList(), commands.ToList());
     }
 
     // Counts decryptions: a refused send must not have decrypted anything.
