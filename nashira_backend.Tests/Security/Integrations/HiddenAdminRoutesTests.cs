@@ -41,7 +41,7 @@ public class HiddenAdminRoutesTests
     private static readonly Guid High = new("ffffffff-ffff-ffff-ffff-ffffffffffff");
     private const string Yaml = "openapi: 3.0.0\ninfo:\n  title: t\n  version: \"1\"\npaths:\n  /w:\n    get:\n      operationId: list_widgets\n      summary: List widgets\n";
 
-    private sealed class NoLoader : ISkillPromptLoader
+    internal sealed class NoLoader : ISkillPromptLoader
     {
         public Task<string> LoadAsync(string toolList, CancellationToken ct) => Task.FromResult(string.Empty);
         public Task<IReadOnlyList<BuiltinSkill>> ListBuiltinsAsync(CancellationToken ct) => Task.FromResult<IReadOnlyList<BuiltinSkill>>([]);
@@ -49,7 +49,7 @@ public class HiddenAdminRoutesTests
         public void Invalidate() { }
     }
 
-    private sealed class NoRecorder : IValidationRecorder
+    internal sealed class NoRecorder : IValidationRecorder
     {
         public Task RecordAsync(string kind, string targetName, TemplateValidationResult result, CancellationToken ct) => Task.CompletedTask;
     }
@@ -282,11 +282,11 @@ public class HiddenAdminRoutesTests
 
     // ── spec and skill admin routes ────────────────────────────────────────
 
-    private static AiApiSpecController Specs(AppDbContext db, ICurrentUser user) =>
+    internal static AiApiSpecController Specs(AppDbContext db, ICurrentUser user) =>
         new(db, new Index([]), user, new TemplateSecurityValidator(), new NoRecorder(), Kit.Audit(db, user),
             nashira_backend.Configuration.Modules.ModuleSelection.Parse(null));
 
-    private static AiPromptSkillController Skills(AppDbContext db, ICurrentUser user) =>
+    internal static AiPromptSkillController Skills(AppDbContext db, ICurrentUser user) =>
         new(db, user, new TemplateSecurityValidator(), new NoRecorder(), new NoLoader(), Kit.Audit(db, user));
 
     [Fact]

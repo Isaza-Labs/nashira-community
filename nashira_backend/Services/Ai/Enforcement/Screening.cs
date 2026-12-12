@@ -264,7 +264,8 @@ public sealed record ScreenedResult(ScreenOutcome Outcome, JsonElement Result);
 
 /// <summary>
 /// Deterministic screening of what a hub call returns, before anyone sees it: control, bidi and
-/// zero-width characters stripped, credential-shaped text redacted, and the Location and Set-Cookie
+/// zero-width characters stripped, secret material redacted (<see cref="SecretRedaction"/>: credential shapes,
+/// high-entropy tokens and the values of secret-named fields), and the Location and Set-Cookie
 /// headers of an HTTP result dropped. For the model the screened result is then fenced as untrusted
 /// data under a per-call random marker that the result itself cannot reproduce.
 /// </summary>
@@ -311,7 +312,7 @@ public static class ResultScreening
         Change = r.Change,
     };
 
-    public static string SanitizeText(string s) => CredentialShapes.Redact(Strip(s));
+    public static string SanitizeText(string s) => SecretRedaction.RedactText(Strip(s));
 
     private static void Write(Utf8JsonWriter w, JsonElement e, string? parent)
     {
@@ -320,11 +321,18 @@ public static class ResultScreening
             case JsonValueKind.Object:
                 w.WriteStartObject();
                 var headers = parent is not null && parent.Equals("headers", StringComparison.OrdinalIgnoreCase);
+                var hidden = 0;
                 foreach (var p in e.EnumerateObject())
                 {
                     if (headers && DroppedHeaders.Contains(Strip(p.Name).Trim().ToLowerInvariant())) continue;
-                    w.WritePropertyName(SanitizeText(p.Name));
-                    Write(w, p.Value, p.Name);
+                    // A name that is itself secret material is replaced, numbered so the object keeps distinct names.
+                    var name = SanitizeText(p.Name);
+                    w.WritePropertyName(name == p.Name || !name.Contains(Redacted, StringComparison.Ordinal) ? name : $"{Redacted}#{++hidden}");
+                    // The value of a secret-named field (access_token, password, ...) is not shown, whatever it looks like.
+                    if (SecretRedaction.SensitiveName(p.Name) && p.Value.ValueKind is not (JsonValueKind.Null or JsonValueKind.True or JsonValueKind.False))
+                        w.WriteStringValue(Redacted);
+                    else
+                        Write(w, p.Value, p.Name);
                 }
                 w.WriteEndObject();
                 break;
@@ -381,5 +389,399 @@ public static class ResultScreening
         var open = $"<<{MarkerPrefix}{nonce}>>";
         var close = $"<</{MarkerPrefix}{nonce}>>";
         return (warn ? UnscreenedWarning + "\n" : string.Empty) + open + "\n" + body + "\n" + close;
+    }
+}
+
+/// <summary>
+/// What counts as secret material in anything read back from a connection or recorded of it (screened results, the
+/// stored telemetry preview, health text): the arguments' own predicate (<see cref="ArgScreening.SensitiveValue"/>:
+/// credential shapes and high-entropy tokens), applied to every token in the text, and the value of any field whose
+/// name says it is a secret. Ordinary text is left as it was.
+/// </summary>
+public static class SecretRedaction
+{
+    public const string Marker = "[redacted]";
+
+    private static readonly TimeSpan Limit = TimeSpan.FromMilliseconds(200);
+
+    // Field names whose value is secret material, compared without case, separators or punctuation (access_token,
+    // AccessToken and access-token are one name). Whole names only: next_page_token or author are not secrets.
+    private static readonly HashSet<string> Names = new(StringComparer.Ordinal)
+    {
+        "password", "passwd", "passphrase", "newpassword", "currentpassword", "oldpassword",
+        "secret", "clientsecret", "secretkey", "secretaccesskey", "accesskey", "privatekey",
+        "token", "accesstoken", "refreshtoken", "idtoken", "authtoken", "sessiontoken", "bearertoken", "apitoken",
+        "apikey", "xapikey", "authorization", "proxyauthorization", "cookie", "setcookie",
+        "sessionid", "sessionkey", "credential", "credentials", "credentialvalue",
+    };
+
+    // Unbroken runs of the characters a token is written in (base64, base64url, JWT), long enough to be one.
+    private static readonly Regex Runs = new(@"[A-Za-z0-9+/=_~.\-]{32,}", RegexOptions.None, Limit);
+
+    // A secret-named field written as JSON inside text: "access_token": "...".
+    private static readonly Regex QuotedPairs = new(@"""([^""\\]{1,64})""(\s*:\s*)""(?:[^""\\]|\\.)*""", RegexOptions.None, Limit);
+
+    public static bool SensitiveName(string name)
+    {
+        var sb = new StringBuilder(name.Length);
+        foreach (var c in ResultScreening.Strip(name))
+            if (char.IsAsciiLetterOrDigit(c)) sb.Append(char.ToLowerInvariant(c));
+        return Names.Contains(sb.ToString());
+    }
+
+    /// <summary>
+    /// The text with credential shapes, secret-named JSON fields and high-entropy tokens replaced by the marker; all
+    /// of it when a pattern runs out of time (fail closed).
+    /// </summary>
+    public static string RedactText(string s)
+    {
+        s = CredentialShapes.Redact(s);
+        try
+        {
+            s = QuotedPairs.Replace(s, m => SensitiveName(m.Groups[1].Value)
+                ? $"\"{m.Groups[1].Value}\"{m.Groups[2].Value}\"{Marker}\""
+                : m.Value);
+            return Runs.Replace(s, m => ArgScreening.HighEntropy(m.Value) ? Marker : m.Value);
+        }
+        catch (RegexMatchTimeoutException)
+        {
+            return Marker;
+        }
+    }
+}
+
+/// <summary>
+/// What of a body cut at the read cap may be screened and shown. Redaction knows a secret by its whole shape (a token of
+/// 32 characters or more, a closed "field": "value" pair, a URL's user:password@, a private key's begin and end), and a
+/// cut can leave only the start of one, which no longer has that shape. So the text is cut back to the last point where
+/// nothing is unfinished: the trailing run of token characters, a URL still inside its authority, a private key with no
+/// end, and any value of a secret-named field that the cut left open are dropped. In a JSON body every value of a
+/// secret-named field, of any type, is replaced by the marker, and strings (the one the cut left open included, and a
+/// body that is a single string) and property names with escapes are screened decoded, as the complete-body screening
+/// screens them. Every decision is made on the text as screening reads it (its
+/// stripped characters removed first). What is kept is then screened as every result is. A body that cannot be read this way is withheld entirely (null): text that does
+/// not decode cleanly, JSON that does not lex, or a pattern that runs out of time.
+/// </summary>
+public static class TruncatedText
+{
+    private const int Open = -1, Invalid = -2;
+    private static readonly TimeSpan Limit = TimeSpan.FromMilliseconds(200);
+
+    // A secret-named field's quoted value left open at the end ("access_token": "abc...), and the same written inside a
+    // JSON string (\"access_token\": \"abc...).
+    private static readonly Regex OpenValue = new(@"""(?<key>[^""\\]{1,64})""\s*:\s*(?<value>""(?:[^""\\]|\\.)*\\?)\z", RegexOptions.None, Limit);
+    private static readonly Regex OpenEscapedValue = new(@"\\""(?<key>[^""\\]{1,64})\\""\s*:\s*(?<value>\\""(?:(?!\\"").)*)\z", RegexOptions.Singleline, Limit);
+
+    // A URL whose authority (where a user:password@ sits) the cut left unfinished.
+    private static readonly Regex OpenAuthority = new(@"[A-Za-z][A-Za-z0-9+.\-]*://[^/\s?#]*\z", RegexOptions.None, Limit);
+
+    // An escape the cut left unfinished at the end of a JSON string: a lone backslash, \u with fewer than four digits,
+    // or a high surrogate whose low half is gone.
+    private static readonly Regex OpenEscape = new(@"(?<!\\)(?:\\\\)*(?<open>\\u[dD][89abAB][0-9a-fA-F]{2}|\\u[0-9a-fA-F]{0,3}|\\)\z", RegexOptions.None, Limit);
+
+    private static readonly JsonSerializerOptions Plain = new() { Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping };
+
+    private enum Expect { Value, Key, Colon, Next, Top }
+
+    /// <summary>Whether a body of this media type is text this can cut back (no type said: decided by its decoding).</summary>
+    public static bool Textual(string? mediaType)
+    {
+        if (string.IsNullOrWhiteSpace(mediaType)) return true;
+        var m = mediaType.Trim().ToLowerInvariant();
+        return m.StartsWith("text/", StringComparison.Ordinal) || m.Contains("json", StringComparison.Ordinal)
+            || m.Contains("xml", StringComparison.Ordinal) || m.Contains("yaml", StringComparison.Ordinal)
+            || m.Contains("javascript", StringComparison.Ordinal) || m == "application/x-www-form-urlencoded";
+    }
+
+    /// <summary>
+    /// The part of <paramref name="text"/> (a body cut at the read cap, a half character at the cut already dropped)
+    /// that may be screened, or null when the body has to be withheld.
+    /// </summary>
+    public static string? SafePrefix(string text)
+    {
+        try
+        {
+            if (text.Length > 0 && char.IsHighSurrogate(text[^1])) text = text[..^1];
+            // Bytes that did not decode, or NUL: not text in which a secret's start can be told.
+            if (text.Contains('\uFFFD') || text.Contains('\0')) return null;
+            // Decided on the text as screening reads it (ResultScreening.Strip, the same routine): a character screening
+            // strips (a carriage return or another control, a zero-width or other format character) could otherwise sit
+            // between a token's start and the cut, make it look finished here, and vanish there, leaving the start.
+            text = ResultScreening.Strip(text);
+            if (text.Contains('\uFFFD')) return null;
+            var start = 0;
+            while (start < text.Length && char.IsWhiteSpace(text[start])) start++;
+            var first = start < text.Length ? text[start] : '\0';
+            // A body that is a single JSON string is read decoded too, as the complete body's string is (escapes spelling a
+            // secret are read as what they say). Without a backslash its decoded text is the text as written, so it is read
+            // as text, and a line of prose or CSV that happens to open with a quote is not withheld.
+            var json = first is '{' or '[' || (first == '"' && text.Contains('\\'));
+            var kept = json ? JsonPrefix(text) : text;
+            return kept is null ? null : TextPrefix(kept);
+        }
+        catch (RegexMatchTimeoutException)
+        {
+            return null;
+        }
+    }
+
+    // Cut back until nothing at the end is unfinished (one cut can leave another).
+    private static string? TextPrefix(string s)
+    {
+        for (var round = 0; round < 16; round++)
+        {
+            var cut = CutOnce(s);
+            if (cut.Length == s.Length) return s;
+            s = cut;
+        }
+        return null;
+    }
+
+    private static string CutOnce(string s)
+    {
+        var end = s.Length;
+        while (end > 0 && TokenChar(s[end - 1])) end--;
+        s = s[..end];
+        if (OpenValue.Match(s) is { Success: true } v && SecretRedaction.SensitiveName(v.Groups["key"].Value)) s = s[..v.Groups["value"].Index];
+        if (OpenEscapedValue.Match(s) is { Success: true } e && SecretRedaction.SensitiveName(e.Groups["key"].Value)) s = s[..e.Groups["value"].Index];
+        if (OpenAuthority.Match(s) is { Success: true } u) s = s[..u.Index];
+        var key = s.LastIndexOf("PRIVATE KEY-----", StringComparison.Ordinal);
+        if (key >= 0 && s.IndexOf("-----END", key, StringComparison.Ordinal) < 0)
+        {
+            var begin = s.LastIndexOf("-----BEGIN", key, StringComparison.Ordinal);
+            s = s[..(begin >= 0 ? begin : key)];
+        }
+        return s;
+    }
+
+    // The characters a token is written in (the redactor's runs), and the escape and percent signs that can sit inside
+    // one as written.
+    private static bool TokenChar(char c) =>
+        char.IsAsciiLetterOrDigit(c) || c is '+' or '/' or '=' or '_' or '~' or '.' or '-' or '\\' or '%';
+
+    // A JSON body cut short, lexed as far as it goes: every value of a secret-named field is replaced by the marker, or
+    // dropped when the cut left it open; a name the cut left open is dropped; a string with escapes is judged decoded; an
+    // open string's text is cut back as text is. Null when it is not JSON as far as it goes.
+    private static string? JsonPrefix(string s)
+    {
+        var o = new StringBuilder(s.Length);
+        var stack = new Stack<bool>(); // true: an object
+        var hidden = 0;
+        var expect = Expect.Value;
+        var secret = false;
+        var i = 0;
+        while (i < s.Length)
+        {
+            var c = s[i];
+            if (c is ' ' or '\t' or '\r' or '\n')
+            {
+                o.Append(c);
+                i++;
+                continue;
+            }
+            switch (expect)
+            {
+                case Expect.Top:
+                    // Another value after a complete one (JSON lines).
+                    if (c is not ('{' or '[')) return null;
+                    expect = Expect.Value;
+                    continue;
+                case Expect.Value when secret:
+                {
+                    var end = ValueEnd(s, i);
+                    if (end == Invalid) return null;
+                    // The value of a secret-named field that the cut left open: none of it is kept.
+                    if (end == Open) return o.ToString();
+                    o.Append('"').Append(SecretRedaction.Marker).Append('"');
+                    (i, secret, expect) = (end, false, After(stack));
+                    continue;
+                }
+                case Expect.Value:
+                {
+                    if (c is '{' or '[')
+                    {
+                        stack.Push(c == '{');
+                        o.Append(c);
+                        (i, expect) = (i + 1, c == '{' ? Expect.Key : Expect.Value);
+                        continue;
+                    }
+                    if (c == ']' && stack.Count > 0 && !stack.Peek())
+                    {
+                        stack.Pop();
+                        o.Append(c);
+                        (i, expect) = (i + 1, After(stack));
+                        continue;
+                    }
+                    if (c == '"')
+                    {
+                        var end = StringEnd(s, i);
+                        if (end == Open)
+                        {
+                            var rest = OpenString(s[(i + 1)..]);
+                            return rest is null ? null : o.Append('"').Append(rest).ToString();
+                        }
+                        var str = ScreenedString(s[i..end]);
+                        if (str is null) return null;
+                        o.Append(str);
+                        (i, expect) = (end, After(stack));
+                        continue;
+                    }
+                    var j = i;
+                    while (j < s.Length && s[j] is not (',' or '}' or ']' or ' ' or '\t' or '\r' or '\n')) j++;
+                    for (var k = i; k < j; k++)
+                        if (!"0123456789+-.eEtruefalsn".Contains(s[k])) return null;
+                    if (j == i) return null;
+                    o.Append(s, i, j - i);
+                    (i, expect) = (j, After(stack));
+                    continue;
+                }
+                case Expect.Key:
+                {
+                    if (c == '}')
+                    {
+                        stack.Pop();
+                        o.Append(c);
+                        (i, expect) = (i + 1, After(stack));
+                        continue;
+                    }
+                    if (c != '"') return null;
+                    var end = StringEnd(s, i);
+                    // A name the cut left open: dropped (its value is not there).
+                    if (end == Open) return o.ToString();
+                    var name = Decode(s[i..end]);
+                    if (name is null) return null;
+                    secret = SecretRedaction.SensitiveName(name);
+                    // The name as the complete-body screening writes it: screened decoded (a name spelled in escapes is
+                    // read as what it says), and one that is secret material replaced by a numbered marker, so the
+                    // object keeps distinct names. As written when screening finds nothing in it.
+                    var shown = ResultScreening.SanitizeText(name);
+                    if (shown == name) o.Append(s, i, end - i);
+                    else if (Serialized(shown.Contains(ResultScreening.Redacted, StringComparison.Ordinal) ? $"{ResultScreening.Redacted}#{++hidden}" : shown) is { } written) o.Append(written);
+                    else return null;
+                    (i, expect) = (end, Expect.Colon);
+                    continue;
+                }
+                case Expect.Colon:
+                    if (c != ':') return null;
+                    o.Append(c);
+                    (i, expect) = (i + 1, Expect.Value);
+                    continue;
+                default:
+                    if (c == ',')
+                    {
+                        o.Append(c);
+                        (i, expect) = (i + 1, stack.Peek() ? Expect.Key : Expect.Value);
+                        continue;
+                    }
+                    if (c != (stack.Peek() ? '}' : ']')) return null;
+                    stack.Pop();
+                    o.Append(c);
+                    (i, expect) = (i + 1, After(stack));
+                    continue;
+            }
+        }
+        return o.ToString();
+    }
+
+    private static Expect After(Stack<bool> stack) => stack.Count == 0 ? Expect.Top : Expect.Next;
+
+    // Where the string opening at i ends (past its closing quote), or Open.
+    private static int StringEnd(string s, int i)
+    {
+        for (var j = i + 1; j < s.Length; j++)
+        {
+            if (s[j] == '\\') { j++; continue; }
+            if (s[j] == '"') return j + 1;
+        }
+        return Open;
+    }
+
+    // Where the value starting at i ends, Open when the cut came first (a number or literal at the very end may be cut
+    // too), or Invalid.
+    private static int ValueEnd(string s, int i)
+    {
+        var c = s[i];
+        if (c == '"') return StringEnd(s, i);
+        if (c is '{' or '[')
+        {
+            var depth = 0;
+            for (var j = i; j < s.Length; j++)
+            {
+                var d = s[j];
+                if (d == '"')
+                {
+                    var e = StringEnd(s, j);
+                    if (e == Open) return Open;
+                    j = e - 1;
+                    continue;
+                }
+                if (d is '{' or '[') depth++;
+                else if (d is '}' or ']' && --depth == 0) return j + 1;
+            }
+            return Open;
+        }
+        if (c is ',' or '}' or ']' or ':') return Invalid;
+        var k = i;
+        while (k < s.Length && s[k] is not (',' or '}' or ']' or ' ' or '\t' or '\r' or '\n')) k++;
+        return k == s.Length ? Open : k;
+    }
+
+    private static string? Decode(string quoted)
+    {
+        if (quoted.IndexOf('\\') < 0) return quoted[1..^1];
+        try
+        {
+            return JsonSerializer.Deserialize<string>(quoted);
+        }
+        catch (Exception ex) when (ex is JsonException or InvalidOperationException or ArgumentException)
+        {
+            return null;
+        }
+    }
+
+    // A closed string with escapes: as written, unless screening its decoded text (exactly as the complete-body screening
+    // screens a string: stripped, then redacted) changes it, which is then written instead. Without escapes the text as
+    // written is what the screening that follows reads.
+    private static string? ScreenedString(string quoted)
+    {
+        if (quoted.IndexOf('\\') < 0) return quoted;
+        var text = Decode(quoted);
+        if (text is null) return null;
+        var screened = ResultScreening.SanitizeText(text);
+        return screened == text ? quoted : Serialized(screened);
+    }
+
+    // A string as JSON text, or null when it cannot be written safely (then the body is withheld).
+    private static string? Serialized(string text)
+    {
+        try
+        {
+            return JsonSerializer.Serialize(text, Plain);
+        }
+        catch (Exception ex) when (ex is ArgumentException or InvalidOperationException or EncoderFallbackException)
+        {
+            return null;
+        }
+    }
+
+    // The text of a string the cut left open (after its opening quote): an unfinished escape dropped, decoded, cut back
+    // as text is, screened decoded as a closed string is, written as JSON string content again.
+    private static string? OpenString(string content)
+    {
+        if (OpenEscape.Match(content) is { Success: true } m) content = content[..m.Groups["open"].Index];
+        var text = Decode("\"" + content + "\"");
+        if (text is null) return null;
+        if (text.Length > 0 && char.IsHighSurrogate(text[^1])) text = text[..^1];
+        // Cut back as screening reads the decoded text (an escaped carriage return or format character stripped first).
+        text = ResultScreening.Strip(text);
+        if (text.Contains('\uFFFD')) return null;
+        var kept = TextPrefix(text);
+        if (kept is null) return null;
+        // Then screened decoded, as the complete body's string is: a "password": "..." pair written inside the string is
+        // one only decoded (written back, its quotes are escaped and the screening that follows cannot see it). Cut back
+        // after it once more, so nothing the redaction leaves at the end can be unfinished.
+        var screened = ResultScreening.SanitizeText(kept);
+        if (screened != kept) kept = TextPrefix(screened);
+        return kept is null ? null : Serialized(kept)?[1..^1];
     }
 }

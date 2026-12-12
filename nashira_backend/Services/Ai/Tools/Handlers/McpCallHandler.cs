@@ -126,6 +126,11 @@ public sealed class McpCallHandler : IToolHandler, IHubMcpHandler
             CallerCancellation.Throw(ex, ct);
             throw;
         }
+        catch (McpAuthUnavailableException ex)
+        {
+            // Final, fixed text and code: the server has no usable token, and nothing was sent.
+            return ToolFailure.From(ex);
+        }
         catch (DomainException ex)
         {
             // Catalog-level refusals (unknown/disabled/retired tool) are the caller's

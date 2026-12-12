@@ -343,7 +343,10 @@ public class AiPromptSkillController : ControllerBase
             .Select(s => new { s.IntegrationId }).FirstOrDefaultAsync(ct);
         if (key is null || (key.IntegrationId is { } iid && await _db.IntegrationHiddenFromAsync(iid, _user, ct)))
             throw new NotFoundException("skill not found");
-        return await _db.AiPromptSkills.FirstOrDefaultAsync(s => s.AiPromptSkillId == id && s.IsActive, ct)
+        // The load carries the same rule, so a skill bound to a hidden integration after the check is not loaded.
+        // Deliberately not the live-integration rule: this route is admin-only, and an administrator still reaches a
+        // skill whose integration is inactive or deleted (to rebind or remove it), as before. Hidden stays excluded.
+        return await _db.AiPromptSkills.Where(s => s.AiPromptSkillId == id && s.IsActive).NotHiddenFrom(_db.Integrations, _user).FirstOrDefaultAsync(ct)
                ?? throw new NotFoundException("skill not found");
     }
 

@@ -124,8 +124,9 @@ public sealed class McpConnectionFactory : IMcpConnectionFactory
                 // re-grants on expiry, authorization-code refreshes (or flips the
                 // server to needs_authorization when only a browser can fix it).
                 var token = await _tokens.GetValidAccessTokenAsync(server, scope, ct);
-                if (!string.IsNullOrEmpty(token))
-                    headers["Authorization"] = "Bearer " + token;
+                // An OAuth server is never called without its bearer: no token, no connection (final, fixed text).
+                if (string.IsNullOrEmpty(token)) throw new McpAuthUnavailableException();
+                headers["Authorization"] = "Bearer " + token;
                 break;
         }
 

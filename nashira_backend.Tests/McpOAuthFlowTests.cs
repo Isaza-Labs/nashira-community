@@ -215,9 +215,9 @@ public class McpOAuthFlowTests
         var (svc, _, db, id) = TokenSetup(McpServer.AuthOAuthAuthorizationCode,
             new McpAuthConfig { ExpiresAt = DateTime.UtcNow.AddMinutes(-1) });
 
-        var token = await svc.GetValidAccessTokenAsync(await Load(db, id), default);
+        // No token, so no call: the failure is typed and final, never a call without a bearer.
+        await Assert.ThrowsAsync<McpAuthUnavailableException>(async () => await svc.GetValidAccessTokenAsync(await Load(db, id), default));
 
-        Assert.Null(token);
         Assert.Equal(McpServer.StatusNeedsAuthorization, db.McpServers.Single().Status);
     }
 
@@ -231,9 +231,9 @@ public class McpOAuthFlowTests
             });
         oauth.ThrowOnGrant = new InvalidOperationException("token endpoint returned 400");
 
-        var token = await svc.GetValidAccessTokenAsync(await Load(db, id), default);
+        var failure = await Assert.ThrowsAsync<McpAuthUnavailableException>(async () => await svc.GetValidAccessTokenAsync(await Load(db, id), default));
 
-        Assert.Null(token);
+        Assert.DoesNotContain("400", failure.Message);
         Assert.Equal(McpServer.StatusNeedsAuthorization, db.McpServers.Single().Status);
     }
 

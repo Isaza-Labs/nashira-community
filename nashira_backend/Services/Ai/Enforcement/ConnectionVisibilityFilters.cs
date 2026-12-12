@@ -38,6 +38,42 @@ public static class ConnectionVisibilityFilters
         return q.Where(s => s.IntegrationId == null || live.Any(i => i.IntegrationId == s.IntegrationId));
     }
 
+    /// <summary>
+    /// The specs whose integration is not someone else's owner-only hub integration (active or not): the rule of
+    /// <see cref="IntegrationHiddenFromAsync"/> as a filter the query that loads a spec carries, so a spec bound to a
+    /// hidden integration when it is read is never selected. Unbound specs, and specs whose integration row is gone,
+    /// are reachable as before.
+    /// <para>
+    /// A deliberate exception, for the admin-only spec and skill routes and nothing else: an administrator can still
+    /// read and manage a spec or skill whose integration is inactive or gone (to rebind or remove it), exactly as before
+    /// these filters existed. A hidden integration's specs and skills stay excluded for administrators too, and nothing
+    /// is reachable here that those routes did not already reach. Every other load (the spec tools, the catalogs, the
+    /// executor) uses <see cref="VisibleTo(IQueryable{AiApiSpec}, IQueryable{IntegrationEntity}, ICurrentUser?)"/>,
+    /// which needs a live integration.
+    /// </para>
+    /// </summary>
+    public static IQueryable<AiApiSpec> NotHiddenFrom(this IQueryable<AiApiSpec> q, IQueryable<IntegrationEntity> integrations, ICurrentUser user)
+    {
+        var hidden = HiddenOnes(integrations, user);
+        return q.Where(s => s.IntegrationId == null || !hidden.Any(i => i.IntegrationId == s.IntegrationId));
+    }
+
+    /// <summary>The same for skills, with the same admin-routes-only exception for an inactive or deleted integration.</summary>
+    public static IQueryable<AiPromptSkill> NotHiddenFrom(this IQueryable<AiPromptSkill> q, IQueryable<IntegrationEntity> integrations, ICurrentUser user)
+    {
+        var hidden = HiddenOnes(integrations, user);
+        return q.Where(s => s.IntegrationId == null || !hidden.Any(i => i.IntegrationId == s.IntegrationId));
+    }
+
+    // Someone else's owner-only hub integrations, active or not (no caller sees any hub integration).
+    private static IQueryable<IntegrationEntity> HiddenOnes(IQueryable<IntegrationEntity> q, ICurrentUser user)
+    {
+        var signedIn = user.IsAuthenticated;
+        var userId = signedIn ? user.UserId : Guid.Empty;
+        return q.Where(i => i.Origin == ConnectionOrigin.Hub
+                            && !(signedIn && (i.Visibility == ConnectionVisibility.Shared || i.OwnerUserId == userId)));
+    }
+
     public static bool HiddenFrom(this McpServer s, ICurrentUser user) =>
         s.Origin == ConnectionOrigin.Hub && !ConnectionAccess.CanSee(
             new ConnectionRef(ConnectionKind.Mcp, s.McpServerId, s.Name, s.OwnerUserId, s.Visibility, s.TrustState, s.Origin, s.Enabled), user);

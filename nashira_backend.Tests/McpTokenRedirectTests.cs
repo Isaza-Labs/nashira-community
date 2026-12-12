@@ -162,9 +162,9 @@ public class McpTokenRedirectTests
                 new RedirectRefusalMappingTests.AllowAllGuard(), rig.Logs.For<McpOAuthService>()),
             rig.Logs.For<McpTokenService>());
 
-        var token = await tokens.GetValidAccessTokenAsync(server, default);
+        // No token, so no call: the failure is typed and final, never a call without a bearer.
+        await Assert.ThrowsAsync<McpAuthUnavailableException>(() => tokens.GetValidAccessTokenAsync(server, default));
 
-        Assert.Null(token);
         Assert.Equal(McpServer.StatusNeedsAuthorization, server.Status);
     }
 

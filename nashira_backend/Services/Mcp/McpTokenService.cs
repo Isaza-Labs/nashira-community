@@ -22,6 +22,17 @@ public interface IMcpTokenService
         GetValidAccessTokenAsync(server, ct);
 }
 
+/// <summary>
+/// An OAuth-configured MCP server has no usable token: the refresh failed or timed out, or only an administrator can
+/// authorize it again. The call is not sent at all (never without a bearer). Final, with fixed text: nothing of the
+/// token endpoint's answer or of any token is in it.
+/// </summary>
+public sealed class McpAuthUnavailableException() : nashira_backend.Exceptions.DomainException(FailureCode,
+    "the MCP server's authorization is not available; an administrator has to authorize it again", StatusCodes.Status409Conflict)
+{
+    public const string FailureCode = "mcp_auth_unavailable";
+}
+
 // OAuth client-credentials tokens for MCP servers.
 //
 // Unlike the integration equivalent these are persisted (encrypted, inside
@@ -117,7 +128,7 @@ public sealed class McpTokenService : IMcpTokenService
         if (string.IsNullOrEmpty(auth.RefreshToken))
         {
             await MarkNeedsAuthorizationAsync(server, row, db, ct);
-            return null;
+            throw new McpAuthUnavailableException();
         }
 
         try
@@ -146,9 +157,9 @@ public sealed class McpTokenService : IMcpTokenService
         catch (OperationCanceledException)
         {
             // Transient timeout — don't downgrade the server's status; the next
-            // call retries.
+            // call retries. This one is not sent: without a token it would go out with no bearer.
             _logger.LogWarning("mcp.oauth.token_refresh_timeout server={Server}", server.McpServerId);
-            return null;
+            throw new McpAuthUnavailableException();
         }
         catch (RedirectRefusedException ex)
         {
@@ -175,9 +186,11 @@ public sealed class McpTokenService : IMcpTokenService
         }
         catch (Exception ex)
         {
-            _logger.LogWarning(ex, "mcp.oauth.token_resolve_failed server={Server}", server.McpServerId);
+            // The exception's type only: its text (or an inner one's) may carry the endpoint's answer.
+            _logger.LogWarning("mcp.oauth.token_resolve_failed server={Server} error={Error}", server.McpServerId, ex.GetType().Name);
             await MarkNeedsAuthorizationAsync(server, row, db, ct);
-            return null;
+            // Not null: the factory would build the connection without a bearer. The call fails, final.
+            throw new McpAuthUnavailableException();
         }
     }
 

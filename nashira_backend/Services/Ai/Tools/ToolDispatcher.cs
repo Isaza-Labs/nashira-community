@@ -11,6 +11,7 @@ using nashira_backend.Services.Audit;
 using nashira_backend.Services.Identity;
 using nashira_backend.Services.Trace;
 using nashira_backend.Services.Ai.Enforcement;
+using nashira_backend.Services.Ai.RestExecutor;
 
 namespace nashira_backend.Services.Ai.Tools;
 
@@ -30,11 +31,11 @@ namespace nashira_backend.Services.Ai.Tools;
 public interface IHubOperationHandler
 {
     /// <summary>
-    /// Runs the operation on the integration the gate allowed (<paramref name="connectionId"/>). Null when that
-    /// operation, its spec or its integration is not there for the caller any more: the dispatcher answers as
-    /// for a missing one.
+    /// Runs the operation the gate checked (<paramref name="gated"/>: the integration it allowed and the operation's
+    /// pinned hash). Null when that operation, its spec or its integration is not there for the caller any more: the
+    /// dispatcher answers as for a missing one.
     /// </summary>
-    Task<JsonElement?> ExecuteOperationAsync(Guid connectionId, string operationId, string source, JsonElement parts, CancellationToken ct);
+    Task<JsonElement?> ExecuteOperationAsync(CheckedOperation gated, string operationId, string source, JsonElement parts, CancellationToken ct);
 }
 
 /// <summary>
@@ -375,7 +376,8 @@ public sealed class ToolDispatcher
         }
         var (result, error, _) = hubCall.Source is { } source && handler is IHubOperationHandler operations
             ? await RunAsync(toolName, async (parts, token) =>
-                    await operations.ExecuteOperationAsync(hubCall.Connection.Id, hubCall.ToolName["operation:".Length..], source, parts, token) ?? Missing(),
+                    await operations.ExecuteOperationAsync(
+                        new CheckedOperation(hubCall.Connection.Id, gate.ToolSha256!), hubCall.ToolName["operation:".Length..], source, parts, token) ?? Missing(),
                 canonical, ct)
             : hubCall.Connection.Kind == ConnectionKind.Mcp && handler is IHubMcpHandler servers
                 ? await RunAsync(toolName, async (parts, token) => await servers.ExecuteGatedOnServerAsync(hubCall.Connection.Id, parts, token) ?? Missing(),

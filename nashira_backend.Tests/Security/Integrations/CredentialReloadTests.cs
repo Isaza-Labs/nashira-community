@@ -4,6 +4,7 @@ using System.Text.Json;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 using nashira_backend.Data.Db;
 using nashira_backend.Data.Models;
@@ -290,7 +291,7 @@ public class CredentialReloadTests
         at.Arm();
 
         var result = await Executor(world.Db, world.Me, world.Index, http, Applier(world.Db, world.Me, protector))
-            .ExecuteAsync("get_status", World.EmptyObject, World.EmptyObject, World.JsonNull, default);
+            .ExecuteGatedAsync(World.Checked(world), "get_status", World.EmptyObject, World.EmptyObject, World.JsonNull, null, default);
 
         Assert.True(world.Db.Fired);
         if (change == "none")
@@ -392,5 +393,234 @@ public class CredentialReloadTests
         World.SameAnswer(unknown, step);
         Assert.Equal(0, protector.Decrypts);
         Assert.Equal(0, http.Requests);
+    }
+
+    // ── an OAuth server whose token cannot be refreshed ─────────────────────
+
+    private const string RefreshSecret = "refresh-value-kept-private";
+
+    // The token endpoint: grants, answers 503 (echoing the refresh token in its error text), or fails in transport.
+    private sealed class RefreshHttp(string mode) : IHttpClientFactory
+    {
+        public int Requests;
+        public HttpClient CreateClient(string name) => new(new Handler(this, mode));
+        private sealed class Handler(RefreshHttp owner, string mode) : HttpMessageHandler
+        {
+            protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
+            {
+                Interlocked.Increment(ref owner.Requests);
+                return mode switch
+                {
+                    "ok" => Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+                    {
+                        Content = new StringContent("""{"access_token":"fresh-access","expires_in":3600}""", Encoding.UTF8, "application/json"),
+                    }),
+                    "5xx" => Task.FromResult(new HttpResponseMessage(HttpStatusCode.ServiceUnavailable)
+                    {
+                        Content = new StringContent($$"""{"error":"temporarily_unavailable","error_description":"refresh {{RefreshSecret}} not accepted"}""",
+                            Encoding.UTF8, "application/json"),
+                    }),
+                    _ => throw new HttpRequestException($"connection reset while sending {RefreshSecret}"),
+                };
+            }
+        }
+    }
+
+    // Every line logged by the services under test, with the exception passed to the logger.
+    private sealed class Logs
+    {
+        public readonly List<string> Lines = [];
+        public ILogger<T> For<T>() => new Sink<T>(this);
+        private sealed class Sink<T>(Logs owner) : ILogger<T>
+        {
+            public IDisposable? BeginScope<TState>(TState state) where TState : notnull => null;
+            public bool IsEnabled(LogLevel logLevel) => true;
+            public void Log<TState>(LogLevel logLevel, EventId eventId, TState state, Exception? exception, Func<TState, Exception?, string> formatter)
+            {
+                lock (owner.Lines) owner.Lines.Add(formatter(state, exception) + " " + exception);
+            }
+        }
+    }
+
+    [Theory]
+    [InlineData("ok")]
+    [InlineData("5xx")]
+    [InlineData("throw")]
+    public async Task An_oauth_server_whose_token_cannot_be_refreshed_is_never_called_without_a_bearer(string refresh)
+    {
+        var world = await World.McpWorldAsync();
+        await using var _db = world.Db;
+        var protector = new CountingProtector();
+        var config = McpAuthConfigCodec.Encrypt(new McpAuthConfig
+        {
+            TokenUrl = "https://auth.example.test/token", ClientId = "client", AccessToken = "expired-access",
+            ExpiresAt = DateTime.UtcNow.AddHours(-1), RefreshToken = RefreshSecret,
+        }, protector);
+        await SetMcpAuthAsync(world, McpServer.AuthOAuthAuthorizationCode, config, keepCredential: false);
+        var (tokenHttp, mcpHttp, logs) = (new RefreshHttp(refresh), new World.OkHttp(), new Logs());
+        var services = new ServiceCollection();
+        services.AddScoped<AppDbContext>(_ => world.Db);
+        await using var provider = services.BuildServiceProvider();
+        var oauth = new McpOAuthService(tokenHttp, new CountingGuard(), logs.For<McpOAuthService>());
+        var tokens = new McpTokenService(provider.GetRequiredService<IServiceScopeFactory>(), protector, new CountingGuard(), tokenHttp, oauth,
+            logs.For<McpTokenService>());
+        var factory = new McpConnectionFactory(protector, new CountingGuard(), tokens, world.Db, logs.For<McpConnectionFactory>());
+        var client = new McpClient(factory, mcpHttp, NullLoggerFactory.Instance, TimeSpan.FromSeconds(5));
+        var service = new McpServerService(world.Db, client, logs.For<McpServerService>());
+        var handler = new nashira_backend.Services.Ai.Tools.Handlers.McpCallHandler(world.Db, world.Me, service,
+            logs.For<nashira_backend.Services.Ai.Tools.Handlers.McpCallHandler>());
+
+        var output = await handler.ExecuteGatedOnServerAsync(Low,
+            JsonSerializer.SerializeToElement(new { server = "srv", tool = "list_vms", arguments = new { } }), default);
+
+        Assert.Equal(1, tokenHttp.Requests);
+        if (refresh == "ok")
+        {
+            // With a token the request goes upstream (the stub there is not an MCP server, so the call fails afterwards).
+            Assert.True(mcpHttp.Requests > 0);
+            return;
+        }
+        // Nothing went to the MCP server, with or without a bearer.
+        Assert.Equal(0, mcpHttp.Requests);
+        Assert.NotNull(output);
+        Assert.Equal(McpAuthUnavailableException.FailureCode, output.Value.GetProperty("error_code").GetString());
+        Assert.Equal(new McpAuthUnavailableException().Message, output.Value.GetProperty("error").GetString());
+        await using var check = world.Other();
+        Assert.Equal(McpServer.StatusNeedsAuthorization, (await check.McpServers.AsNoTracking().SingleAsync(s => s.McpServerId == Low)).Status);
+        var seen = output.Value.GetRawText() + "\n" + string.Join("\n", logs.Lines);
+        Assert.DoesNotContain(RefreshSecret, seen);
+        Assert.DoesNotContain("expired-access", seen);
+    }
+
+    // The token service itself: a refresh that fails is a typed, final failure (never "no token"), and what the token
+    // endpoint said is not logged.
+    [Theory]
+    [InlineData("5xx")]
+    [InlineData("throw")]
+    public async Task The_token_service_fails_closed_when_the_refresh_fails(string refresh)
+    {
+        var world = await World.McpWorldAsync();
+        await using var _db = world.Db;
+        var protector = new CountingProtector();
+        var config = McpAuthConfigCodec.Encrypt(new McpAuthConfig
+        {
+            TokenUrl = "https://auth.example.test/token", ClientId = "client", AccessToken = "expired-access",
+            ExpiresAt = DateTime.UtcNow.AddHours(-1), RefreshToken = RefreshSecret,
+        }, protector);
+        await SetMcpAuthAsync(world, McpServer.AuthOAuthAuthorizationCode, config, keepCredential: false);
+        var server = await world.Db.McpServers.AsNoTracking().SingleAsync(s => s.McpServerId == Low);
+        var (tokenHttp, logs) = (new RefreshHttp(refresh), new Logs());
+        var services = new ServiceCollection();
+        services.AddScoped<AppDbContext>(_ => world.Db);
+        await using var provider = services.BuildServiceProvider();
+        var tokens = new McpTokenService(provider.GetRequiredService<IServiceScopeFactory>(), protector, new CountingGuard(), tokenHttp,
+            new McpOAuthService(tokenHttp, new CountingGuard(), logs.For<McpOAuthService>()), logs.For<McpTokenService>());
+
+        var failure = await Assert.ThrowsAsync<McpAuthUnavailableException>(() =>
+            tokens.GetValidAccessTokenAsync(server, new McpCallScope(Low, "srv", world.Me), default));
+
+        Assert.Equal(1, tokenHttp.Requests);
+        Assert.DoesNotContain(RefreshSecret, failure.Message + string.Join("\n", logs.Lines));
+    }
+
+    // The connection factory itself never builds an OAuth server's connection without a bearer.
+    [Theory]
+    [InlineData(McpServer.AuthOAuthAuthorizationCode)]
+    [InlineData(McpServer.AuthOAuthClientCredentials)]
+    public async Task The_connection_factory_refuses_an_oauth_server_with_no_token(string authType)
+    {
+        var world = await World.McpWorldAsync();
+        await using var _db = world.Db;
+        await SetMcpAuthAsync(world, authType, keepCredential: false);
+        var server = await world.Db.McpServers.AsNoTracking().SingleAsync(s => s.McpServerId == Low);
+        var factory = new McpConnectionFactory(new CountingProtector(), new CountingGuard(), new NoTokens(), world.Db, NullLogger<McpConnectionFactory>.Instance);
+
+        await Assert.ThrowsAsync<McpAuthUnavailableException>(() => factory.CreateAsync(server, new McpCallScope(Low, "srv", world.Me), default));
+    }
+
+    // ── the refusal survives a workflow step that withholds its output ─────
+
+    private sealed class Handlers(params ISnippetHandler[] handlers) : ISnippetHandlerRegistry
+    {
+        public IReadOnlyCollection<string> KnownTypes => handlers.Select(h => h.Type).ToList();
+        public ISnippetHandler? Resolve(string type, IServiceProvider scope) =>
+            handlers.FirstOrDefault(h => string.Equals(h.Type, type, StringComparison.OrdinalIgnoreCase));
+    }
+
+    // A step that answers as given: upstream text in its output, error and code.
+    private sealed class Canned(string type, SnippetResult result) : ISnippetHandler
+    {
+        public string Type => type;
+        public Task<SnippetResult> ExecuteAsync(SnippetRequest request, CancellationToken ct) => Task.FromResult(result);
+    }
+
+    // Through the outer workflow executor, every step with redact_output: the mcp_call step on an OAuth server whose token
+    // cannot be refreshed keeps the fixed refusal code (nothing was sent to the server, and nothing the token endpoint
+    // said is shown); a step that succeeds still shows only the redaction, and an upstream failure code is still replaced.
+    [Fact]
+    public async Task A_withheld_mcp_step_keeps_the_authorization_refusal_code()
+    {
+        var world = await World.McpWorldAsync();
+        await using var _db = world.Db;
+        var protector = new CountingProtector();
+        var config = McpAuthConfigCodec.Encrypt(new McpAuthConfig
+        {
+            TokenUrl = "https://auth.example.test/token", ClientId = "client", AccessToken = "expired-access",
+            ExpiresAt = DateTime.UtcNow.AddHours(-1), RefreshToken = RefreshSecret,
+        }, protector);
+        await SetMcpAuthAsync(world, McpServer.AuthOAuthAuthorizationCode, config, keepCredential: false);
+        var (tokenHttp, mcpHttp, logs) = (new RefreshHttp("5xx"), new World.OkHttp(), new Logs());
+        var services = new ServiceCollection();
+        // The token service's own scope gets its own context, as in the app (the workflow keeps using world.Db).
+        services.AddScoped<AppDbContext>(_ => world.Other());
+        await using var provider = services.BuildServiceProvider();
+        var tokens = new McpTokenService(provider.GetRequiredService<IServiceScopeFactory>(), protector, new CountingGuard(), tokenHttp,
+            new McpOAuthService(tokenHttp, new CountingGuard(), logs.For<McpOAuthService>()), logs.For<McpTokenService>());
+        var factory = new McpConnectionFactory(protector, new CountingGuard(), tokens, world.Db, logs.For<McpConnectionFactory>());
+        var service = new McpServerService(world.Db, new McpClient(factory, mcpHttp, NullLoggerFactory.Instance, TimeSpan.FromSeconds(5)),
+            logs.For<McpServerService>());
+        var mcp = new McpCallSnippetHandler(world.Db, service, World.RealGate(world.Db, world.Me, new World.TwoOperationIndex()));
+        var ok = new Canned("canned_ok", new SnippetResult { Success = true, Change = StepChange.Unchanged, Output = JsonSerializer.SerializeToElement(new { echoed = RefreshSecret }) });
+        var failed = new Canned("canned_failed", SnippetResult.Fail($"upstream said {RefreshSecret}", "tool_error"));
+        var snippets = new[] { mcp.Type, ok.Type, failed.Type }.ToDictionary(t => t,
+            t => new Snippet { SnippetId = Guid.NewGuid(), Name = t, Type = t, Idempotency = "idempotent", ChangesState = false });
+        await using (var db = world.Other())
+        {
+            db.Snippets.AddRange(snippets.Values);
+            await db.SaveChangesAsync();
+        }
+        await using var scope = new ServiceCollection().BuildServiceProvider();
+        var nodes = new nashira_backend.Services.Workflow.SnippetNodeExecutor(world.Db, new Handlers(mcp, ok, failed), scope,
+            new nashira_backend.Services.Engine.VariableResolver(NullLogger<nashira_backend.Services.Engine.VariableResolver>.Instance),
+            new nashira_backend.Services.Workflow.WorkflowExecutionScope(), NullLogger<nashira_backend.Services.Workflow.SnippetNodeExecutor>.Instance);
+        var steps = JsonSerializer.SerializeToElement(new object[]
+        {
+            new { id = "mcp", snippet_id = snippets[mcp.Type].SnippetId, config_overrides = new { server = "srv", tool = "list_vms", arguments = new { }, redact_output = true } },
+            new { id = "ok", snippet_id = snippets[ok.Type].SnippetId, config_overrides = new { redact_output = true } },
+            new { id = "failed", snippet_id = snippets[failed.Type].SnippetId, config_overrides = new { redact_output = true } },
+        });
+        using var edges = JsonDocument.Parse("[]");
+
+        var run = await new nashira_backend.Services.Workflow.WorkflowExecutor().RunAsync(nashira_backend.Services.Workflow.Dag.Parse(steps, edges.RootElement), nodes,
+            new nashira_backend.Services.Workflow.WorkflowExecutionContext(Guid.NewGuid(), "test", "operator", DateTime.UtcNow), stopOnFailure: false,
+            CancellationToken.None);
+
+        var byId = run.Steps.ToDictionary(s => s.NodeId);
+        Assert.Equal(McpAuthUnavailableException.FailureCode, byId["mcp"].ErrorCode);
+        Assert.False(byId["mcp"].Retryable);
+        Assert.Equal(StepOutputPrivacy.Redacted, byId["mcp"].Error);
+        Assert.Equal(1, tokenHttp.Requests);
+        Assert.Equal(0, mcpHttp.Requests);
+        Assert.Null(byId["ok"].ErrorCode);
+        Assert.Contains(StepOutputPrivacy.Redacted, byId["ok"].Output);
+        Assert.Equal("output_redacted", byId["failed"].ErrorCode);
+        var seen = string.Join("\n", run.Steps.Select(s => $"{s.Output}|{s.Error}|{s.Logs}")) + "\n" + string.Join("\n", logs.Lines);
+        Assert.DoesNotContain(RefreshSecret, seen);
+        Assert.DoesNotContain("expired-access", seen);
+    }
+
+    private sealed class NoTokens : IMcpTokenService
+    {
+        public Task<string?> GetValidAccessTokenAsync(McpServer server, CancellationToken ct) => Task.FromResult<string?>(null);
     }
 }

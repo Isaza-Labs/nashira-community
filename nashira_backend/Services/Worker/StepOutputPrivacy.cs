@@ -1,4 +1,5 @@
 using System.Text.Json;
+using nashira_backend.Services.Ai.Enforcement;
 using nashira_backend.Services.Ai.Secrets;
 
 namespace nashira_backend.Services.Worker;
@@ -13,7 +14,9 @@ public static class StepOutputPrivacy
     // them lets the caller tell "denied" or "sandbox not configured" from a generic
     // withheld failure. Anything else, including every code a handler builds from
     // a script, a remote response or a status line, is replaced with
-    // `output_redacted`. Matching is exact and case-sensitive.
+    // `output_redacted`. Matching is exact and case-sensitive. The hub gate's refusals, the egress
+    // refusals and the refusal to call an MCP server with no usable authorization are host decisions
+    // too, and come from the gate's own list (ToolCallRefusal.HostCodes), not a copy of it.
     private static readonly HashSet<string> HostCodes = new(StringComparer.Ordinal)
     {
         SecretResolver.AccessDeniedCode,
@@ -31,7 +34,7 @@ public static class StepOutputPrivacy
         Change = result.Change,
         Retryable = result.Retryable,
         ErrorCode = result.Success ? null
-            : result.ErrorCode is { } code && HostCodes.Contains(code) ? code : "output_redacted",
+            : result.ErrorCode is { } code && (HostCodes.Contains(code) || ToolCallRefusal.HostCodes.Contains(code)) ? code : "output_redacted",
         Output = JsonSerializer.SerializeToElement(Redacted),
         Logs = Redacted,
         Error = result.Success ? string.Empty : Redacted,

@@ -36,7 +36,8 @@ function exactCall(over: Record<string, unknown> = {}) {
 	};
 }
 
-async function setup(page: Page, confirmation: Record<string, unknown>, decide?: (route: Route) => Promise<void>) {
+// A signed-in operator with every other API call refused.
+async function signIn(page: Page) {
 	const session = {
 		accessToken: 'dev.fake.token',
 		refreshToken: 'dev.fake.refresh',
@@ -53,6 +54,10 @@ async function setup(page: Page, confirmation: Record<string, unknown>, decide?:
 	await page.route('**/api/navigation-permissions/me', (route) => json(route, []));
 	await page.route('**/api/ai/models', (route) => json(route, []));
 	await page.route('**/api/ai/conversations?**', (route) => json(route, { total: 0, limit: 50, offset: 0, items: [] }));
+}
+
+async function setup(page: Page, confirmation: Record<string, unknown>, decide?: (route: Route) => Promise<void>) {
+	await signIn(page);
 
 	const chats: Record<string, unknown>[] = [];
 	const decisions: Record<string, unknown>[] = [];
@@ -164,6 +169,190 @@ test('a refused decision is shown and the turn is not sent again', async ({ page
 	await expect(card).toBeVisible();
 	await page.waitForTimeout(300);
 	expect(chats).toHaveLength(1);
+});
+
+// ── approvals decided while another turn of the thread is streaming ──────────
+//
+// The store queues such a resume and runs it, once, when that turn ends: normally, stopped, or failed. Each test holds
+// a turn's answer until the browser shows the decision done (the card gone), so the order is the test's, not the
+// network's.
+
+const SECOND = '22222222-3333-4444-8555-666666666666';
+
+// One scripted answer per chat request, in order. `hold`: the answer waits for it. `fail`: the connection drops.
+type Turn = { events?: unknown[]; hold?: Promise<void>; fail?: boolean };
+
+const opening = (isNew = false) => ({ type: 'conversation', conversation_id: CID, is_new: isNew });
+const asks = (approvalId: string, tool: string, isNew = false) => [
+	opening(isNew),
+	{ type: 'token', delta: `The ${tool} call needs your approval.` },
+	exactCall({ approval_id: approvalId, tool }),
+	{ type: 'done' }
+];
+const says = (text: string) => [opening(), { type: 'token', delta: text }, { type: 'done' }];
+const runs = (tool: string, text: string) => [
+	opening(),
+	{ type: 'tool_start', name: 'mcp_call', args: { args_preview: `{"tool":"${tool}"}` } },
+	{ type: 'tool_result', name: 'mcp_call', success: true, result: { ok: true } },
+	{ type: 'token', delta: text },
+	{ type: 'done' }
+];
+
+function heldBack() {
+	let release!: () => void;
+	const held = new Promise<void>((resolve) => (release = resolve));
+	return { held, release };
+}
+
+async function scripted(page: Page, turns: Turn[]) {
+	await signIn(page);
+	const chats: Record<string, unknown>[] = [];
+	const decisions: Record<string, unknown>[] = [];
+	await page.route('**/api/ai/chat', async (route) => {
+		chats.push(route.request().postDataJSON());
+		const turn = turns[chats.length - 1];
+		if (!turn) return route.fulfill({ status: 500, body: 'no such turn in the script' });
+		if (turn.hold) await turn.hold;
+		try {
+			if (turn.fail) return await route.abort('connectionreset');
+			await route.fulfill({ status: 200, headers: { 'content-type': 'text/event-stream' }, body: sse(turn.events ?? []) });
+		} catch {
+			// The page stopped waiting for this answer (the turn was stopped): nothing to deliver.
+		}
+	});
+	await page.route('**/api/approvals/*/decide', async (route) => {
+		const id = route.request().url().split('/approvals/')[1].split('/')[0];
+		const body = route.request().postDataJSON() as { decision: string };
+		decisions.push({ id, ...body });
+		return json(route, { approval_id: id, status: body.decision === 'approve' ? 'approved' : 'denied', expires_at: inTenMinutes() });
+	});
+	await page.goto('/chat');
+	return { chats, decisions };
+}
+
+async function say(page: Page, text: string) {
+	await page.getByPlaceholder('Message Nashira…').fill(text);
+	await page.getByRole('button', { name: 'Send message' }).click();
+}
+
+const cardFor = (page: Page, tool: string) => page.getByTestId('call-approval-card').filter({ hasText: tool });
+
+// Turn 1 asks for an approval; turn 2 is sent and held (still streaming); the call is approved and the browser shows the
+// decision done while turn 2 is still held. Nothing may have been sent beside it.
+async function approveWhileStreaming(page: Page, chats: Record<string, unknown>[]) {
+	await say(page, 'create vm-1');
+	const card = cardFor(page, 'create_vm');
+	await expect(card).toBeVisible();
+	await say(page, 'and list the hosts');
+	await expect.poll(() => chats.length).toBe(2);
+	await expect(page.getByRole('button', { name: 'Stop generating' })).toBeVisible();
+
+	await card.getByRole('button', { name: 'Approve this exact call' }).click();
+	await expect(card).toHaveCount(0);
+	expect(chats).toHaveLength(2);
+}
+
+test('approving while another turn is streaming runs the call once that turn ends', async ({ page }) => {
+	const { held, release } = heldBack();
+	const { chats, decisions } = await scripted(page, [
+		{ events: asks(APPROVAL, 'create_vm', true) },
+		{ hold: held, events: says('Here are the hosts.') },
+		{ events: runs('create_vm', 'Created vm-1.') }
+	]);
+
+	await approveWhileStreaming(page, chats);
+	expect(decisions).toEqual([{ id: APPROVAL, decision: 'approve' }]);
+
+	release();
+	await expect(page.getByText('Here are the hosts.')).toBeVisible();
+	// Then the approved call runs, once, offering only its approval id.
+	await expect(page.getByText('Created vm-1.')).toBeVisible();
+	expect(chats).toHaveLength(3);
+	expect(chats[2].approval_ids).toEqual([APPROVAL]);
+	expect(chats[2].approvals).toBeUndefined();
+	await expect(page.getByRole('button', { name: 'Send message' })).toBeVisible();
+});
+
+test('stopping the streaming turn runs the queued approval once and leaves nothing waiting', async ({ page }) => {
+	const { held, release } = heldBack();
+	const { chats, decisions } = await scripted(page, [
+		{ events: asks(APPROVAL, 'create_vm', true) },
+		{ hold: held, events: says('Here are the hosts.') },
+		{ events: runs('create_vm', 'Created vm-1.') },
+		{ events: says('You are welcome.') }
+	]);
+
+	await approveWhileStreaming(page, chats);
+	await page.getByRole('button', { name: 'Stop generating' }).click();
+
+	// The queued resume runs, once, offering only its approval id.
+	await expect(page.getByText('Created vm-1.')).toBeVisible();
+	expect(chats).toHaveLength(3);
+	expect(chats[2].approval_ids).toEqual([APPROVAL]);
+	// Nothing is left running or queued: the stopped turn's answer, delivered late, shows nothing, and the next message
+	// is an ordinary turn.
+	release();
+	await say(page, 'thanks');
+	await expect(page.getByText('You are welcome.')).toBeVisible();
+	expect(chats).toHaveLength(4);
+	expect(chats[3].approval_ids).toBeUndefined();
+	await expect(page.getByText('Here are the hosts.')).toHaveCount(0);
+	expect(decisions).toEqual([{ id: APPROVAL, decision: 'approve' }]);
+});
+
+test('a streaming turn that fails still runs the queued approval once', async ({ page }) => {
+	const { held, release } = heldBack();
+	const { chats } = await scripted(page, [
+		{ events: asks(APPROVAL, 'create_vm', true) },
+		{ hold: held, fail: true },
+		{ events: runs('create_vm', 'Created vm-1.') }
+	]);
+
+	await approveWhileStreaming(page, chats);
+	release();
+
+	await expect(page.getByText('The connection was interrupted. Please try again.')).toBeVisible();
+	await expect(page.getByText('Created vm-1.')).toBeVisible();
+	expect(chats).toHaveLength(3);
+	expect(chats[2].approval_ids).toEqual([APPROVAL]);
+	await expect(page.getByRole('button', { name: 'Send message' })).toBeVisible();
+});
+
+test('two approvals decided during one streaming turn each run once, in order', async ({ page }) => {
+	const { held, release } = heldBack();
+	const { chats, decisions } = await scripted(page, [
+		{ events: asks(APPROVAL, 'create_vm', true) },
+		{ events: asks(SECOND, 'start_vm') },
+		{ hold: held, events: says('Here are the hosts.') },
+		{ events: runs('create_vm', 'Created vm-1.') },
+		{ events: runs('start_vm', 'Started vm-1.') }
+	]);
+
+	await say(page, 'create vm-1');
+	await expect(cardFor(page, 'create_vm')).toBeVisible();
+	await say(page, 'and start it');
+	await expect(cardFor(page, 'start_vm')).toBeVisible();
+	await say(page, 'and list the hosts');
+	await expect.poll(() => chats.length).toBe(3);
+	await expect(page.getByRole('button', { name: 'Stop generating' })).toBeVisible();
+
+	for (const tool of ['create_vm', 'start_vm']) {
+		await cardFor(page, tool).getByRole('button', { name: 'Approve this exact call' }).click();
+		await expect(cardFor(page, tool)).toHaveCount(0);
+	}
+	expect(chats).toHaveLength(3);
+	expect(decisions).toEqual([
+		{ id: APPROVAL, decision: 'approve' },
+		{ id: SECOND, decision: 'approve' }
+	]);
+
+	release();
+	await expect(page.getByText('Created vm-1.')).toBeVisible();
+	await expect(page.getByText('Started vm-1.')).toBeVisible();
+	expect(chats).toHaveLength(5);
+	expect(chats[3].approval_ids).toEqual([APPROVAL]);
+	expect(chats[4].approval_ids).toEqual([SECOND]);
+	await expect(page.getByRole('button', { name: 'Send message' })).toBeVisible();
 });
 
 test('a built-in tool is still confirmed by name', async ({ page }) => {

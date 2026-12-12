@@ -21,6 +21,20 @@ public static class ToolCallRefusal
     public const string ManualWriteRefused = "hub_write_not_available_here";
     public const string AuditFailed = "audit_failed";
 
+    /// <summary>
+    /// Every code the host decides for a hub call: the gate's refusals above, the egress and redirect refusals enforced
+    /// on the wire, and the refusal to call an OAuth MCP server whose authorization is not available (nothing is sent).
+    /// Each names a fixed condition and carries nothing of the call's payload, so a workflow step whose output is
+    /// withheld still reports it (<see cref="Worker.StepOutputPrivacy"/>). Exact and case-sensitive.
+    /// </summary>
+    public static readonly IReadOnlySet<string> HostCodes = new HashSet<string>(StringComparer.Ordinal)
+    {
+        RoleDenied, NotFound, Disabled, ManifestMismatch, ToolDisabled, ToolBlocked, ToolQuarantined, NotGranted, ResourceDenied,
+        ScreenRefused, ApprovalRequired, ApprovalRefused, ApprovalRequiresAdmin, ManualWriteRefused, AuditFailed,
+        nashira_backend.Services.Net.EgressRefusedException.Code, nashira_backend.Services.Net.RedirectRefusedException.Code,
+        nashira_backend.Services.Mcp.McpAuthUnavailableException.FailureCode,
+    };
+
     /// <summary>The text for each code. None of it names a host, a path, an argument or a secret.</summary>
     public static string Message(string code) => code switch
     {

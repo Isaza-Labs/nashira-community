@@ -30,13 +30,13 @@ public sealed class ExecuteOperationHandler : IToolHandler, IHubOperationHandler
 
     /// <summary>
     /// Runs the operation the gate resolved, by its exact id and source, with the canonical parts
-    /// (path_params, query_params, body), on the integration the gate allowed. Only the dispatcher's hub path
-    /// calls this. Null when the operation is not there for the caller any more.
+    /// (path_params, query_params, body), on the integration the gate allowed and only while it is the operation the
+    /// gate checked. Only the dispatcher's hub path calls this. Null when the operation is not there for the caller any more.
     /// </summary>
-    public async Task<JsonElement?> ExecuteOperationAsync(Guid connectionId, string operationId, string source, JsonElement parts, CancellationToken ct)
+    public async Task<JsonElement?> ExecuteOperationAsync(CheckedOperation gated, string operationId, string source, JsonElement parts, CancellationToken ct)
     {
         var body = parts.TryGetProperty("body", out var b) && b.ValueKind != JsonValueKind.Null ? b : JsonDocument.Parse("null").RootElement;
-        var result = await _executor.ExecuteGatedAsync(connectionId, operationId, GetOrEmptyObject(parts, "path_params"),
+        var result = await _executor.ExecuteGatedAsync(gated, operationId, GetOrEmptyObject(parts, "path_params"),
             GetOrEmptyObject(parts, "query_params"), body, source, ct);
         return result.TargetMissing ? null : Output(result);
     }
@@ -70,6 +70,8 @@ public sealed class ExecuteOperationHandler : IToolHandler, IHubOperationHandler
         // than folded into `error` so it cannot be mistaken for what the upstream
         // itself said.
         output["diagnosis"] = result.Diagnosis;
+        // Only when the body was cut at the result cap, so ordinary results keep their shape.
+        if (result.Truncated) output["truncated"] = true;
         output["body"] = result.Body;
         output["headers"] = result.Headers;
         return JsonSerializer.SerializeToElement(output);

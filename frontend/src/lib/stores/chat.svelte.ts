@@ -63,6 +63,8 @@ export interface ChatMessage {
 	error?: string;
 }
 
+type SendOptions = { attachments?: ChatAttachment[]; approvals?: string[]; approvalIds?: string[] };
+
 export class ChatSession {
 	conversationId = $state<string | null>(null);
 	messages = $state<ChatMessage[]>([]);
@@ -80,6 +82,9 @@ export class ChatSession {
 
 	private nextId = 1;
 	private controller: AbortController | null = null;
+	// Turns that resume an approval decided while this thread was still streaming another turn. They run, in
+	// order, as soon as that turn ends (or is stopped): an approval is never shown as decided with nothing run.
+	private queued: { text: string; opts: SendOptions }[] = [];
 
 	// Replace the transcript with the server's stored history. Never while a turn
 	// is streaming: the live transcript is strictly newer than what the server has
@@ -124,10 +129,7 @@ export class ChatSession {
 		this.messages = this.messages.map((m) => (m.streaming ? { ...m, streaming: false } : m));
 	}
 
-	async send(
-		text: string,
-		opts: { attachments?: ChatAttachment[]; approvals?: string[]; approvalIds?: string[] } = {}
-	) {
+	async send(text: string, opts: SendOptions = {}) {
 		const trimmed = text.trim();
 		const attachments = opts.attachments ?? [];
 		// `sending` is per-conversation: it stops a second turn racing THIS thread's
@@ -191,7 +193,16 @@ export class ChatSession {
 			if (this.controller === controller) this.controller = null;
 			this.patch(aid, (m) => (m.streaming ? { ...m, streaming: false } : m));
 			this.sending = false;
+			const next = this.queued.shift();
+			if (next) void this.send(next.text, next.opts);
 		}
+	}
+
+	// Runs a resumed turn now, or right after the turn this thread is streaming ends: send() itself refuses a
+	// second turn while one streams, and a resume dropped there would leave an approval decided with nothing run.
+	private resume(text: string, opts: SendOptions) {
+		if (this.sending) this.queued = [...this.queued, { text, opts }];
+		else void this.send(text, opts);
 	}
 
 	// Approve a pending tool and re-run the turn with it authorized.
@@ -199,7 +210,7 @@ export class ChatSession {
 		this.patch(messageId, (m) =>
 			m.confirmation ? { ...m, confirmation: { ...m.confirmation, resolved: true } } : m
 		);
-		void this.send('Yes, please proceed.', { approvals: [toolName] });
+		this.resume('Yes, please proceed.', { approvals: [toolName] });
 	}
 
 	// Decide an exact-call approval. Approving runs the turn again offering only
@@ -235,7 +246,7 @@ export class ChatSession {
 				? { ...m, confirmation: { ...m.confirmation, deciding: false, resolved: true } }
 				: m
 		);
-		if (approve) void this.send('Yes, run that exact call.', { approvalIds: [call.approvalId] });
+		if (approve) this.resume('Yes, run that exact call.', { approvalIds: [call.approvalId] });
 	}
 
 	// Dismiss a pending confirmation without running the tool.

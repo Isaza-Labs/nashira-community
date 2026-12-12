@@ -417,7 +417,7 @@ public sealed class RestCallSnippetHandler : ISnippetHandler
         var source = Str(request.Input, "source");
         var requestedSource = source;
         var runId = operationId;
-        Guid? gatedConnection = null;
+        CheckedOperation? gatedConnection = null;
         if (_gate is not null && !ArgumentText.Readable(request.Input))
             return SnippetResult.Fail(UnreadableInput, "bad_input");
         if (_gate is not null)
@@ -446,7 +446,8 @@ public sealed class RestCallSnippetHandler : ISnippetHandler
                 // The operation the gate resolved, by its exact id and source.
                 runId = hubCall.ToolName["operation:".Length..];
                 source = hubCall.Source;
-                gatedConnection = hubCall.Connection.Id;
+                // The operation the gate checked: its integration and its pinned hash.
+                gatedConnection = new CheckedOperation(hubCall.Connection.Id, gate.ToolSha256!);
             }
         }
 
@@ -776,6 +777,11 @@ public sealed class McpCallSnippetHandler : ISnippetHandler
             // The caller stopped waiting: cancellation, not an error result to retry or store.
             CallerCancellation.Throw(ex, ct);
             throw;
+        }
+        catch (McpAuthUnavailableException ex)
+        {
+            // Final, fixed text and code: the server has no usable token, and nothing was sent.
+            return SnippetResult.Fail(ex.Message, McpAuthUnavailableException.FailureCode);
         }
         catch (Exceptions.DomainException ex)
         {

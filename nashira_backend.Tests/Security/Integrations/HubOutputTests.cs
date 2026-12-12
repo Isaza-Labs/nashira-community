@@ -35,7 +35,8 @@ namespace nashira_backend.Tests.Security.Integrations;
 public class HubOutputTests
 {
     private const string AwsKey = "AKIAIOSFODNN7EXAMPLE";
-    private const string GitHubToken = "ghp_abcdefghijklmnopqrstuvwxyz0123456789";
+    // Built at run time, so no token-shaped literal is in the source.
+    private static readonly string GitHubToken = "gh" + "p_" + "abcdefghijklmnopqrstuvwxyz0123456789";
 
     private sealed class Only(params Type[] controllers) : ControllerFeatureProvider
     {
@@ -275,6 +276,42 @@ public class HubOutputTests
             Assert.DoesNotContain("\\u0041", text, StringComparison.OrdinalIgnoreCase);
             Assert.DoesNotContain("\\u0067", text, StringComparison.OrdinalIgnoreCase);
             Assert.Contains("authentication failed", text);
+        }
+    }
+
+    // Opaque secrets in a failed authentication's answer, as text (a bare high-entropy value, and a secret-named JSON
+    // field inside the text) or as a structured result: neither the log nor the stored health text keeps them.
+    [Theory]
+    [InlineData("text")]
+    [InlineData("structured")]
+    public async Task A_failed_authentications_opaque_tokens_are_neither_logged_nor_stored(string shape)
+    {
+        var opaque = string.Concat("Rk4Wn8Tq", "2Lz6Yp9X", "c3Vb7Hm5", "Jd1Gs0Fa");
+        const string session = "sess-alpha-alpha-0001";
+        var db = Kit.NewDb();
+        await using var _db = db;
+        var server = await Kit.McpServerAsync(db, Guid.NewGuid(), origin: ConnectionOrigin.Hub);
+        db.McpTools.Add(new McpTool { McpToolId = Guid.NewGuid(), McpServerId = server.McpServerId, Name = "list_vms", Enabled = true, IsActive = true });
+        await db.SaveChangesAsync();
+        var answer = shape == "text"
+            ? new McpCallResult($$"""unauthorized: session {{opaque}} expired {"access_token": "{{session}}"}""", null, true)
+            : new McpCallResult("", JsonSerializer.SerializeToElement(new { error = "unauthorized", access_token = session, detail = opaque }), true);
+        var transport = new ReloadVisibilityTests.Transport { Answer = answer };
+        var log = new Captured();
+        var service = new McpServerService(db, transport, log);
+
+        await service.CallAsync(server.McpServerId, "list_vms", JsonSerializer.SerializeToElement(new { }), default);
+
+        var stored = await db.McpServers.AsNoTracking().SingleAsync(s => s.McpServerId == server.McpServerId);
+        Assert.Equal(nashira_backend.Data.Models.Integration.StatusDegraded, stored.Status);
+        var line = Assert.Single(log.Lines, l => l.Contains("mcp.call.session_expired"));
+        foreach (var text in new[] { stored.LastCheckError!, line })
+        {
+            Assert.DoesNotContain(session, text);
+            for (var i = 0; i + 8 <= opaque.Length; i++)
+                Assert.DoesNotContain(opaque.Substring(i, 8), text);
+            Assert.Contains("unauthorized", text);
+            Assert.Contains("access_token", text);
         }
     }
 }

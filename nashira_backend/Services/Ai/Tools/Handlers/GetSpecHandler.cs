@@ -73,7 +73,11 @@ public sealed class GetSpecHandler : IToolHandler
                 : null;
         // Someone else's owner-only hub spec, or one whose integration is gone, is a missing one.
         if (key is null || await _db.SpecHiddenFromAsync(key.IntegrationId, _user, ct)) return null;
-        return await _db.AiApiSpecs.AsNoTracking().FirstOrDefaultAsync(s => s.AiApiSpecId == key.AiApiSpecId && s.IsActive, ct);
+        // The load carries the same rule, so a spec hidden (or unbound from a live integration) after the check is not read.
+        // Unlike the admin routes (ConnectionVisibilityFilters.NotHiddenFrom), the spec tools take no exception for an
+        // inactive or deleted integration: its spec is a missing one here, for administrators too.
+        return await _db.AiApiSpecs.AsNoTracking().Where(s => s.AiApiSpecId == key.AiApiSpecId && s.IsActive)
+            .VisibleTo(_db.Integrations, _user).FirstOrDefaultAsync(ct);
     }
 
     private static string? Str(JsonElement a, string k) =>

@@ -755,9 +755,7 @@ public sealed class ToolCallGate : IToolCallGate
         {
             await _specs.EnsureLoadedAsync(ct);
             foreach (var op in _specs.All().Where(o => apis.Contains(o.Api)))
-                inputs.Add(new ToolManifestInput(OperationTool(op.OperationId),
-                    string.IsNullOrEmpty(op.Summary) ? op.Description : op.Summary, Target(op.Method, op.Path), null,
-                    TierHeuristic.ForApiOperation(op.Method, op.OperationId)));
+                inputs.Add(OperationInput(op));
         }
 
         if (ToolManifests.DuplicateNames(inputs.Select(i => i.Name)).Count > 0)
@@ -791,6 +789,21 @@ public sealed class ToolCallGate : IToolCallGate
                 .FirstOrDefaultAsync(ct);
             return now == expected;
         }
+    }
+
+    // A catalogued operation as its connection's manifest pins it: its name, summary, method and path.
+    private static ToolManifestInput OperationInput(Specs.ApiOperation op) =>
+        new(OperationTool(op.OperationId), string.IsNullOrEmpty(op.Summary) ? op.Description : op.Summary, Target(op.Method, op.Path),
+            null, TierHeuristic.ForApiOperation(op.Method, op.OperationId));
+
+    /// <summary>
+    /// The pinned hash of a catalogued operation (its name, summary, method and path), as the gate checks it against
+    /// the active manifest and the caller's grant. The executor compares the operation it is about to run with it.
+    /// </summary>
+    public static string OperationToolSha256(Specs.ApiOperation op)
+    {
+        var input = OperationInput(op);
+        return ToolManifests.ToolSha256(input.Name, input.Description, input.InputSchemaJson, out _);
     }
 
     private static string Target(string method, string path) =>

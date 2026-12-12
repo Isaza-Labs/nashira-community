@@ -146,6 +146,13 @@ public class ReloadVisibilityTests
         public IReadOnlyList<ApiOperation> All() => _ops;
         public IReadOnlyList<ApiOperation> Search(string keyword, string? api = null, string? method = null) => _ops;
         public ApiOperation? GetByOperationId(string operationId) => _ops.FirstOrDefault(o => o.OperationId == operationId);
+
+        // The spec edited in place: the operation keeps its id and API, with another method or path.
+        internal void Replace(string operationId, string method, string path)
+        {
+            var i = Array.FindIndex(_ops, o => o.OperationId == operationId);
+            _ops[i] = new ApiOperation { OperationId = operationId, Api = _ops[i].Api, Method = method, Path = path };
+        }
     }
 
     /// <summary>The real gate, with a change made at a fixed point of a call: after it evaluates, after its hidden check, or before an approval.</summary>
@@ -363,6 +370,10 @@ public class ReloadVisibilityTests
     };
 
     internal static readonly JsonElement EmptyObject = JsonDocument.Parse("{}").RootElement.Clone();
+
+    // The operation as the gate checks it (the integration it allowed and the operation's pinned hash): what a hub run is bound to.
+    internal static CheckedOperation Checked(ApiWorld world, string operationId = "get_status") =>
+        new(Low, ToolCallGate.OperationToolSha256(world.Index.All().Single(o => o.OperationId == operationId)));
     internal static readonly JsonElement JsonNull = JsonDocument.Parse("null").RootElement.Clone();
 
     internal static RestOperationExecutor Executor(AppDbContext db, ICurrentUser me, IApiSpecIndex index, CountingSecrets secrets, OkHttp http, CountingAuth auth) =>
@@ -444,7 +455,7 @@ public class ReloadVisibilityTests
     {
         var before = world.Db.Opened<T>();
         var result = await Executor(world.Db, world.Me, world.Index, new CountingSecrets(), new OkHttp(), new CountingAuth())
-            .ExecuteAsync(operationId, EmptyObject, EmptyObject, JsonNull, default);
+            .ExecuteGatedAsync(Checked(world, operationId), operationId, EmptyObject, EmptyObject, JsonNull, null, default);
         Assert.True(result.Success, result.Error);
         return world.Db.Opened<T>() - before;
     }
@@ -477,7 +488,8 @@ public class ReloadVisibilityTests
         world.Db.Then = flip.Run;
         var (secrets, http, auth) = (new CountingSecrets(), new OkHttp(), new CountingAuth());
 
-        var result = await Executor(world.Db, world.Me, world.Index, secrets, http, auth).ExecuteAsync("get_status", EmptyObject, EmptyObject, JsonNull, default);
+        var result = await Executor(world.Db, world.Me, world.Index, secrets, http, auth)
+            .ExecuteGatedAsync(Checked(world), "get_status", EmptyObject, EmptyObject, JsonNull, null, default);
 
         Assert.True(world.Db.Fired);
         if (change == "none")
@@ -507,11 +519,11 @@ public class ReloadVisibilityTests
         var executor = Executor(world.Db, world.Me, world.Index, new CountingSecrets(), http, new CountingAuth());
         var unknown = RestOperationExecutor.OperationNotFound("get_status", "example-api");
 
-        var other = await executor.ExecuteGatedAsync(Guid.NewGuid(), "get_status", EmptyObject, EmptyObject, JsonNull, "example-api", default);
+        var other = await executor.ExecuteGatedAsync(Checked(world) with { ConnectionId = Guid.NewGuid() }, "get_status", EmptyObject, EmptyObject, JsonNull, "example-api", default);
         Assert.Equal(unknown.Error, other.Error);
         Assert.Equal(0, http.Requests);
 
-        var allowed = await executor.ExecuteGatedAsync(Low, "get_status", EmptyObject, EmptyObject, JsonNull, "example-api", default);
+        var allowed = await executor.ExecuteGatedAsync(Checked(world), "get_status", EmptyObject, EmptyObject, JsonNull, "example-api", default);
         Assert.True(allowed.Success, allowed.Error);
         Assert.Equal(1, http.Requests);
     }

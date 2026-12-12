@@ -661,6 +661,38 @@ public class ScreeningTests
             Assert.DoesNotContain(Opaque.Substring(i, 8), stored);
     }
 
+    // Secret material a connection returns: an opaque value under a secret-named field, and a bare high-entropy value,
+    // as a field and inside text. A hub result is redacted before the event stream, the stored telemetry and the
+    // conversation see it; a legacy result's stored telemetry is redacted too (its event stream is handed on as before).
+    [Theory]
+    [InlineData(ConnectionOrigin.Hub)]
+    [InlineData(ConnectionOrigin.Legacy)]
+    public async Task A_results_secret_material_is_redacted_in_what_is_stored_and_for_a_hub_result_in_what_is_streamed(string origin)
+    {
+        const string session = "sess-alpha-alpha-0001";
+        Assert.False(ArgScreening.SensitiveValue(session));
+        var result = JsonSerializer.SerializeToElement(new
+        {
+            content = $"listed; see {Opaque} here", status = "all good",
+            structured = new { access_token = session, note = Opaque, count = 3 },
+        });
+
+        var (_, conversation, telemetry, streams, calls) = await TwoTurnsAsync(origin,
+            """{"server":"srv","tool":"list_vms","arguments":{}}""", result);
+
+        Assert.Equal(1, calls);
+        var stored = string.Join("\n", telemetry);
+        foreach (var text in origin == ConnectionOrigin.Hub ? new[] { stored, streams, conversation } : [stored])
+        {
+            Assert.DoesNotContain(session, text);
+            for (var i = 0; i + 8 <= Opaque.Length; i++)
+                Assert.DoesNotContain(Opaque.Substring(i, 8), text);
+        }
+        Assert.Contains("all good", stored);
+        Assert.Contains("access_token", stored);
+        if (origin == ConnectionOrigin.Hub) Assert.Contains("all good", streams);
+    }
+
     [Fact]
     public async Task A_benign_argument_is_still_shown_in_the_preview()
     {

@@ -38,6 +38,9 @@ public sealed class RestExecutionResult
     // was wrong.
     public string? Diagnosis { get; init; }
 
+    /// <summary>The body was longer than the result cap: only its first part was read, and the body says so.</summary>
+    public bool Truncated { get; init; }
+
     public bool Success => Error is null && StatusCode is >= 200 and < 400;
 
     /// <summary>
@@ -60,16 +63,24 @@ public interface IRestOperationExecutor
         CancellationToken ct, string? source = null);
 
     /// <summary>
-    /// The hub path: runs the operation only on the integration the gate allowed (<paramref name="connectionId"/>),
-    /// still live and still one the caller may see when its spec and configuration are read; otherwise it is an
-    /// operation that does not exist. The default (test doubles) runs it as <see cref="ExecuteAsync"/>; the
-    /// executor itself implements it.
+    /// The hub path: runs the operation only on the integration the gate allowed (<paramref name="gated"/>), still
+    /// live and still one the caller may see when its spec and configuration are read, otherwise it is an operation
+    /// that does not exist; and only while it is still the operation the gate checked (same pinned name, summary,
+    /// method and path), otherwise it is refused before anything is read or sent. The default (test doubles) runs it
+    /// as <see cref="ExecuteAsync"/>; the executor itself implements it.
     /// </summary>
     Task<RestExecutionResult> ExecuteGatedAsync(
-        Guid connectionId, string operationId, JsonElement pathParams, JsonElement queryParams, JsonElement body,
+        CheckedOperation gated, string operationId, JsonElement pathParams, JsonElement queryParams, JsonElement body,
         string? source, CancellationToken ct) =>
         ExecuteAsync(operationId, pathParams, queryParams, body, ct, source);
 }
+
+/// <summary>
+/// A catalogued operation as the gate checked it: the integration it allowed and the operation's pinned tool hash
+/// (<see cref="ToolCallGate.OperationToolSha256"/>: its name, summary, method and path), which the caller's grant
+/// and any approval were issued for.
+/// </summary>
+public sealed record CheckedOperation(Guid ConnectionId, string ToolSha256);
 
 // Executes one operation against the live API. The target base URL + auth come
 // from the AiApiSpec row (self-contained, admin-configured). ${secret:...} refs
@@ -126,12 +137,12 @@ public sealed class RestOperationExecutor : IRestOperationExecutor
         RunAsync(null, operationId, pathParams, queryParams, body, ct, source);
 
     public Task<RestExecutionResult> ExecuteGatedAsync(
-        Guid connectionId, string operationId, JsonElement pathParams, JsonElement queryParams, JsonElement body,
+        CheckedOperation gated, string operationId, JsonElement pathParams, JsonElement queryParams, JsonElement body,
         string? source, CancellationToken ct) =>
-        RunAsync(connectionId, operationId, pathParams, queryParams, body, ct, source);
+        RunAsync(gated, operationId, pathParams, queryParams, body, ct, source);
 
     private async Task<RestExecutionResult> RunAsync(
-        Guid? connectionId, string operationId, JsonElement pathParams, JsonElement queryParams, JsonElement body,
+        CheckedOperation? gated, string operationId, JsonElement pathParams, JsonElement queryParams, JsonElement body,
         CancellationToken ct, string? source)
     {
         using var cts = RequestBudget.Start(ct, RequestTimeout);
@@ -151,7 +162,7 @@ public sealed class RestOperationExecutor : IRestOperationExecutor
             .Where(s => s.Api == op.Api && s.IsActive)
             .VisibleTo(_db.Integrations, _user)
             .FirstOrDefaultAsync(cts.Token);
-        if (spec is null || (connectionId is { } gated && spec.IntegrationId != gated)) return OperationNotFound(operationId, source);
+        if (spec is null || (gated is not null && spec.IntegrationId != gated.ConnectionId)) return OperationNotFound(operationId, source);
 
         // A spec linked to an integration inherits that integration's base URL and
         // credentials, so NetBox is configured once instead of once per spec. The
@@ -167,6 +178,21 @@ public sealed class RestOperationExecutor : IRestOperationExecutor
             // Gone, or hidden from the caller, since the operation was resolved: the spec goes with it. Never
             // another base URL or the self base URL in its place.
             if (integration is null) return OperationNotFound(operationId, source);
+            // A hub integration's operations run only through the gate: one that became hub-bound after an ungated
+            // caller resolved it is not there for that caller (a retry resolves it again, through the gate).
+            if (gated is null && integration.Origin == ConnectionOrigin.Hub)
+            {
+                _logger.LogWarning("rest.executor.hub_operation_ungated operation_id={OperationId}", operationId);
+                return OperationNotFound(operationId, source);
+            }
+            // The spec changed since the gate checked the operation (another method, path or summary under the same
+            // id): what the grant and any approval were issued for is not what would be sent. Refused, final, before
+            // any credential is read or anything is sent.
+            if (gated is not null && ToolCallGate.OperationToolSha256(op) != gated.ToolSha256)
+            {
+                _logger.LogWarning("rest.executor.operation_changed operation_id={OperationId}", operationId);
+                return Fail(ToolCallRefusal.Message(ToolCallRefusal.ManifestMismatch), ToolCallRefusal.ManifestMismatch);
+            }
             if (integration is { Enabled: false })
                 return Fail($"integration '{integration.Name}' is disabled");
         }
@@ -326,8 +352,16 @@ public sealed class RestOperationExecutor : IRestOperationExecutor
 
         try
         {
-            using var resp = await client.SendGuardedAsync(msg, cts.Token, ct);
-            var raw = await resp.Content.ReadAsStringAsync(cts.Token);
+            // Headers first, then at most the result cap of the body: a large (or endless) answer is never buffered
+            // whole. What is past the cap is not read at all; disposing the response drops the rest.
+            using var resp = await client.SendGuardedAsync(msg, HttpCompletionOption.ResponseHeadersRead, cts.Token, ct);
+            var (raw, truncated) = await ReadBoundedAsync(resp.Content, ResultScreening.MaxResultChars, cts.Token);
+            // A cut body keeps only what can be screened whole: the cut can leave the start of a secret that no longer
+            // looks like one, so what is unfinished at the cut is dropped, and a body that cannot be cut back safely
+            // (not text, not decodable, not lexable) is withheld entirely.
+            var kept = truncated && TruncatedText.Textual(resp.Content.Headers.ContentType?.MediaType) ? TruncatedText.SafePrefix(raw) : null;
+            if (truncated)
+                _logger.LogInformation("rest.executor.truncated operation_id={OperationId} withheld={Withheld}", operationId, kept is null);
 
             var headers = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
             foreach (var h in resp.Headers) headers[h.Key] = string.Join(", ", h.Value);
@@ -358,7 +392,9 @@ public sealed class RestOperationExecutor : IRestOperationExecutor
             {
                 Method = op.Method,
                 StatusCode = (int)resp.StatusCode,
-                Body = TryParseJson(raw),
+                // A cut body is never parsed (its prefix could still read as different JSON): it is text, marked.
+                Body = truncated ? JsonSerializer.SerializeToElement(new { raw = (kept ?? string.Empty) + TruncatedMarker }) : TryParseJson(raw),
+                Truncated = truncated,
                 Headers = headers,
                 Diagnosis = diagnosis,
             };
@@ -553,6 +589,49 @@ public sealed class RestOperationExecutor : IRestOperationExecutor
         if (query.Count == 0) return joined;
         var qs = string.Join("&", query.Select(kv => $"{Uri.EscapeDataString(kv.Key)}={Uri.EscapeDataString(kv.Value)}"));
         return joined.Contains('?', StringComparison.Ordinal) ? joined + "&" + qs : joined + "?" + qs;
+    }
+
+    internal const string TruncatedMarker = "…[truncated]";
+
+    /// <summary>
+    /// The body as text, reading at most <paramref name="maxBytes"/> bytes of it (plus one, to know there is more):
+    /// truncated when the body is longer. Decoded with the declared charset (UTF-8 otherwise); a character cut at the
+    /// end is dropped.
+    /// </summary>
+    internal static async Task<(string Text, bool Truncated)> ReadBoundedAsync(HttpContent content, int maxBytes, CancellationToken ct)
+    {
+        await using var stream = await content.ReadAsStreamAsync(ct);
+        using var kept = new MemoryStream();
+        var buffer = new byte[16 * 1024];
+        var truncated = false;
+        while (true)
+        {
+            var room = maxBytes + 1 - (int)kept.Length;
+            var n = await stream.ReadAsync(buffer.AsMemory(0, Math.Min(buffer.Length, room)), ct);
+            if (n == 0) break;
+            kept.Write(buffer, 0, n);
+            if (kept.Length > maxBytes)
+            {
+                truncated = true;
+                kept.SetLength(maxBytes);
+                break;
+            }
+        }
+        Encoding encoding;
+        try
+        {
+            encoding = content.Headers.ContentType?.CharSet is { Length: > 0 } charset
+                ? Encoding.GetEncoding(charset.Trim('"'))
+                : Encoding.UTF8;
+        }
+        catch (ArgumentException)
+        {
+            encoding = Encoding.UTF8;
+        }
+        kept.Position = 0;
+        using var reader = new StreamReader(kept, encoding, detectEncodingFromByteOrderMarks: true);
+        var text = await reader.ReadToEndAsync(ct);
+        return (truncated ? text.TrimEnd('�') : text, truncated);
     }
 
     private static JsonElement TryParseJson(string raw)

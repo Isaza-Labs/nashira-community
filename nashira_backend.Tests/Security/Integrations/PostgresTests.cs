@@ -1168,6 +1168,226 @@ public sealed class PostgresTests(PostgresDatabase pg) : IClassFixture<PostgresD
         }
     }
 
+    // ── the spec and skill loads on Npgsql ─────────────────────────────────
+
+    private sealed record LoadWorld(string Tag, Guid Live, Guid Inactive, Guid Hidden, Guid HiddenInactive, Guid Gone,
+        Dictionary<Guid, Guid> SpecOf, Dictionary<Guid, Guid> SkillOf);
+
+    // One spec and one skill bound to each kind of parent: a live shared hub integration, an inactive one, someone else's
+    // owner-only one (live, and inactive), and an integration id with no row at all (no foreign key: an orphan).
+    private async Task<LoadWorld> LoadWorldAsync()
+    {
+        var tag = Guid.NewGuid().ToString("N")[..8];
+        var owner = Guid.NewGuid();
+        var live = HubRow("live-" + tag, ConnectionVisibility.Shared, owner);
+        var inactive = HubRow("inactive-" + tag, ConnectionVisibility.Shared, owner, active: false);
+        var hidden = HubRow("hidden-" + tag, ConnectionVisibility.OwnerOnly, owner);
+        var hiddenInactive = HubRow("hiddenoff-" + tag, ConnectionVisibility.OwnerOnly, owner, active: false);
+        var gone = Guid.NewGuid();
+        var (specs, skills) = (new Dictionary<Guid, Guid>(), new Dictionary<Guid, Guid>());
+        await using var db = pg.NewContext();
+        db.Integrations.AddRange(live, inactive, hidden, hiddenInactive);
+        foreach (var (parent, name) in new[] { (live.IntegrationId, "live"), (inactive.IntegrationId, "inactive"), (hidden.IntegrationId, "hidden"),
+                     (hiddenInactive.IntegrationId, "hiddenoff"), (gone, "gone") })
+        {
+            var spec = SpecRow($"api-{name}-{tag}", parent);
+            var skill = new AiPromptSkill
+            {
+                AiPromptSkillId = Guid.NewGuid(), Name = $"skill-{name}-{tag}", Content = "# skill\nbody", Priority = 100, IntegrationId = parent, IsActive = true,
+                CreatedAt = DateTime.UtcNow, UpdatedAt = DateTime.UtcNow,
+            };
+            db.AiApiSpecs.Add(spec);
+            db.AiPromptSkills.Add(skill);
+            (specs[parent], skills[parent]) = (spec.AiApiSpecId, skill.AiPromptSkillId);
+        }
+        await db.SaveChangesAsync();
+        return new LoadWorld(tag, live.IntegrationId, inactive.IntegrationId, hidden.IntegrationId, hiddenInactive.IntegrationId, gone, specs, skills);
+    }
+
+    private async Task DropAsync(LoadWorld w)
+    {
+        await using var db = pg.NewContext();
+        db.AiPromptSkills.RemoveRange(await db.AiPromptSkills.Where(k => k.Name.EndsWith(w.Tag)).ToListAsync());
+        db.AiApiSpecs.RemoveRange(await db.AiApiSpecs.Where(x => x.Api.EndsWith(w.Tag)).ToListAsync());
+        db.Integrations.RemoveRange(await db.Integrations.Where(i => i.Name.EndsWith(w.Tag)).ToListAsync());
+        await db.SaveChangesAsync();
+    }
+
+    private async Task<(AiApiSpec Spec, AiPromptSkill Skill)> RowsAsync(LoadWorld w, Guid parent)
+    {
+        await using var db = pg.NewContext();
+        return (await db.AiApiSpecs.AsNoTracking().SingleAsync(x => x.AiApiSpecId == w.SpecOf[parent]),
+            await db.AiPromptSkills.AsNoTracking().SingleAsync(x => x.AiPromptSkillId == w.SkillOf[parent]));
+    }
+
+    private static System.Text.Json.JsonElement Args(object o) => System.Text.Json.JsonSerializer.SerializeToElement(o);
+
+    // The admin routes keep their deliberate exception on Npgsql: an administrator gets, updates and deletes a spec and a
+    // skill whose integration is inactive or has no row; a hidden integration's (live or inactive) answer as missing and
+    // are left as they were. The spec tools take no exception: only a live integration's spec is reached, for an
+    // administrator too. A non-admin reaches neither (the routes need the Admin policy, the spec tools the admin role);
+    // the routes' query itself has no role in it, which is pinned here as it is: hidden excluded, inactive loaded.
+    [PostgresFact]
+    public async Task The_admin_spec_and_skill_routes_keep_their_inactive_and_orphan_exception_on_postgres()
+    {
+        var w = await LoadWorldAsync();
+        var admin = Kit.NewUser("admin");
+        try
+        {
+            // Hidden, live or inactive: missing to the administrator on every route, nothing changed.
+            foreach (var parent in new[] { w.Hidden, w.HiddenInactive })
+            {
+                await using var db = pg.NewContext();
+                var specs = HiddenAdminRoutesTests.Specs(db, admin);
+                var skills = HiddenAdminRoutesTests.Skills(db, admin);
+                var (spec, skill) = (w.SpecOf[parent], w.SkillOf[parent]);
+                await Assert.ThrowsAsync<Exceptions.NotFoundException>(() => specs.GetById(spec, default));
+                await Assert.ThrowsAsync<Exceptions.NotFoundException>(() => specs.Update(spec, new Data.DTos.AiApiSpec.UpdateAiApiSpec { BaseUrl = "https://changed.example.test" }, default));
+                await Assert.ThrowsAsync<Exceptions.NotFoundException>(() => specs.Delete(spec, default));
+                await Assert.ThrowsAsync<Exceptions.NotFoundException>(() => skills.GetById(skill, default));
+                await Assert.ThrowsAsync<Exceptions.NotFoundException>(() => skills.Update(skill, new Data.DTos.Skill.UpdateAiPromptSkill { Priority = 7 }, default));
+                await Assert.ThrowsAsync<Exceptions.NotFoundException>(() => skills.Delete(skill, default));
+                var (specRow, skillRow) = await RowsAsync(w, parent);
+                Assert.True(specRow.IsActive && skillRow.IsActive);
+                Assert.Equal(100, skillRow.Priority);
+                Assert.NotEqual("https://changed.example.test", specRow.BaseUrl);
+            }
+
+            // The spec tools, as the administrator: a live integration's spec only (nothing changed by a refused update or delete).
+            var modules = Configuration.Modules.ModuleSelection.Parse(null);
+            foreach (var parent in new[] { w.Live, w.Inactive, w.Gone, w.Hidden })
+            {
+                await using var db = pg.NewContext();
+                var spec = w.SpecOf[parent].ToString();
+                var got = await new Services.Ai.Tools.Handlers.GetSpecHandler(db, admin, modules).ExecuteAsync(Args(new { spec_id = spec }), default);
+                Assert.Equal(parent == w.Live, got.TryGetProperty("ai_api_spec_id", out _));
+                if (parent == w.Live) continue;
+                Assert.True(got.TryGetProperty("error", out _));
+                var updated = await new Services.Ai.Tools.Handlers.UpdateSpecHandler(db, admin, new OneApiIndex("none"), null!, null!)
+                    .ExecuteAsync(Args(new { spec_id = spec, base_url = "https://changed.example.test" }), default);
+                Assert.True(updated.TryGetProperty("error", out _));
+                var deleted = await new Services.Ai.Tools.Handlers.DeleteSpecHandler(db, admin, new OneApiIndex("none")).ExecuteAsync(Args(new { spec_id = spec }), default);
+                Assert.True(deleted.TryGetProperty("error", out _));
+                var (specRow, _) = await RowsAsync(w, parent);
+                Assert.True(specRow.IsActive);
+                Assert.NotEqual("https://changed.example.test", specRow.BaseUrl);
+            }
+
+            // A non-admin: no route and no spec tool is open to them.
+            foreach (var controller in new[] { typeof(Controllers.AiApiSpecController), typeof(Controllers.AiPromptSkillController) })
+                Assert.Contains(controller.GetCustomAttributes(typeof(Microsoft.AspNetCore.Authorization.AuthorizeAttribute), true),
+                    a => ((Microsoft.AspNetCore.Authorization.AuthorizeAttribute)a).Policy == "Admin");
+            var classifier = new Services.Ai.Permissions.PermissionClassifier(Microsoft.Extensions.Logging.Abstractions.NullLogger<Services.Ai.Permissions.PermissionClassifier>.Instance);
+            foreach (var tool in new[] { "get_spec", "update_spec", "delete_spec" })
+            {
+                Assert.True(classifier.IsAllowed(tool, "admin"));
+                Assert.False(classifier.IsAllowed(tool, "operator"));
+                Assert.False(classifier.IsAllowed(tool, "viewer"));
+            }
+            // What the routes' query decides for a non-admin, as it stands (no role in it): hidden excluded, inactive loaded.
+            var someone = Kit.NewUser("operator");
+            await using (var db = pg.NewContext())
+            {
+                await Assert.ThrowsAsync<Exceptions.NotFoundException>(() => HiddenAdminRoutesTests.Specs(db, someone).GetById(w.SpecOf[w.Hidden], default));
+                await Assert.ThrowsAsync<Exceptions.NotFoundException>(() => HiddenAdminRoutesTests.Skills(db, someone).GetById(w.SkillOf[w.Hidden], default));
+                Assert.NotNull((await HiddenAdminRoutesTests.Specs(db, someone).GetById(w.SpecOf[w.Inactive], default)).Value);
+                Assert.NotNull((await HiddenAdminRoutesTests.Skills(db, someone).GetById(w.SkillOf[w.Inactive], default)).Value);
+            }
+
+            // Inactive and orphaned: the administrator gets, updates and deletes both the spec and the skill.
+            foreach (var parent in new[] { w.Inactive, w.Gone })
+            {
+                var (spec, skill) = (w.SpecOf[parent], w.SkillOf[parent]);
+                await using (var db = pg.NewContext())
+                {
+                    Assert.Equal(spec, (await HiddenAdminRoutesTests.Specs(db, admin).GetById(spec, default)).Value!.AiApiSpecId);
+                    Assert.Equal(skill, (await HiddenAdminRoutesTests.Skills(db, admin).GetById(skill, default)).Value!.AiPromptSkillId);
+                }
+                await using (var db = pg.NewContext())
+                {
+                    await HiddenAdminRoutesTests.Specs(db, admin).Update(spec, new Data.DTos.AiApiSpec.UpdateAiApiSpec { BaseUrl = "https://changed.example.test" }, default);
+                    await HiddenAdminRoutesTests.Skills(db, admin).Update(skill, new Data.DTos.Skill.UpdateAiPromptSkill { Priority = 7 }, default);
+                }
+                var (specRow, skillRow) = await RowsAsync(w, parent);
+                Assert.Equal("https://changed.example.test", specRow.BaseUrl);
+                Assert.Equal(7, skillRow.Priority);
+                await using (var db = pg.NewContext())
+                {
+                    await HiddenAdminRoutesTests.Specs(db, admin).Delete(spec, default);
+                    await HiddenAdminRoutesTests.Skills(db, admin).Delete(skill, default);
+                }
+                (specRow, skillRow) = await RowsAsync(w, parent);
+                Assert.False(specRow.IsActive);
+                Assert.False(skillRow.IsActive);
+            }
+        }
+        finally
+        {
+            await DropAsync(w);
+        }
+    }
+
+    // Runs once, immediately before the first command that reads a table's full rows (its load, not a key lookup).
+    private sealed class BeforeLoad(string table, Action act) : Microsoft.EntityFrameworkCore.Diagnostics.DbCommandInterceptor
+    {
+        public bool Fired { get; private set; }
+        public override ValueTask<Microsoft.EntityFrameworkCore.Diagnostics.InterceptionResult<System.Data.Common.DbDataReader>> ReaderExecutingAsync(
+            System.Data.Common.DbCommand command, Microsoft.EntityFrameworkCore.Diagnostics.CommandEventData eventData,
+            Microsoft.EntityFrameworkCore.Diagnostics.InterceptionResult<System.Data.Common.DbDataReader> result, CancellationToken cancellationToken = default)
+        {
+            if (!Fired && command.CommandText.Contains($"FROM {table}", StringComparison.Ordinal) && command.CommandText.Contains(".\"Content\"", StringComparison.Ordinal))
+            {
+                Fired = true;
+                act();
+            }
+            return base.ReaderExecutingAsync(command, eventData, result, cancellationToken);
+        }
+    }
+
+    // The admin routes' load carries the hidden-integration exclusion in its own SQL on Npgsql: a live spec or skill
+    // re-linked to someone else's owner-only integration immediately before the load (after the route's own check) is
+    // not loaded, for the administrator too, and answers as a missing one. Without the re-link it is loaded.
+    [PostgresFact]
+    public async Task The_admin_routes_load_excludes_a_hidden_integration_in_its_own_sql_on_postgres()
+    {
+        var w = await LoadWorldAsync();
+        var admin = Kit.NewUser("admin");
+        try
+        {
+            foreach (var relink in new[] { false, true })
+                foreach (var table in new[] { "ai_api_specs", "ai_prompt_skills" })
+                {
+                    var (spec, skill) = (w.SpecOf[w.Live], w.SkillOf[w.Live]);
+                    void Relink()
+                    {
+                        if (!relink) return;
+                        using var other = pg.NewContext();
+                        if (table == "ai_api_specs") other.AiApiSpecs.Single(x => x.AiApiSpecId == spec).IntegrationId = w.Hidden;
+                        else other.AiPromptSkills.Single(x => x.AiPromptSkillId == skill).IntegrationId = w.Hidden;
+                        other.SaveChanges();
+                    }
+                    var interceptor = new BeforeLoad(table, Relink);
+                    await using var db = pg.NewContext(interceptor);
+                    Func<Task> load = table == "ai_api_specs"
+                        ? () => HiddenAdminRoutesTests.Specs(db, admin).GetById(spec, default)
+                        : () => HiddenAdminRoutesTests.Skills(db, admin).GetById(skill, default);
+                    if (relink) await Assert.ThrowsAsync<Exceptions.NotFoundException>(load);
+                    else await load();
+                    Assert.True(interceptor.Fired);
+                    if (!relink) continue;
+                    // Back to the live integration for the next round.
+                    await using var restore = pg.NewContext();
+                    if (table == "ai_api_specs") (await restore.AiApiSpecs.SingleAsync(x => x.AiApiSpecId == spec)).IntegrationId = w.Live;
+                    else (await restore.AiPromptSkills.SingleAsync(x => x.AiPromptSkillId == skill)).IntegrationId = w.Live;
+                    await restore.SaveChangesAsync();
+                }
+        }
+        finally
+        {
+            await DropAsync(w);
+        }
+    }
+
     // The caller-aware reloads translate and decide on Npgsql: the REST executor's spec and integration, the MCP
     // lookup by name, the gated MCP load, and the credential binding of an approval (with an owner and without).
     [PostgresFact]
@@ -1198,14 +1418,19 @@ public sealed class PostgresTests(PostgresDatabase pg) : IClassFixture<PostgresD
             }
             await using (var db = pg.NewContext())
             {
-                async Task<Services.Ai.RestExecutor.RestExecutionResult> Run(string api, ReloadVisibilityTests.OkHttp http) =>
-                    await ReloadVisibilityTests.Executor(db, me, new OneApiIndex(api), new(), http, new())
-                        .ExecuteAsync("get_" + api, System.Text.Json.JsonDocument.Parse("{}").RootElement, System.Text.Json.JsonDocument.Parse("{}").RootElement,
-                            System.Text.Json.JsonDocument.Parse("null").RootElement, default);
+                // The hub path: the operation as the gate checked it, on the integration the gate allowed.
+                async Task<Services.Ai.RestExecutor.RestExecutionResult> Run(string api, Guid integrationId, ReloadVisibilityTests.OkHttp http)
+                {
+                    var index = new OneApiIndex(api);
+                    var gated = new Services.Ai.RestExecutor.CheckedOperation(integrationId, ToolCallGate.OperationToolSha256(index.All().Single()));
+                    return await ReloadVisibilityTests.Executor(db, me, index, new(), http, new())
+                        .ExecuteGatedAsync(gated, "get_" + api, System.Text.Json.JsonDocument.Parse("{}").RootElement, System.Text.Json.JsonDocument.Parse("{}").RootElement,
+                            System.Text.Json.JsonDocument.Parse("null").RootElement, null, default);
+                }
                 var http = new ReloadVisibilityTests.OkHttp();
-                Assert.True((await Run("rest-visible-" + tag, http)).Success);
+                Assert.True((await Run("rest-visible-" + tag, visible.IntegrationId, http)).Success);
                 Assert.Equal(1, http.Requests);
-                var refused = await Run("rest-hidden-" + tag, http);
+                var refused = await Run("rest-hidden-" + tag, hidden.IntegrationId, http);
                 Assert.Equal($"operation 'get_rest-hidden-{tag}' not found", refused.Error);
                 Assert.Equal(1, http.Requests);
 

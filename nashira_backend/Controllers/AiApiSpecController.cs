@@ -274,7 +274,10 @@ public class AiApiSpecController : ControllerBase
         if (key is null || !ModuleContentCatalog.IsSpecAvailable(key.Api, _modules)
             || (key.IntegrationId is { } iid && await _db.IntegrationHiddenFromAsync(iid, _user, ct)))
             throw new NotFoundException("api spec not found");
-        return await _db.AiApiSpecs.FirstOrDefaultAsync(s => s.AiApiSpecId == id && s.IsActive, ct)
+        // The load carries the same rule, so a spec bound to a hidden integration after the check is not loaded.
+        // Deliberately not the live-integration rule: this route is admin-only, and an administrator still reaches a
+        // spec whose integration is inactive or deleted (to rebind or remove it), as before. Hidden stays excluded.
+        return await _db.AiApiSpecs.Where(s => s.AiApiSpecId == id && s.IsActive).NotHiddenFrom(_db.Integrations, _user).FirstOrDefaultAsync(ct)
                ?? throw new NotFoundException("api spec not found");
     }
 
