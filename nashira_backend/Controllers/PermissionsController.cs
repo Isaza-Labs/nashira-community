@@ -76,6 +76,37 @@ public class PermissionsController : ControllerBase
         return new OkObjectResult(perms.Select(ToItem).ToList());
     }
 
+    // The same rows read from the target's side: every user restricted on one
+    // integration, MCP server or API spec. What an integration's own Permissions view
+    // shows — "who is restricted on NetBox" is the question asked there, and answering
+    // it through GET users/{id} meant one request per user. Writes still go through
+    // PUT users/{id}, so there is one write path and one audit entry shape.
+    [HttpGet("targets")]
+    public async Task<ActionResult<IEnumerable<TargetPermissionItem>>> GetForTarget(
+        [FromQuery] string key, CancellationToken ct)
+    {
+        var k = (key ?? string.Empty).Trim();
+        if (!await _catalog.ExistsAsync(k, ct))
+            throw new NotFoundException($"unknown permission target '{key}'");
+
+        // Case-insensitive, like the guard: the stored key was typed in another screen.
+        var lowered = k.ToLowerInvariant();
+        var rows = await _db.UserToolPermissions.AsNoTracking()
+            .Where(p => p.ToolDomain.ToLower() == lowered)
+            .Join(_db.Users.AsNoTracking().Where(u => u.IsActive),
+                p => p.UserId, u => u.UserId, (p, _) => p)
+            .ToListAsync(ct);
+
+        return new OkObjectResult(rows.Select(p => new TargetPermissionItem
+        {
+            UserId = p.UserId,
+            ToolDomain = p.ToolDomain,
+            CanRead = p.CanRead,
+            CanWrite = p.CanWrite,
+            CanExecute = p.CanExecute,
+        }).ToList());
+    }
+
     [SkipAudit] // self-audits below, with a real before/after
     [HttpPut("users/{userId:guid}")]
     [EnableRateLimiting(RateLimitingConfiguration.WriteNormal)]

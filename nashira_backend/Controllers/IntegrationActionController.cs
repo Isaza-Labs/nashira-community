@@ -10,6 +10,11 @@ using nashira_backend.Services.Identity;
 using ActionEntity = nashira_backend.Data.Models.IntegrationAction;
 using Microsoft.AspNetCore.RateLimiting;
 using nashira_backend.Services.Security;
+using nashira_backend.Services.Worker;
+using nashira_backend.Services.Worker.Handlers;
+using System.Diagnostics;
+using System.Text.Json;
+using nashira_backend.Services.Audit;
 
 namespace nashira_backend.Controllers;
 
@@ -17,7 +22,8 @@ namespace nashira_backend.Controllers;
 // POST /api/integrations/{id}/sync-actions from the linked OpenAPI specs, so there
 // is no create endpoint here — an action without a spec behind it would be a
 // definition nothing can keep in step. What an admin can do is curate: rename,
-// recategorise, correct read_only, and disable.
+// recategorise, correct read_only, and disable — and try an action once from the
+// test bench before a workflow depends on it.
 [ApiController]
 [Route("api/integrations/{integrationId:guid}/actions")]
 [Authorize(Policy = "Viewer")]
@@ -26,11 +32,13 @@ public class IntegrationActionController : ControllerBase
 {
     private readonly AppDbContext _db;
     private readonly ICurrentUser _user;
+    private readonly IAuditLogger _audit;
 
-    public IntegrationActionController(AppDbContext db, ICurrentUser user)
+    public IntegrationActionController(AppDbContext db, ICurrentUser user, IAuditLogger audit)
     {
         _db = db;
         _user = user;
+        _audit = audit;
     }
 
     [HttpGet]
@@ -113,6 +121,98 @@ public class IntegrationActionController : ControllerBase
 
         await _db.SaveChangesAsync(ct);
         return ToResponse(row);
+    }
+
+    // The test bench: fires one action exactly as a workflow step would and returns
+    // what came back. It goes through IntegrationActionSnippetHandler itself rather
+    // than a copy of it, so URL building, the SSRF guard, the integration's auth, TLS
+    // policy and the "disabled" refusals are the ones a run will meet — a bench with
+    // its own HTTP code would be a second implementation that passes where a workflow
+    // fails. Nothing is persisted: no run, no step. The call itself is real, so a POST
+    // or DELETE here changes the upstream system; the UI says so before it fires.
+    [SkipAudit] // self-audits: the generic row would store the upstream's response body
+    [HttpPost("{id:guid}/test")]
+    [EnableRateLimiting(RateLimitingConfiguration.WriteNormal)]
+    [Authorize(Policy = "Admin")]
+    public async Task<ActionResult<TestIntegrationActionResponse>> Test(
+        Guid integrationId, Guid id, [FromBody] TestIntegrationActionRequest? dto, CancellationToken ct)
+    {
+        var action = await Find(integrationId, id, ct);
+        if (!action.IsActive)
+            throw new ValidationException("this action is retired — its spec no longer describes it");
+
+        var integration = await _db.Integrations.AsNoTracking()
+            .FirstOrDefaultAsync(i => i.IntegrationId == integrationId && i.IsActive, ct)
+            ?? throw new NotFoundException("integration not found");
+
+        // Registered only where the workflow engine runs (SnippetHandlerCatalog); a
+        // deployment without it has nothing to test with, and should say that rather
+        // than 500 on a missing service.
+        var handler = HttpContext.RequestServices.GetService<IntegrationActionSnippetHandler>()
+            ?? throw new ConflictException(
+                "action tests run through the workflow engine, which this deployment does not enable");
+
+        dto ??= new TestIntegrationActionRequest();
+        var input = JsonSerializer.SerializeToElement(new Dictionary<string, object?>
+        {
+            ["integration"] = integration.Slug,
+            // The handler resolves by operation id OR name; the operation id is the
+            // stable one, so it is preferred whenever the spec gave one.
+            ["action"] = string.IsNullOrWhiteSpace(action.OperationId) ? action.Name : action.OperationId,
+            ["params"] = ObjectOrNull(dto.Params, "params"),
+            ["query"] = ObjectOrNull(dto.Query, "query"),
+            ["body"] = dto.Body is { ValueKind: JsonValueKind.Object or JsonValueKind.Array } b ? b : null,
+        });
+
+        var watch = Stopwatch.StartNew();
+        var result = await handler.ExecuteAsync(new SnippetRequest
+        {
+            NodeId = "action-test",
+            WorkflowId = Guid.Empty,
+            SnippetId = null,
+            SnippetType = Data.Models.Snippet.TypeIntegrationAction,
+            Input = input,
+            TimeoutSeconds = 30,
+            TriggeredBy = _user.UserId,
+        }, ct);
+        watch.Stop();
+
+        // A test is a real call — a DELETE here deleted something — so it is on the
+        // record. What was called and how it went; not the response body, which is the
+        // upstream's data and has no business in a hash-chained audit table.
+        int? statusCode = result.Output.ValueKind == JsonValueKind.Object
+            && result.Output.TryGetProperty("status_code", out var sc) && sc.TryGetInt32(out var code)
+                ? code : null;
+        await _audit.LogAsync("integration_action", action.IntegrationActionId, "test",
+            before: null,
+            after: new
+            {
+                integration = integration.Name,
+                action = action.Name,
+                method = action.Method,
+                path = action.Path,
+                success = result.Success,
+                status_code = statusCode,
+                error_code = result.ErrorCode,
+            },
+            ct: ct);
+
+        return new TestIntegrationActionResponse
+        {
+            Success = result.Success,
+            Error = string.IsNullOrEmpty(result.Error) ? null : result.Error,
+            ErrorCode = result.ErrorCode,
+            ElapsedMs = watch.ElapsedMilliseconds,
+            Output = result.Output.ValueKind == JsonValueKind.Undefined ? null : result.Output,
+        };
+    }
+
+    private static JsonElement? ObjectOrNull(JsonElement? value, string field)
+    {
+        if (value is null || value.Value.ValueKind is JsonValueKind.Null or JsonValueKind.Undefined) return null;
+        if (value.Value.ValueKind != JsonValueKind.Object)
+            throw new ValidationException($"`{field}` must be a JSON object");
+        return value.Value;
     }
 
     private async Task EnsureIntegrationAsync(Guid integrationId, CancellationToken ct)

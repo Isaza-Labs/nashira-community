@@ -312,6 +312,10 @@ export async function listIntegrations(limit = 100, offset = 0): Promise<ListRes
 	};
 }
 
+export async function getIntegration(id: string): Promise<Integration> {
+	return toIntegration(await api<IntegrationShape>(`/integrations/${id}`));
+}
+
 export async function createIntegration(p: IntegrationPayload): Promise<Integration> {
 	return toIntegration(
 		await api<IntegrationShape>('/integrations', {
@@ -372,6 +376,82 @@ export async function listActions(
 		`/integrations/${integrationId}/actions?limit=${limit}&offset=${offset}`
 	);
 	return { total: res.total, limit: res.limit, offset: res.offset, items: res.items.map(toAction) };
+}
+
+// What an admin may curate on a catalogued action. Method and path are the spec's:
+// a re-sync would overwrite them, so the API does not accept them at all.
+export interface IntegrationActionPatch {
+	name?: string;
+	description?: string;
+	category?: string;
+	readOnly?: boolean;
+	enabled?: boolean;
+}
+
+export async function updateAction(
+	integrationId: string,
+	actionId: string,
+	p: IntegrationActionPatch
+): Promise<IntegrationAction> {
+	return toAction(
+		await api<ActionShape>(`/integrations/${integrationId}/actions/${actionId}`, {
+			method: 'PUT',
+			body: JSON.stringify({
+				name: p.name,
+				description: p.description,
+				category: p.category,
+				read_only: p.readOnly,
+				enabled: p.enabled
+			})
+		})
+	);
+}
+
+export interface ActionTestInput {
+	params?: Record<string, unknown> | null;
+	query?: Record<string, unknown> | null;
+	body?: unknown;
+}
+
+// The workflow handler's own result: `output` carries status_code, body and headers
+// when the call reached the upstream; `errorCode` names why it did not.
+export interface ActionTestResult {
+	success: boolean;
+	error: string | null;
+	errorCode: string | null;
+	elapsedMs: number;
+	output: {
+		status_code?: number;
+		body?: unknown;
+		headers?: Record<string, string>;
+		[key: string]: unknown;
+	} | null;
+}
+
+// Fires the action once, for real, through the same handler a workflow step uses.
+// Nothing is persisted except an audit row naming the call.
+export async function testAction(
+	integrationId: string,
+	actionId: string,
+	input: ActionTestInput
+): Promise<ActionTestResult> {
+	const r = await api<{
+		success: boolean;
+		error: string | null;
+		error_code: string | null;
+		elapsed_ms: number;
+		output: ActionTestResult['output'];
+	}>(`/integrations/${integrationId}/actions/${actionId}/test`, {
+		method: 'POST',
+		body: JSON.stringify(input)
+	});
+	return {
+		success: r.success,
+		error: r.error,
+		errorCode: r.error_code,
+		elapsedMs: r.elapsed_ms,
+		output: r.output
+	};
 }
 
 // ── The integration's own skills and specs ────────────────────────────────
