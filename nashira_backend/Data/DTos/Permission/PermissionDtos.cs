@@ -31,3 +31,14 @@ public class PermissionResourceItem
     [JsonPropertyName("label")] public string Label { get; set; } = string.Empty;
     [JsonPropertyName("description")] public string? Description { get; set; }
 }
+
+// One user's restriction on one target, read from the target's side: "who is
+// restricted on NetBox" rather than "what is this user restricted on".
+public class TargetPermissionItem
+{
+    [JsonPropertyName("user_id")] public Guid UserId { get; set; }
+    [JsonPropertyName("tool_domain")] public string ToolDomain { get; set; } = string.Empty;
+    [JsonPropertyName("can_read")] public bool CanRead { get; set; }
+    [JsonPropertyName("can_write")] public bool CanWrite { get; set; }
+    [JsonPropertyName("can_execute")] public bool CanExecute { get; set; }
+}

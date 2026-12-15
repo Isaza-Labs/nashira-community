@@ -173,3 +173,23 @@ public class IntegrationActionDetailResponse : IntegrationActionResponse
     [JsonPropertyName("query_params")] public string? QueryParams { get; set; }
     [JsonPropertyName("request_body")] public string? RequestBody { get; set; }
 }
+
+// Input for the action test bench: the same three things a workflow node passes to
+// integration_action. Kept as raw JSON so the bench forwards exactly what was typed.
+public class TestIntegrationActionRequest
+{
+    [JsonPropertyName("params")] public System.Text.Json.JsonElement? Params { get; set; }
+    [JsonPropertyName("query")] public System.Text.Json.JsonElement? Query { get; set; }
+    [JsonPropertyName("body")] public System.Text.Json.JsonElement? Body { get; set; }
+}
+
+// What the bench returns: the handler's own result, so a test that passes here is a
+// step that passes in a workflow, and one that fails names the same error code.
+public class TestIntegrationActionResponse
+{
+    [JsonPropertyName("success")] public bool Success { get; set; }
+    [JsonPropertyName("error")] public string? Error { get; set; }
+    [JsonPropertyName("error_code")] public string? ErrorCode { get; set; }
+    [JsonPropertyName("elapsed_ms")] public long ElapsedMs { get; set; }
+    [JsonPropertyName("output")] public System.Text.Json.JsonElement? Output { get; set; }
+}

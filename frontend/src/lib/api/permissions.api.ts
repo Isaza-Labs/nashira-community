@@ -82,3 +82,17 @@ export async function setUserPermissions(
 	});
 	return rows.map(toItem);
 }
+
+// One target's restrictions, read from its side: every user restricted on, say,
+// `integration:netbox`. Writes still go through setUserPermissions, so there is one
+// write path and one audit shape.
+export interface TargetPermission extends PermissionItem {
+	userId: string;
+}
+
+export async function getTargetPermissions(key: string): Promise<TargetPermission[]> {
+	const rows = await api<(PermItemShape & { user_id: string })[]>(
+		`/permissions/targets?key=${encodeURIComponent(key)}`
+	);
+	return rows.map((r) => ({ ...toItem(r), userId: r.user_id }));
+}
