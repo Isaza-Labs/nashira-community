@@ -76,11 +76,13 @@ public static class ToolManifests
     }
 
     // Checked before anything parses or copies the text: sizes, well-formed UTF-16, and a name with no
-    // control characters (a newline in a name could otherwise pass for two names in any listing).
+    // control or format characters (a newline in a name could otherwise pass for two names in any listing).
     private static bool Inspectable(string name, string? description, string inputSchemaJson)
     {
         if (name.Length is 0 or > MaxNameChars || (description?.Length ?? 0) > MaxDescriptionChars) return false;
-        if (name.Any(char.IsControl)) return false;
+        // Format characters too (bidi overrides, zero-width): a name shown on an approval card must read as what it is,
+        // and a destructive tool's confirmation text (its name) must be typeable.
+        if (name.Any(c => char.IsControl(c) || char.GetUnicodeCategory(c) == System.Globalization.UnicodeCategory.Format)) return false;
         if (!WellFormed(name) || (description is not null && !WellFormed(description)) || !WellFormed(inputSchemaJson)) return false;
         return Encoding.UTF8.GetByteCount(inputSchemaJson) <= CanonicalJson.DefaultMaxBytes;
     }

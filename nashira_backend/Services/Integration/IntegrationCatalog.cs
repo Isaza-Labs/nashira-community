@@ -356,6 +356,10 @@ public sealed class IntegrationCatalog : IIntegrationCatalog
             spec.AllowPrivateNetwork = true;
             // Reset to the default, not chosen: the spec now inherits the integration's policy.
             spec.AllowPrivateNetworkExplicit = false;
+            // A revived or reclaimed spec must not keep the previous owner's ownership: it now belongs to whoever
+            // attaches it here, under the integration's audience.
+            spec.OwnerUserId = _user.IsAuthenticated ? _user.UserId : null;
+            spec.Visibility = Data.Models.ConnectionVisibility.Shared;
         }
 
         return spec;

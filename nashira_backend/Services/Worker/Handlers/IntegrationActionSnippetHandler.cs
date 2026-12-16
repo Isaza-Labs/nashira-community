@@ -237,7 +237,8 @@ public sealed class IntegrationActionSnippetHandler : ISnippetHandler
         {
             // A broken grant is a credentials problem, and saying so beats letting
             // the upstream answer 401 to an anonymous request.
-            return SnippetResult.Fail($"authentication failed: {ex.Message}", "auth_failed", retryable: true);
+            // Fixed text: the exception can carry the token endpoint's host or its answer.
+            return SnippetResult.Fail($"authentication failed: {Net.TransportFailure.Describe(ex)}", "auth_failed", retryable: true);
         }
 
         using var cts = RequestBudget.Start(ct, TimeSpan.FromSeconds(Math.Clamp(request.TimeoutSeconds, 1, (int)MaxTimeout.TotalSeconds)));
@@ -312,7 +313,7 @@ public sealed class IntegrationActionSnippetHandler : ISnippetHandler
         }
         catch (HttpRequestException ex)
         {
-            return SnippetResult.Fail($"http error: {ex.Message}", "http_error", retryable: true);
+            return SnippetResult.Fail($"http error: {Net.TransportFailure.Describe(ex)}", "http_error", retryable: true);
         }
         catch (IOException)
         {

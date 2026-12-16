@@ -59,7 +59,11 @@ public class HybridIntegrationsSetupTests
         await using var db = new AppDbContext(new DbContextOptionsBuilder<AppDbContext>()
             .UseInMemoryDatabase($"setup-{Guid.NewGuid()}").AddInterceptors(interceptor).Options);
 
-        db.McpServers.Add(new McpServer { McpServerId = Guid.NewGuid(), Name = "m", Url = "https://m.test", CreatedBy = Guid.NewGuid(), IsActive = true });
+        db.McpServers.Add(new McpServer
+        {
+            McpServerId = Guid.NewGuid(), Name = "m", Url = "https://m.test", CreatedBy = Guid.NewGuid(), IsActive = true,
+            Origin = ConnectionOrigin.Hub,
+        });
         await db.SaveChangesAsync();
 
         Assert.Equal(expected, (await db.McpServers.AsNoTracking().SingleAsync()).Visibility);

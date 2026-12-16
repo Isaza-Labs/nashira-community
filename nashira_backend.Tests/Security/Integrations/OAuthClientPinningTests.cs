@@ -174,7 +174,7 @@ public class OAuthClientPinningTests
             var body = path.Contains("oauth-protected-resource")
                 ? """{"authorization_servers":["https://as.example.test"]}"""
                 : path.Contains("oauth-authorization-server") || path.Contains("openid-configuration")
-                    ? """{"authorization_endpoint":"https://as.example.test/authorize","token_endpoint":"https://as.example.test/token","registration_endpoint":"https://as.example.test/register"}"""
+                    ? """{"issuer":"https://as.example.test","authorization_endpoint":"https://as.example.test/authorize","token_endpoint":"https://as.example.test/token","registration_endpoint":"https://as.example.test/register"}"""
                     : path.EndsWith("/register")
                         ? """{"client_id":"registered"}"""
                         : """{"access_token":"at","token_type":"Bearer","expires_in":3600}""";

@@ -372,12 +372,16 @@ public sealed class ToolCallGate : IToolCallGate
         var toolEnabled = entry is not null && await ToolEnabledAsync(c, call.ToolName, ct);
 
         var userId = _user.IsAuthenticated ? _user.UserId : (Guid?)null;
+        // Personal grants count only for a caller acting as themselves: a run that executes content another
+        // user wrote (ICurrentUser.ActsForOthers) gets the connection's shared grants and nothing personal.
+        var personalId = ConnectionAccess.OwnerIdentity(_user);
         var grants = entry is null || userId is null ? [] : await _db.ToolGrants.AsNoTracking()
             .Where(g => g.ConnectionKind == c.Kind && g.ConnectionId == c.Id && g.ToolName == call.ToolName && g.RevokedAt == null
                         && (g.PrincipalUserId == userId || g.PrincipalUserId == null))
             .ToListAsync(ct);
         var sharedOk = fresh?.Visibility == ConnectionVisibility.Shared;
-        var usable = grants.Where(g => g.PrincipalUserId == userId || (g.PrincipalUserId is null && sharedOk)).ToList();
+        var usable = grants.Where(g => (personalId is not null && g.PrincipalUserId == personalId)
+                                       || (g.PrincipalUserId is null && sharedOk)).ToList();
 
         var resourceDenied = roleAllowed && canUse && await _resources.DenyReasonAsync(call.GateTool, call.GateArgs, ct) is not null;
 
@@ -469,6 +473,12 @@ public sealed class ToolCallGate : IToolCallGate
     {
         _logger.LogInformation("tool.gate.refused surface={Surface} connection={Connection} tool={Tool} code={Code}",
             surface, call.Connection.Id, call.ToolName, code);
+        // A connection that is missing for the caller (someone else's owner-only one, or one gone) leaves no trail row,
+        // whatever the refusal (not found, a role the tool is denied to, arguments that cannot be read): the caller can read
+        // the trail filtered by their own id, and a row naming the connection would tell them it exists, which a name
+        // that names nothing never does. The log line above keeps it for operators.
+        if (code == ToolCallRefusal.NotFound || await IsHiddenAsync(call, ct))
+            return new GateResult(false, code, tier, toolSha, argsSha);
         try
         {
             await _audit.LogRequiredAsync(HybridAuditEvents.Tool.EntityType, call.Connection.Id, HybridAuditEvents.Tool.Call,
@@ -587,9 +597,17 @@ public sealed class ToolCallGate : IToolCallGate
                 await _approvals.AuditMismatchAsync(id, CallApprovalService.WhyNot(row, binding, _approvals.Now), binding, ct);
         }
 
+        // The approver must see the whole call: arguments too large to show in full are refused, never cut.
+        if (!ArgsPreview.TryForApproval(canonical, out var preview))
+        {
+            var refused = await RefuseAsync(call, ToolCallSurface.Chat, ToolCallRefusal.ApprovalPreviewTooLarge,
+                evaluated.Tier, evaluated.ToolSha256, evaluated.ArgsSha256, ct);
+            return ApprovalOutcome.Refused(refused.RefusalCode!);
+        }
+
         try
         {
-            var ticket = await _approvals.MintAsync(binding, c.Name, HintTier(evaluated.HintsJson), ArgsPreview.For(canonical), ApprovalTtl.Chat, ct);
+            var ticket = await _approvals.MintAsync(binding, c.Name, HintTier(evaluated.HintsJson), preview, ApprovalTtl.Chat, ct);
             return ApprovalOutcome.Requested(ticket);
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
@@ -620,7 +638,9 @@ public sealed class ToolCallGate : IToolCallGate
     /// A stable reference to every credential source the call would use (never the material itself):
     /// the connection's auth type, a hash of its stored auth material, the linked credential's id,
     /// state, last change and a hash of its encrypted fields, and for a catalogued operation the linked
-    /// spec's own auth type and material. Rotating, replacing or removing any of them changes it, which
+    /// spec's own auth type and material. It also covers where the call goes and how: the connection's URL or base
+    /// URL, its transport, its static headers (hashed), its TLS and private-network settings, and the spec's own base
+    /// URL. Rotating, replacing or removing any of them, or pointing the connection somewhere else, changes it, which
     /// voids an approval given under the old one. Null when the connection is not live or not one the caller
     /// may see (decided in the queries that read the material).
     /// </summary>
@@ -632,18 +652,26 @@ public sealed class ToolCallGate : IToolCallGate
         if (c.Kind == ConnectionKind.Mcp)
         {
             var s = await _db.McpServers.AsNoTracking().Where(x => x.McpServerId == c.Id && x.IsActive).VisibleTo(_user)
-                .Select(x => new { x.AuthType, x.AuthCredentialId, x.AuthConfigEncrypted }).FirstOrDefaultAsync(ct);
+                .Select(x => new { x.AuthType, x.AuthCredentialId, x.AuthConfigEncrypted, x.Url, x.Transport, x.HeadersJson, x.TlsSkipVerify, x.AllowPrivateNetwork })
+                .FirstOrDefaultAsync(ct);
             if (s is null) return null;
             parts.Add(s.AuthType);
             parts.Add(Hash(s.AuthConfigEncrypted));
+            // The destination: an approval given for one server never runs against another.
+            parts.AddRange(["dest", Hash(s.Url), s.Transport, Hash(s.HeadersJson), s.TlsSkipVerify ? "tls-skip" : "tls-verify",
+                s.AllowPrivateNetwork ? "private-ok" : "public-only"]);
             credentialId = s.AuthCredentialId;
         }
         else
         {
             var i = await _db.Integrations.AsNoTracking().Where(x => x.IntegrationId == c.Id && x.IsActive).VisibleTo(_user)
-                .Select(x => new { x.AuthCredentialId, x.AuthConfig }).FirstOrDefaultAsync(ct);
+                .Select(x => new { x.AuthCredentialId, x.AuthConfig, x.BaseUrl, x.HeadersJson, x.VerifySsl, x.AllowPrivateNetwork })
+                .FirstOrDefaultAsync(ct);
             if (i is null) return null;
             parts.Add(Hash(i.AuthConfig));
+            // The destination: an approval given for one base URL never runs against another.
+            parts.AddRange(["dest", Hash(i.BaseUrl), Hash(i.HeadersJson), i.VerifySsl ? "tls-verify" : "tls-skip",
+                i.AllowPrivateNetwork ? "private-ok" : "public-only"]);
             credentialId = i.AuthCredentialId;
             if (call.ToolName.StartsWith("operation:", StringComparison.Ordinal))
             {
@@ -657,10 +685,12 @@ public sealed class ToolCallGate : IToolCallGate
                 var connectionId = c.Id;
                 var spec = await _db.AiApiSpecs.AsNoTracking().Where(x => x.Api == op.Api && x.IsActive && x.IntegrationId == connectionId)
                     .VisibleTo(_db.Integrations, _user)
-                    .Select(x => new { x.AuthType, x.AuthConfig }).FirstOrDefaultAsync(ct);
+                    .Select(x => new { x.AuthType, x.AuthConfig, x.BaseUrl, x.VerifySsl, x.AllowPrivateNetwork }).FirstOrDefaultAsync(ct);
                 if (spec is null) return null;
                 parts.Add(spec.AuthType);
                 parts.Add(Hash(spec.AuthConfig));
+                parts.AddRange(["spec-dest", Hash(spec.BaseUrl), spec.VerifySsl ? "tls-verify" : "tls-skip",
+                    spec.AllowPrivateNetwork ? "private-ok" : "public-only"]);
             }
         }
         parts.Add(credentialId?.ToString("N"));

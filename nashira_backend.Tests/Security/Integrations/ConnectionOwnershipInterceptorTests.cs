@@ -32,11 +32,13 @@ public class ConnectionOwnershipInterceptorTests
     private static McpServer Server(Guid? createdBy) => new()
     {
         McpServerId = Guid.NewGuid(), Name = $"m-{Guid.NewGuid():N}", Url = "https://m.test", CreatedBy = createdBy, IsActive = true,
+        Origin = ConnectionOrigin.Hub,
     };
 
     private static Integration Integ(Guid? createdBy) => new()
     {
         IntegrationId = Guid.NewGuid(), Name = $"i-{Guid.NewGuid():N}", Slug = $"i-{Guid.NewGuid():N}", Type = "rest", CreatedBy = createdBy, IsActive = true,
+        Origin = ConnectionOrigin.Hub,
     };
 
     private static AiApiSpec Spec(Guid? createdBy) => new()
@@ -76,7 +78,23 @@ public class ConnectionOwnershipInterceptorTests
     public async Task Hub_on_a_default_row_with_an_owner_becomes_owner_only(string kind)
     {
         var saved = await SaveAndReload(hub: true, Make(kind, Creator));
-        Assert.Equal((Creator, ConnectionVisibility.OwnerOnly), (saved.OwnerUserId!.Value, saved.Visibility));
+        // A hub connection gets the owner-only default; a spec does not (nothing reads a spec's visibility).
+        var expected = kind == "ai_api_spec" ? ConnectionVisibility.Shared : ConnectionVisibility.OwnerOnly;
+        Assert.Equal((Creator, expected), (saved.OwnerUserId!.Value, saved.Visibility));
+    }
+
+    [Theory]
+    [InlineData("mcp_server")]
+    [InlineData("integration")]
+    public async Task Hub_on_a_default_legacy_row_stays_shared(string kind)
+    {
+        // Visibility is enforced for hub rows only: an owner_only label on a legacy row would claim "only me" while everyone
+        // sees it, and hide it from everyone at once if its origin ever became hub.
+        IOwnedConnection row = kind == "mcp_server"
+            ? new McpServer { McpServerId = Guid.NewGuid(), Name = $"m-{Guid.NewGuid():N}", Url = "https://m.test", CreatedBy = Creator, IsActive = true }
+            : new Integration { IntegrationId = Guid.NewGuid(), Name = $"i-{Guid.NewGuid():N}", Slug = $"i-{Guid.NewGuid():N}", Type = "rest", CreatedBy = Creator, IsActive = true };
+        var saved = await SaveAndReload(hub: true, row);
+        Assert.Equal((Creator, ConnectionVisibility.Shared), (saved.OwnerUserId!.Value, saved.Visibility));
     }
 
     [Theory]

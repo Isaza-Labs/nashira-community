@@ -199,6 +199,14 @@ public class SpecLoadVisibilityTests
         Assert.True(world.Db.Fired);
         if (!change)
         {
+            // The spec is bound to a hub connection: the legacy, name-approved update_spec tool may reach it (it was
+            // loaded) but must not change it (that would move approved calls elsewhere). Other tools answer with it.
+            if (tool == "update")
+            {
+                Assert.Contains("hub connection", answer.GetProperty("error").GetString());
+                await Unchanged(world);
+                return;
+            }
             Assert.Equal(SpecId, answer.GetProperty("ai_api_spec_id").GetGuid());
             return;
         }

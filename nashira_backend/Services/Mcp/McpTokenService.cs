@@ -47,8 +47,11 @@ public sealed class McpTokenService : IMcpTokenService
     internal TimeSpan RequestTimeout { get; init; } = TimeSpan.FromSeconds(15);
 
     // One grant in flight per server; a burst of tool calls on an expired token
-    // would otherwise fire N identical grants.
-    private readonly SemaphoreSlim _gate = new(1, 1);
+    // would otherwise fire N identical grants. Per server, not global: one slow token
+    // endpoint must not hold every other server's calls until their deadlines pass.
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<Guid, SemaphoreSlim> _gates = new();
+
+    private SemaphoreSlim GateFor(Guid serverId) => _gates.GetOrAdd(serverId, static _ => new SemaphoreSlim(1, 1));
 
     private readonly IServiceScopeFactory _scopes;
     private readonly ISecretProtector _protector;
@@ -77,7 +80,8 @@ public sealed class McpTokenService : IMcpTokenService
         var auth = McpAuthConfigCodec.Decrypt(server.AuthConfigEncrypted, _protector);
         if (IsUsable(auth, server.AuthType)) return auth.AccessToken;
 
-        await _gate.WaitAsync(ct);
+        var gate = GateFor(server.McpServerId);
+        await gate.WaitAsync(ct);
         try
         {
             // Re-read: another caller may have refreshed and persisted while we waited. Only while the server
@@ -114,7 +118,7 @@ public sealed class McpTokenService : IMcpTokenService
         }
         finally
         {
-            _gate.Release();
+            gate.Release();
         }
     }
 

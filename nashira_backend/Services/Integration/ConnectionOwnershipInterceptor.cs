@@ -83,7 +83,12 @@ public sealed class ConnectionOwnershipInterceptor : SaveChangesInterceptor
 
             row.OwnerUserId ??= row.CreatedBy;
 
-            if (_hub && !row.VisibilityIsExplicit && row.OwnerUserId is not null)
+            // Only a hub connection gets the owner-only default: visibility is enforced for hub rows alone, so an owner_only
+            // label on a legacy row (or on a spec, whose visibility nothing reads) would claim "only me" while everyone
+            // sees it, and would suddenly hide it from everyone if its origin were ever changed to hub.
+            var isHub = entry.Entity is McpServer hm ? hm.Origin == ConnectionOrigin.Hub
+                : entry.Entity is Data.Models.Integration hi && hi.Origin == ConnectionOrigin.Hub;
+            if (_hub && isHub && !row.VisibilityIsExplicit && row.OwnerUserId is not null)
                 row.Visibility = ConnectionVisibility.OwnerOnly;
 
             if (!ConnectionVisibility.All.Contains(row.Visibility, StringComparer.Ordinal))

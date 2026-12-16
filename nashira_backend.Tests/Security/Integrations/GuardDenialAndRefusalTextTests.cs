@@ -523,7 +523,7 @@ public class GuardDenialAndRefusalTextTests
                 return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
                 {
                     Content = new StringContent("""
-                        {"authorization_endpoint":"https://as.example.test/authorize","token_endpoint":"https://as.example.test/token",
+                        {"issuer":"https://mcp.example.test:8443","authorization_endpoint":"https://as.example.test/authorize","token_endpoint":"https://as.example.test/token",
                          "registration_endpoint":"https://reg.example.test/register"}
                         """, Encoding.UTF8, "application/json"),
                 });

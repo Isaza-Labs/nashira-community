@@ -13,17 +13,19 @@ public static class ConnectionVisibilityFilters
     public static IQueryable<McpServer> VisibleTo(this IQueryable<McpServer> q, ICurrentUser user)
     {
         var signedIn = user.IsAuthenticated;
-        var userId = signedIn ? user.UserId : Guid.Empty;
+        var owns = ConnectionAccess.OwnerIdentity(user) is not null;
+        var userId = ConnectionAccess.OwnerIdentity(user) ?? Guid.Empty;
         return q.Where(s => s.Origin != ConnectionOrigin.Hub
-                            || (signedIn && (s.Visibility == ConnectionVisibility.Shared || s.OwnerUserId == userId)));
+                            || (signedIn && (s.Visibility == ConnectionVisibility.Shared || (owns && s.OwnerUserId == userId))));
     }
 
     public static IQueryable<IntegrationEntity> VisibleTo(this IQueryable<IntegrationEntity> q, ICurrentUser user)
     {
         var signedIn = user.IsAuthenticated;
-        var userId = signedIn ? user.UserId : Guid.Empty;
+        var owns = ConnectionAccess.OwnerIdentity(user) is not null;
+        var userId = ConnectionAccess.OwnerIdentity(user) ?? Guid.Empty;
         return q.Where(i => i.Origin != ConnectionOrigin.Hub
-                            || (signedIn && (i.Visibility == ConnectionVisibility.Shared || i.OwnerUserId == userId)));
+                            || (signedIn && (i.Visibility == ConnectionVisibility.Shared || (owns && i.OwnerUserId == userId))));
     }
 
     /// <summary>
@@ -77,9 +79,10 @@ public static class ConnectionVisibilityFilters
     private static IQueryable<IntegrationEntity> HiddenOnes(IQueryable<IntegrationEntity> q, ICurrentUser user)
     {
         var signedIn = user.IsAuthenticated;
-        var userId = signedIn ? user.UserId : Guid.Empty;
+        var owns = ConnectionAccess.OwnerIdentity(user) is not null;
+        var userId = ConnectionAccess.OwnerIdentity(user) ?? Guid.Empty;
         return q.Where(i => i.Origin == ConnectionOrigin.Hub
-                            && !(signedIn && (i.Visibility == ConnectionVisibility.Shared || i.OwnerUserId == userId)));
+                            && !(signedIn && (i.Visibility == ConnectionVisibility.Shared || (owns && i.OwnerUserId == userId))));
     }
 
     public static bool HiddenFrom(this McpServer s, ICurrentUser user) =>
@@ -112,6 +115,15 @@ public static class ConnectionVisibilityFilters
         var heads = await Microsoft.EntityFrameworkCore.EntityFrameworkQueryableExtensions.ToListAsync(
             db.McpServers.Where(s => s.IsActive && s.Name == name).Select(ServerHeadColumns), ct);
         var visible = heads.Where(h => user is null ? h.Origin != ConnectionOrigin.Hub : !Hidden(h.Ownership, user)).ToList();
+        // Names are unique per audience, so a shared server created later may take the name of the caller's own private
+        // one. The caller's own server wins over shared ones: otherwise anyone who may create a shared server could make
+        // the owner's chats and workflows stop resolving theirs.
+        if (visible.Count > 1 && user is not null && ConnectionAccess.OwnerIdentity(user) is { } me)
+        {
+            var own = visible.Where(h => h.Origin == ConnectionOrigin.Hub && h.Visibility == ConnectionVisibility.OwnerOnly
+                                         && h.OwnerUserId == me).ToList();
+            if (own.Count == 1) visible = own;
+        }
         if (visible.Count > 1) return new McpLookup(null, Ambiguous: true);
         if (visible.Count == 1)
         {
@@ -216,7 +228,8 @@ public static class ConnectionVisibilityFilters
 
     private static bool Hidden(Ownership o, ICurrentUser user) =>
         o.Origin == ConnectionOrigin.Hub
-        && !(user.IsAuthenticated && (o.Visibility == ConnectionVisibility.Shared || o.OwnerUserId == user.UserId));
+        && !(user.IsAuthenticated && (o.Visibility == ConnectionVisibility.Shared
+                                      || (ConnectionAccess.OwnerIdentity(user) is { } me && o.OwnerUserId == me)));
 
     /// <summary>
     /// Whether this integration id names someone else's owner-only hub integration (active or not). A row

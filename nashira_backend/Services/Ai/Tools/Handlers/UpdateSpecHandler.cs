@@ -1,3 +1,4 @@
+using nashira_backend.Data.Models;
 using System.Text.Json;
 using nashira_backend.Services.Ai.Enforcement;
 using Microsoft.EntityFrameworkCore;
@@ -54,6 +55,13 @@ public sealed class UpdateSpecHandler : IToolHandler
     {
         var row = await ResolveAsync(args, ct);
         if (row is null) return Err("api spec not found (pass a valid spec_id or api)");
+
+        // A spec bound to a hub connection is part of what that connection's grants and exact-call approvals were
+        // given for (its operations, base URL and auth). This legacy tool is approved by name only, so it must not
+        // change such a spec: that would move approved calls to another host or change what they run.
+        if (row.IntegrationId is { } boundTo
+            && await _db.Integrations.AsNoTracking().AnyAsync(i => i.IntegrationId == boundTo && i.Origin == ConnectionOrigin.Hub, ct))
+            return Err("this spec belongs to a hub connection; change it from the connection's settings, not from chat");
 
         if (Str(args, "content") is { } content)
         {

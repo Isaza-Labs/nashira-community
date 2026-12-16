@@ -102,7 +102,10 @@ test('the card shows the exact call and approving sends only its approval id', a
 	await expect(card.getByTestId('approval-tool')).toHaveText('create_vm');
 	await expect(card.getByTestId('approval-tier')).toHaveText('Nashira: write');
 	await expect(card.getByTestId('approval-hint')).toHaveText('the server says read');
-	await expect(card.getByTestId('approval-args')).toHaveText('{"name":"vm-1","password":"[redacted]"}');
+	await expect(card.getByTestId('approval-args')).toHaveText(
+		JSON.stringify({ name: 'vm-1', password: '[redacted]' }, null, 2)
+	);
+	await expect(card.getByTestId('approval-hidden')).toContainText('1 value is hidden');
 	await expect(card.getByTestId('approval-expiry')).toContainText('Expires in');
 	await expect(card.getByText(/for this chat/i)).toHaveCount(0);
 	await expect(page.getByRole('button', { name: 'Approve', exact: true })).toHaveCount(0);

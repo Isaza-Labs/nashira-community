@@ -193,7 +193,7 @@ public sealed class WorkflowBundleService : IWorkflowBundleService
             // catalogue would bloat the file and describe systems the recipient has no
             // business knowing the shape of.
             var actions = await _db.IntegrationActions.AsNoTracking()
-                .Where(a => a.IntegrationId == integration.IntegrationId && a.Enabled)
+                .Where(a => a.IntegrationId == integration.IntegrationId && a.Enabled && a.IsActive)
                 .Select(a => new BundleAction
                 {
                     Id = a.IntegrationActionId,
@@ -209,7 +209,8 @@ public sealed class WorkflowBundleService : IWorkflowBundleService
                 Slug = integration.Slug,
                 Name = integration.Name,
                 Type = integration.Type,
-                BaseUrl = integration.BaseUrl,
+                // Credentials do not travel, including ones written into the URL (https://user:pass@host).
+                BaseUrl = WithoutUserInfo(integration.BaseUrl),
                 Actions = actions,
                 // AuthConfig / HeadersJson / AuthCredentialId are deliberately absent.
                 // Credentials do not travel.
@@ -1229,4 +1230,11 @@ public sealed class WorkflowBundleService : IWorkflowBundleService
         element is { ValueKind: not JsonValueKind.Null and not JsonValueKind.Undefined }
             ? element.Value.GetRawText()
             : null;
+
+    // A base URL without user information: the rest of it (scheme, host, port, path) is kept as written.
+    internal static string WithoutUserInfo(string url)
+    {
+        if (!Uri.TryCreate(url, UriKind.Absolute, out var u) || u.UserInfo.Length == 0) return url;
+        return new UriBuilder(u) { UserName = string.Empty, Password = string.Empty }.Uri.ToString();
+    }
 }

@@ -29,6 +29,8 @@ public class SR03_AllowInternalUrlsProductionTests
     [InlineData("Production", "true")]
     [InlineData("production", "True")]
     [InlineData("PRODUCTION", "true")]
+    [InlineData("Staging", "true")]
+    [InlineData("production-eu", "true")]
     public void SR03_production_with_allow_internal_urls_refuses_to_boot(string environment, string value)
     {
         var error = Assert.Throws<InvalidOperationException>(
@@ -42,7 +44,8 @@ public class SR03_AllowInternalUrlsProductionTests
     [InlineData("Production", null)]
     [InlineData("Production", "false")]
     [InlineData("Development", "true")]
-    [InlineData("Staging", "true")] // allowed; refusing it is an open product decision
+    [InlineData("Staging", "false")]
+    [InlineData("Testing", "true")]
     public void SR03_other_combinations_boot(string environment, string? value)
         => EgressStartupCheck.ValidateForBoot(Config(value), environment);
 

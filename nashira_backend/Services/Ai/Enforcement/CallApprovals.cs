@@ -410,19 +410,46 @@ public sealed class CallApprovalService
 /// arguments (sorted keys, canonical numbers), keeps numbers as numbers, replaces the values of
 /// secret-looking keys, credential-shaped strings and keys that themselves look like credentials,
 /// strips control, bidi and zero-width characters from what remains (so a value cannot dress itself
-/// up as something else on the card), and is cut to a fixed length.
+/// up as something else on the card). An approval is only ever asked for with the whole preview
+/// (<see cref="TryForApproval"/>): arguments too large to show in full are not approvable. Other uses
+/// (progress events, telemetry) get it cut to a fixed length, on a character boundary.
+/// <para>
+/// Keys are judged by their whole words (camelCase and separators split them), not by substrings, so
+/// author, keywords, bypass or private_repo are shown, while password, userPw, api_key or x-api-key are
+/// not. Every value hidden is replaced by <see cref="Redacted"/>, which the approval card counts and
+/// warns about: what is hidden still runs, so the approver is told that something is hidden.
+/// </para>
 /// </summary>
 public static class ArgsPreview
 {
-    public const int MaxChars = 2000;
+    /// <summary>The longest preview an approval may be asked for; longer arguments are refused, never cut.</summary>
+    public const int MaxChars = 16_000;
+
+    /// <summary>The length a preview is cut to where it is only informational (progress events).</summary>
+    public const int MaxInformationalChars = 2000;
+
     public const string Redacted = "[redacted]";
 
-    private static readonly string[] SecretKeyParts =
-        ["pass", "pwd", "secret", "token", "apikey", "api_key", "auth", "cookie", "credential", "private", "session", "bearer", "key",
-         "dsn", "connectionstring", "connection_string", "conn_str", "connstr"];
+    // Whole words of a key that make its value secret.
+    private static readonly HashSet<string> SecretKeyWords = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "pass", "password", "passwd", "passphrase", "pwd", "pw", "pin", "otp", "mfa", "secret", "secrets", "token", "tokens",
+        "apikey", "cookie", "cookies", "credential", "credentials", "bearer", "authorization", "dsn", "connstr",
+    };
 
-    // Short names that are a secret only as a whole word of the key (pw, pin), not inside another word.
-    private static readonly HashSet<string> SecretKeyWords = new(StringComparer.OrdinalIgnoreCase) { "pw", "pin", "otp", "mfa" };
+    // A word that is secret only after one of these (api key, private key, client secret, session id, connection string).
+    private static readonly Dictionary<string, string[]> SecretPairs = new(StringComparer.OrdinalIgnoreCase)
+    {
+        ["key"] = ["api", "access", "private", "secret", "signing", "encryption", "ssh", "session", "master", "shared", "account"],
+        ["id"] = ["session"],
+        ["string"] = ["connection", "conn"],
+    };
+
+    // Whole keys (separators removed) that are secret on their own.
+    private static readonly HashSet<string> SecretWholeKeys = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "key", "connectionstring", "connstr", "sessionid", "privatekey", "accesskey", "secretkey",
+    };
 
     // A value that talks about a secret ("the password is ...") is hidden whole.
     private static readonly System.Text.RegularExpressions.Regex SecretWords = new(
@@ -452,20 +479,56 @@ public static class ArgsPreview
 
     private static bool SecretKey(string key) => Either(key, k =>
     {
-        if (SecretKeyParts.Any(p => k.Contains(p, StringComparison.OrdinalIgnoreCase))) return true;
-        // camelCase and separators split the key into words: userPw, pw, db-pin.
-        return WordSeparators.Split(CamelBoundary.Replace(k, "$1 $2")).Any(SecretKeyWords.Contains);
+        if (SecretRedaction.SensitiveName(k)) return true;
+        // camelCase and separators split the key into words: userPw, pw, db-pin, x-api-key. Trailing digits are not
+        // part of the word (password1, token2).
+        var words = WordSeparators.Split(CamelBoundary.Replace(k, "$1 $2"))
+            .Where(w => w.Length > 0)
+            .Select(w => w.TrimEnd('0', '1', '2', '3', '4', '5', '6', '7', '8', '9'))
+            .Where(w => w.Length > 0)
+            .ToList();
+        if (words.Count == 0) return false;
+        if (SecretWholeKeys.Contains(string.Concat(words))) return true;
+        for (var i = 0; i < words.Count; i++)
+        {
+            if (SecretKeyWords.Contains(words[i])) return true;
+            if (i > 0 && SecretPairs.TryGetValue(words[i], out var before)
+                && before.Contains(words[i - 1], StringComparer.OrdinalIgnoreCase)) return true;
+        }
+        return false;
     });
 
     // The screening's own predicate (credential shapes and high entropy), so a value refused as a secret is never
-    // shown either; and a value that talks about a secret.
+    // shown either; and a value that talks about a secret ("the password is ..."). Hidden values are counted on the
+    // card, so hiding one never hides that something was hidden.
     private static bool SecretValue(string s) => Either(s, v => ArgScreening.SensitiveValue(v) || SecretWords.IsMatch(v));
 
     // A key that is itself a secret (the same predicate), or a sentence about one.
     private static bool SecretName(string name) =>
         Either(name, n => ArgScreening.SensitiveValue(n) || (SecretWords.IsMatch(n) && n.Any(char.IsWhiteSpace)));
 
+    /// <summary>
+    /// The preview an approval is asked for: the whole of it, or false when it would exceed <see cref="MaxChars"/>.
+    /// A call whose arguments cannot be shown in full is not approvable (what the approver does not see must not run).
+    /// </summary>
+    public static bool TryForApproval(JsonElement args, out string preview)
+    {
+        preview = Render(args);
+        return preview.Length <= MaxChars;
+    }
+
+    /// <summary>The preview cut to <see cref="MaxInformationalChars"/> (on a character boundary), for informational uses.</summary>
     public static string For(JsonElement args)
+    {
+        var text = Render(args);
+        if (text.Length <= MaxInformationalChars) return text;
+        var cut = MaxInformationalChars;
+        // Never split a surrogate pair: half of one is not valid UTF-8 and would not store or display.
+        if (char.IsHighSurrogate(text[cut - 1])) cut--;
+        return text[..cut] + "…";
+    }
+
+    private static string Render(JsonElement args)
     {
         JsonElement source = args;
         try
@@ -480,8 +543,7 @@ public static class ArgsPreview
         using var buffer = new MemoryStream();
         using (var writer = new Utf8JsonWriter(buffer))
             Write(writer, source, null);
-        var text = Encoding.UTF8.GetString(buffer.ToArray());
-        return text.Length <= MaxChars ? text : text[..MaxChars] + "…";
+        return Encoding.UTF8.GetString(buffer.ToArray());
     }
 
     private static void Write(Utf8JsonWriter w, JsonElement e, string? key)

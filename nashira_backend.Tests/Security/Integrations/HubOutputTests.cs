@@ -227,7 +227,7 @@ public class HubOutputTests
         var log = new Captured();
         var service = new McpServerService(db, transport, log);
 
-        var result = await service.CallAsync(server.McpServerId, "list_vms", JsonSerializer.SerializeToElement(new { }), default);
+        var result = await CallAsync(service, server);
 
         Assert.True(result.IsError);
         var stored = await db.McpServers.AsNoTracking().SingleAsync(s => s.McpServerId == server.McpServerId);
@@ -261,7 +261,7 @@ public class HubOutputTests
         var log = new Captured();
         var service = new McpServerService(db, transport, log);
 
-        var result = await service.CallAsync(server.McpServerId, "list_vms", JsonSerializer.SerializeToElement(new { }), default);
+        var result = await CallAsync(service, server);
 
         Assert.True(result.IsError);
         var stored = await db.McpServers.AsNoTracking().SingleAsync(s => s.McpServerId == server.McpServerId);
@@ -300,7 +300,7 @@ public class HubOutputTests
         var log = new Captured();
         var service = new McpServerService(db, transport, log);
 
-        await service.CallAsync(server.McpServerId, "list_vms", JsonSerializer.SerializeToElement(new { }), default);
+        await CallAsync(service, server);
 
         var stored = await db.McpServers.AsNoTracking().SingleAsync(s => s.McpServerId == server.McpServerId);
         Assert.Equal(nashira_backend.Data.Models.Integration.StatusDegraded, stored.Status);
@@ -313,5 +313,16 @@ public class HubOutputTests
             Assert.Contains("unauthorized", text);
             Assert.Contains("access_token", text);
         }
+    }
+
+    // A hub server is called only through the gated path (the ungated one refuses hub servers); a legacy server as before.
+    private static async Task<McpCallResult> CallAsync(McpServerService service, McpServer server)
+    {
+        var args = JsonSerializer.SerializeToElement(new { });
+        if (server.Origin != ConnectionOrigin.Hub)
+            return await service.CallAsync(server.McpServerId, "list_vms", args, default);
+        var caller = new EnforcementTestKit.User(server.OwnerUserId ?? Guid.NewGuid(), "admin");
+        return await service.CallGatedAsync(new McpCallScope(server.McpServerId, server.Name, caller), "list_vms", args, default)
+               ?? throw new InvalidOperationException("the hub server was not reachable through the gated path");
     }
 }

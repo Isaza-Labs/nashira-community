@@ -196,7 +196,8 @@ public sealed class NotificationDispatcher : INotificationDispatcher
             }
             catch (HttpRequestException ex)
             {
-                lastError = ex.Message;
+                // Fixed text: the message names the webhook's host:port, and the URL is the channel's secret.
+                lastError = Net.TransportFailure.Describe(ex);
             }
             catch (RedirectRefusedException)
             {

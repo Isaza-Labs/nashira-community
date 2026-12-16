@@ -82,6 +82,16 @@ public sealed class EntityRestoreService
         {
             await _db.SaveChangesAsync(ct);
         }
+        catch (DbUpdateException ex) when (ex.InnerException is Npgsql.PostgresException { SqlState: Npgsql.PostgresErrorCodes.CheckViolation })
+        {
+            // A check constraint, not a name: the row may not be live as it is (an owner-only hub connection with no
+            // owner, for one). Saying "rename the other record" here would send the operator after the wrong thing.
+            _db.Entry(row).State = EntityState.Unchanged;
+            row.IsActive = false;
+            throw new ConflictException(
+                "the record cannot be restored as it is: it breaks a rule a live record must meet "
+                + "(for example, an owner-only connection with no owner)");
+        }
         catch (DbUpdateException)
         {
             // Most types keep name/slug unique among ACTIVE rows only, so a live

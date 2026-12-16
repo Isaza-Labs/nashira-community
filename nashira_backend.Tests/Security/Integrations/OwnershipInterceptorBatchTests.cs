@@ -27,11 +27,13 @@ public class OwnershipInterceptorBatchTests
     private static McpServer Server(Guid? createdBy) => new()
     {
         McpServerId = Guid.NewGuid(), Name = $"m-{Guid.NewGuid():N}", Url = "https://m.test", CreatedBy = createdBy, IsActive = true,
+        Origin = ConnectionOrigin.Hub,
     };
 
     private static Integration Integ(Guid? createdBy) => new()
     {
         IntegrationId = Guid.NewGuid(), Name = $"i-{Guid.NewGuid():N}", Slug = $"i-{Guid.NewGuid():N}", Type = "rest", CreatedBy = createdBy, IsActive = true,
+        Origin = ConnectionOrigin.Hub,
     };
 
     private static AiApiSpec Spec(Guid? createdBy) => new()
@@ -145,7 +147,8 @@ public class OwnershipInterceptorBatchTests
         Assert.Equal(("renamed", ConnectionVisibility.Shared, (Guid?)null), (after.Name, after.Visibility, after.OwnerUserId));
         Assert.Equal(0, await read.Integrations.CountAsync());
         var spec = await read.AiApiSpecs.AsNoTracking().SingleAsync();
-        Assert.Equal(((Guid?)Creator, ConnectionVisibility.OwnerOnly), (spec.OwnerUserId, spec.Visibility));
+        // A spec keeps the shared default: the owner-only default is for hub connections only.
+        Assert.Equal(((Guid?)Creator, ConnectionVisibility.Shared), (spec.OwnerUserId, spec.Visibility));
     }
 
     [Theory]

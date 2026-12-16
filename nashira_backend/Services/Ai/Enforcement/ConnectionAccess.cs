@@ -24,8 +24,16 @@ public static class ConnectionAccess
     public static bool IsAdmin(ICurrentUser user) =>
         user.IsAuthenticated && user.Roles.Any(r => string.Equals(r, AdminRole, StringComparison.OrdinalIgnoreCase));
 
+    /// <summary>
+    /// The user id that may claim ownership of a connection (or a personal grant): the caller's own, or none when the
+    /// caller is not signed in or runs content another user wrote (<see cref="ICurrentUser.ActsForOthers"/>). A run
+    /// fired by someone's trigger but edited by someone else must not reach that person's owner-only connections.
+    /// </summary>
+    public static Guid? OwnerIdentity(ICurrentUser user) =>
+        user.IsAuthenticated && !user.ActsForOthers ? user.UserId : null;
+
     public static bool IsOwner(ConnectionRef c, ICurrentUser user) =>
-        user.IsAuthenticated && c.OwnerUserId is { } owner && owner == user.UserId;
+        OwnerIdentity(user) is { } me && c.OwnerUserId is { } owner && owner == me;
 
     /// <summary>False means "not found" to this user: nothing about the connection may be revealed.</summary>
     public static bool CanSee(ConnectionRef c, ICurrentUser user) =>

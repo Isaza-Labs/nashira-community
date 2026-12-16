@@ -39,6 +39,16 @@ public static class ArgScreening
             if (SensitiveValue(s))
                 return ArgVerdict.Refused("credential", "credential_value");
 
+        // A stored-secret reference (${secret:...}) is substituted by the executors before sending, without the
+        // credential's host scope being checked for hub calls. Refused here explicitly, rather than only because the
+        // key=value credential pattern happens to match "secret:": a model must never be able to have a stored
+        // credential sent to a hub connection through its arguments. Checked on the text as written and without the
+        // characters screening strips, so a zero-width character cannot split the marker past this check.
+        foreach (var s in strings)
+            if (s.Contains("${secret:", StringComparison.OrdinalIgnoreCase)
+                || ResultScreening.Strip(s).Contains("${secret:", StringComparison.OrdinalIgnoreCase))
+                return ArgVerdict.Refused("credential", "secret_reference");
+
         if (inputSchemaJson is not null)
         {
             JsonElement schema;
@@ -295,7 +305,10 @@ public static class ResultScreening
     public static JsonElement Sanitize(JsonElement e)
     {
         using var buffer = new MemoryStream();
-        using (var w = new Utf8JsonWriter(buffer)) Write(w, e, null);
+        // Relaxed escaping: non-ASCII text reaches the model as written, not as \uXXXX (up to six times longer, and cut by the
+        // fence cap much sooner). '<' is then literal too, which is what Fence escapes marker-like text in.
+        using (var w = new Utf8JsonWriter(buffer, new JsonWriterOptions { Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping }))
+            Write(w, e, null);
         using var doc = JsonDocument.Parse(buffer.ToArray());
         return doc.RootElement.Clone();
     }
@@ -330,6 +343,9 @@ public static class ResultScreening
                     w.WritePropertyName(name == p.Name || !name.Contains(Redacted, StringComparison.Ordinal) ? name : $"{Redacted}#{++hidden}");
                     // The value of a secret-named field (access_token, password, ...) is not shown, whatever it looks like.
                     if (SecretRedaction.SensitiveName(p.Name) && p.Value.ValueKind is not (JsonValueKind.Null or JsonValueKind.True or JsonValueKind.False))
+                        w.WriteStringValue(Redacted);
+                    // A key- or token-named field holding an opaque token (40 hex digits, a GUID...): a secret too.
+                    else if (p.Value.ValueKind == JsonValueKind.String && SecretRedaction.SecretByNameAndShape(p.Name, p.Value.GetString()!))
                         w.WriteStringValue(Redacted);
                     else
                         Write(w, p.Value, p.Name);
@@ -413,7 +429,38 @@ public static class SecretRedaction
         "token", "accesstoken", "refreshtoken", "idtoken", "authtoken", "sessiontoken", "bearertoken", "apitoken",
         "apikey", "xapikey", "authorization", "proxyauthorization", "cookie", "setcookie",
         "sessionid", "sessionkey", "credential", "credentials", "credentialvalue",
+        "privatetoken", "xauthtoken", "xaccesstoken", "jwt", "pat", "personalaccesstoken", "apisecret", "webhooksecret",
+        "signingkey", "signingsecret", "encryptionkey", "sshkey", "masterkey", "accountkey", "sharedaccesskey", "secrettoken",
     };
+
+    // A value under a name that ends in key or token (key, api_key, user_token) is not always a secret (an issue key such as
+    // PROJ-1, a sort key), so for those names only an opaque, token-shaped value is: 32 or more hex digits, a GUID, or a
+    // long unbroken run of token characters. This catches a NetBox API token ("key": 40 hex digits) and similar.
+    private static readonly Regex OpaqueToken = new(
+        @"^(?:[0-9a-fA-F]{32,}|[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}|[A-Za-z0-9+/=_~.\-]{32,})$",
+        RegexOptions.None, Limit);
+
+    /// <summary>A field whose name ends in key or token (or names a secret) and whose value is an opaque token.</summary>
+    public static bool SecretByNameAndShape(string name, string value)
+    {
+        var sb = new StringBuilder(name.Length);
+        foreach (var c in ResultScreening.Strip(name))
+            if (char.IsAsciiLetterOrDigit(c)) sb.Append(char.ToLowerInvariant(c));
+        var n = sb.ToString();
+        if (!(n.EndsWith("key", StringComparison.Ordinal) || n.EndsWith("token", StringComparison.Ordinal)
+              || n.Contains("secret", StringComparison.Ordinal))) return false;
+        // Pagination cursors (next_page_token, continuation_token) are opaque by design and are not secrets: the model needs them.
+        if (n.Contains("page", StringComparison.Ordinal) || n.Contains("cursor", StringComparison.Ordinal)
+            || n.Contains("continuation", StringComparison.Ordinal) || n.Contains("sync", StringComparison.Ordinal)) return false;
+        try
+        {
+            return OpaqueToken.IsMatch(ResultScreening.Strip(value).Trim());
+        }
+        catch (RegexMatchTimeoutException)
+        {
+            return true;
+        }
+    }
 
     // Unbroken runs of the characters a token is written in (base64, base64url, JWT), long enough to be one.
     private static readonly Regex Runs = new(@"[A-Za-z0-9+/=_~.\-]{32,}", RegexOptions.None, Limit);

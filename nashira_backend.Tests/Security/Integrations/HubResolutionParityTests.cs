@@ -558,8 +558,9 @@ public class HubResolutionParityTests
         }
         else Assert.Contains(tool == "mcp_call" ? "no MCP server named" : "not found", hidden.Stream);
         Assert.Equal(0, missing.Refusals);
-        // Only the record tells them apart: the gate wrote its refusal (when the call got that far).
-        if (nameApproved && (rawArguments is null || !rawArguments.Contains("\\ud800"))) Assert.Equal(1, hidden.Refusals);
+        // Not even the trail tells them apart: a refusal of a connection missing for the caller is logged, never recorded
+        // in the trail the caller can read.
+        Assert.Equal(0, hidden.Refusals);
     }
 
     // ── ids that only match once folded ────────────────────────────────────

@@ -24,6 +24,18 @@
 	const destructive = $derived(call.tier === 'destructive');
 	const hintDiffers = $derived(!!call.hintTier && call.hintTier !== call.tier);
 
+	// The server sends the whole canonical preview (an approval is never asked for a cut one). It is shown
+	// indented so every field is readable, and every hidden value is counted: a hidden value still runs.
+	const REDACTED = '[redacted]';
+	const prettyArgs = $derived.by(() => {
+		try {
+			return JSON.stringify(JSON.parse(call.argsPreview), null, 2);
+		} catch {
+			return call.argsPreview;
+		}
+	});
+	const hiddenCount = $derived(call.argsPreview.split(REDACTED).length - 1);
+
 	let typed = $state('');
 	const confirmed = $derived(!destructive || (!!call.confirmText && typed === call.confirmText));
 
@@ -82,8 +94,15 @@
 				{/if}
 			</div>
 			<pre
-				class="max-h-48 overflow-auto rounded bg-surface-100-900 p-2 font-mono text-[11px] whitespace-pre-wrap break-all text-surface-700-300"
-				data-testid="approval-args">{call.argsPreview}</pre>
+				class="max-h-80 overflow-auto rounded bg-surface-100-900 p-2 font-mono text-[11px] whitespace-pre-wrap break-all text-surface-700-300"
+				data-testid="approval-args">{prettyArgs}</pre>
+			{#if hiddenCount > 0}
+				<div class="text-xs font-medium text-warning-700-300" role="note" data-testid="approval-hidden">
+					{hiddenCount === 1 ? '1 value is hidden' : `${hiddenCount} values are hidden`} because
+					{hiddenCount === 1 ? 'it looks' : 'they look'} like a secret. Hidden values are still sent
+					if you approve: deny the call if you did not expect them.
+				</div>
+			{/if}
 			<div class="text-xs text-surface-600-400" data-testid="approval-expiry">
 				{#if expired}
 					This approval has expired. Ask the assistant again.

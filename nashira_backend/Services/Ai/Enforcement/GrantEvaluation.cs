@@ -20,6 +20,7 @@ public static class ToolCallRefusal
     public const string ApprovalRequiresAdmin = "approval_requires_admin";
     public const string ManualWriteRefused = "hub_write_not_available_here";
     public const string AuditFailed = "audit_failed";
+    public const string ApprovalPreviewTooLarge = "approval_preview_too_large";
 
     /// <summary>
     /// Every code the host decides for a hub call: the gate's refusals above, the egress and redirect refusals enforced
@@ -33,7 +34,7 @@ public static class ToolCallRefusal
     public static readonly IReadOnlySet<string> HostCodes = new HashSet<string>(StringComparer.Ordinal)
     {
         RoleDenied, NotFound, Disabled, ManifestMismatch, ToolDisabled, ToolBlocked, ToolQuarantined, NotGranted, ResourceDenied,
-        ScreenRefused, ApprovalRequired, ApprovalRefused, ApprovalRequiresAdmin, ManualWriteRefused, AuditFailed,
+        ScreenRefused, ApprovalRequired, ApprovalRefused, ApprovalRequiresAdmin, ManualWriteRefused, AuditFailed, ApprovalPreviewTooLarge,
         nashira_backend.Services.Net.EgressRefusedException.Code, nashira_backend.Services.Net.RedirectRefusedException.Code,
         nashira_backend.Services.Net.RedirectSearch.IncompleteCode,
         nashira_backend.Services.Mcp.McpAuthUnavailableException.FailureCode,
@@ -58,6 +59,7 @@ public static class ToolCallRefusal
         ApprovalRequiresAdmin => "A destructive call on a shared connection can only be run by an administrator.",
         ManualWriteRefused => "Write and destructive tools of hub connections cannot be called from this endpoint.",
         AuditFailed => "The call could not be recorded, so it was not run.",
+        ApprovalPreviewTooLarge => "The call's arguments are too large to show in full for approval, so it was not run.",
         _ => "The call was refused.",
     };
 }

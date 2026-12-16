@@ -33,6 +33,13 @@ public sealed class AuditLogger : ITransactionalAuditLogger
     // and written atomically or two concurrent writes would fork the chain.
     private static readonly SemaphoreSlim Gate = new(1, 1);
 
+    // How long a change-with-audit may wait for the chain's lock, and for a row lock inside its change. The change runs
+    // while the process-wide chain lock is held, so a change blocked on a row lock would hold every audit write behind
+    // it; and a path that took a row lock before auditing would deadlock with it. Bounded waits turn both into a
+    // failure the caller already handles (a required audit that fails refuses the action).
+    internal static TimeSpan ChangeLockTimeout { get; set; } = TimeSpan.FromSeconds(30);
+    private const string RowLockTimeoutSql = "SET LOCAL lock_timeout = '10s'";
+
     // Tests only (null in production, so nothing runs): called with the writer's own context just before it
     // waits for the chain's lock, when it starts and stops waiting for it (only while someone else holds it),
     // and once it has read the chain's last sequence (holding the lock). The context says which writer it is,
@@ -72,12 +79,20 @@ public sealed class AuditLogger : ITransactionalAuditLogger
             : AuditActor.Current;
         var ctx = _http.HttpContext;
 
-        await Gate.WaitAsync(ct);
+        if (!await Gate.WaitAsync(ChangeLockTimeout, ct))
+        {
+            _logger.LogError("audit.write.lock_timeout entity_type={EntityType} entity_id={EntityId} action={Action}",
+                entityType, entityId, action);
+            throw new TimeoutException("the audit trail is busy; the action was not taken");
+        }
         AuditEvent? row = null;
         try
         {
             // The change, the row and the commit all happen while the chain is locked.
             await using var tx = _db.Database.IsRelational() ? await _db.Database.BeginTransactionAsync(ct) : null;
+            // A row lock the change waits for is bounded too (PostgreSQL only; other providers have no such setting).
+            if (tx is not null && _db.Database.ProviderName?.Contains("Npgsql", StringComparison.Ordinal) == true)
+                await _db.Database.ExecuteSqlRawAsync(RowLockTimeoutSql, ct);
             var after = await change(ct);
             if (after is null) return false;
             var at = AuditChain.ToStorageResolution(DateTime.UtcNow);

@@ -85,6 +85,13 @@ public sealed class McpOAuthService : IMcpOAuthService
             return new McpOAuthMetadata(auth.AuthorizationEndpoint, auth.TokenUrl!.Trim(), null, SplitScopes(auth.Scope));
         }
 
+        // A client secret the admin configured belongs to one authorization server, which the admin knows and the MCP
+        // server's metadata does not get to choose: discovery would let whoever controls that metadata receive the
+        // secret (and every code and refresh token after it). So a configured secret needs a configured token_url.
+        if (!string.IsNullOrWhiteSpace(auth.ClientSecret))
+            throw new McpOAuthFailedException(
+                "a client_secret is configured but token_url is not; set token_url (and authorization_endpoint) explicitly.");
+
         var discovered = await DiscoverAsync(server, ct)
             ?? throw new McpOAuthFailedException(
                 "could not discover the OAuth authorization server; set token_url (and authorization_endpoint) manually.");
@@ -105,20 +112,48 @@ public sealed class McpOAuthService : IMcpOAuthService
         {
             authServer = first.TrimEnd('/');
         }
+        // Endpoints named by metadata are chosen by the remote side: each must be https, or on the configured server's
+        // own origin (a plain-http lab server may keep its own token endpoint).
+        if (!DiscoveredEndpointAllowed(authServer, serverUri))
+            throw new McpOAuthFailedException(
+                "the server's OAuth metadata names an authorization server that is not https; set token_url manually.");
 
         // RFC 8414 / OIDC: the AS metadata document.
         var asm = await TryGetJsonAsync(server, $"{authServer}/.well-known/oauth-authorization-server", ct)
                   ?? await TryGetJsonAsync(server, $"{authServer}/.well-known/openid-configuration", ct);
         if (asm is not { } m) return null;
 
+        // RFC 8414 §3.3: the metadata's issuer must be the authorization server it was fetched for; otherwise it is
+        // somebody else's document and none of its endpoints is used.
+        var issuer = GetStr(m, "issuer")?.TrimEnd('/');
+        if (!string.Equals(issuer, authServer, StringComparison.Ordinal))
+            throw new McpOAuthFailedException(
+                "the authorization server's metadata names a different issuer; set token_url (and authorization_endpoint) manually.");
+
         var tokenEndpoint = GetStr(m, "token_endpoint");
         if (string.IsNullOrEmpty(tokenEndpoint)) return null;
+        var registrationEndpoint = GetStr(m, "registration_endpoint");
+        if (!DiscoveredEndpointAllowed(tokenEndpoint, serverUri)
+            || (registrationEndpoint is not null && !DiscoveredEndpointAllowed(registrationEndpoint, serverUri)))
+            throw new McpOAuthFailedException(
+                "the authorization server's metadata names a token or registration endpoint that is not https; set token_url manually.");
 
         return new McpOAuthMetadata(
             GetStr(m, "authorization_endpoint"),
             tokenEndpoint!,
-            GetStr(m, "registration_endpoint"),
+            registrationEndpoint,
             GetStrArray(m, "scopes_supported"));
+    }
+
+    /// <summary>
+    /// Whether a URL taken from discovery metadata may be used: an absolute https URL without user information, or a
+    /// URL on the configured MCP server's own origin (scheme, host and port).
+    /// </summary>
+    internal static bool DiscoveredEndpointAllowed(string? url, Uri serverUri)
+    {
+        if (!Uri.TryCreate(url, UriKind.Absolute, out var u) || u.UserInfo.Length > 0) return false;
+        if (u.Scheme == Uri.UriSchemeHttps) return true;
+        return string.Equals(u.GetLeftPart(UriPartial.Authority), serverUri.GetLeftPart(UriPartial.Authority), StringComparison.OrdinalIgnoreCase);
     }
 
     // ── Dynamic Client Registration (RFC 7591) ────────────────────────────

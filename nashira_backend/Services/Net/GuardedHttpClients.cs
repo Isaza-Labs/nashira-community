@@ -31,6 +31,10 @@ public static class GuardedHttpClients
     {
         services.TryAddSingleton<IEgressResolver, DnsEgressResolver>();
         services.TryAddSingleton<IEgressSocketConnector, TcpEgressSocketConnector>();
+        // Read once: the handler factory rebuilds handlers every few minutes, and appsettings reloads on change, so
+        // reading the switch at each rebuild could let it change after boot (and after the boot check).
+        services.TryAddSingleton(sp => new AllowInternalUrlsSnapshot(
+            sp.GetService<IConfiguration>()?.GetValue<bool>(EgressStartupCheck.AllowInternalUrlsKey) ?? false));
 
         AddBoth(services, "rest_call");
         AddBoth(services, "rest_call_insecure", insecure: true);
@@ -72,19 +76,22 @@ public static class GuardedHttpClients
         var builder = services.AddHttpClient(name)
             .RemoveAllLoggers()
             .ConfigurePrimaryHttpMessageHandler(sp => CreatePinnedHandler(sp, policy(sp), insecure))
-            .AddHttpMessageHandler(sp => new RejectRedirectHandler(sp.GetRequiredService<IUrlGuard>()));
+            .AddHttpMessageHandler(sp => new RejectRedirectHandler(sp.GetRequiredService<IUrlGuard>()))
+            // A remote server chooses how much it sends: every guarded body is capped (T7, size as well as time).
+            .AddHttpMessageHandler(_ => new ResponseSizeLimitHandler(ResponseSizeLimitHandler.DefaultMaxBytes))
+            .ConfigureHttpClient(c => c.MaxResponseContentBufferSize = ResponseSizeLimitHandler.DefaultMaxBytes);
         if (timeout is { } t) builder.ConfigureHttpClient(c => c.Timeout = t);
         return builder;
     }
 
     internal static SocketsHttpHandler CreatePinnedHandler(IServiceProvider sp, EgressPolicy policy, bool insecure)
     {
-        var config = sp.GetService<IConfiguration>();
         var connector = new PinnedConnector(
             policy,
             sp.GetRequiredService<IEgressResolver>(),
             sp.GetRequiredService<IEgressSocketConnector>(),
-            allowInternal: config?.GetValue<bool>(EgressStartupCheck.AllowInternalUrlsKey) ?? false,
+            allowInternal: sp.GetService<AllowInternalUrlsSnapshot>()?.Allowed
+                           ?? sp.GetService<IConfiguration>()?.GetValue<bool>(EgressStartupCheck.AllowInternalUrlsKey) ?? false,
             logger: sp.GetService<ILoggerFactory>()?.CreateLogger("nashira_backend.Services.Net.PinnedConnector"));
 
         var handler = new SocketsHttpHandler
@@ -106,6 +113,9 @@ public static class GuardedHttpClients
         return handler;
     }
 }
+
+/// <summary>Security:AllowInternalUrls as read once, when the guarded clients are first built.</summary>
+public sealed record AllowInternalUrlsSnapshot(bool Allowed);
 
 /// <summary>Names of the guarded clients, one per network policy.</summary>
 public static class EgressClients

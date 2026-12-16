@@ -113,8 +113,12 @@ public sealed class McpServerService : IMcpServerService
         }
         catch (Exception ex)
         {
-            await MarkAsync(server, IntegrationEntity.StatusUnreachable, ex.Message, ct);
-            throw new ValidationException($"could not list tools on '{server.Name}': {ex.Message}");
+            // Fixed text: a transport exception's message names host:port (an internal port oracle when private
+            // networks are allowed), and this text is stored and shown.
+            _logger.LogWarning("mcp.sync.failed server={Server} error={Error}", server.McpServerId, ex.GetType().Name);
+            var text = Services.Net.TransportFailure.Describe(ex);
+            await MarkAsync(server, IntegrationEntity.StatusUnreachable, text, ct);
+            throw new ValidationException($"could not list tools on '{server.Name}': {text}");
         }
 
         // A hub server that lists one tool name twice cannot be pinned: which of the two would the
@@ -267,9 +271,11 @@ public sealed class McpServerService : IMcpServerService
         catch (Exception ex)
         {
             sw.Stop();
-            await MarkAsync(server, IntegrationEntity.StatusUnreachable, ex.Message, ct);
+            _logger.LogWarning("mcp.check.failed server={Server} error={Error}", server.McpServerId, ex.GetType().Name);
+            var text = Services.Net.TransportFailure.Describe(ex);
+            await MarkAsync(server, IntegrationEntity.StatusUnreachable, text, ct);
             return new IntegrationHealthLike(
-                IntegrationEntity.StatusUnreachable, (int)sw.ElapsedMilliseconds, ex.Message, 0);
+                IntegrationEntity.StatusUnreachable, (int)sw.ElapsedMilliseconds, text, 0);
         }
     }
 
@@ -277,9 +283,17 @@ public sealed class McpServerService : IMcpServerService
         $"{redirect.Message} (the server answered HTTP {redirect.StatusCode})";
 
     public async Task<McpCallResult> CallAsync(
-        Guid serverId, string toolName, JsonElement arguments, CancellationToken ct) =>
-        await CallLoadedAsync(await FindAsync(serverId, ct), toolName, arguments, null, ct)
-        ?? throw new NotFoundException("mcp server not found");
+        Guid serverId, string toolName, JsonElement arguments, CancellationToken ct)
+    {
+        var server = await FindAsync(serverId, ct);
+        // The ungated path is for legacy servers only. A hub server reaches here only if it changed origin between the
+        // caller's check and this load (or a caller forgot the gate): it is refused as missing, never run ungated, as
+        // the REST executor refuses an ungated hub operation.
+        if (server.Origin == ConnectionOrigin.Hub)
+            throw new NotFoundException("mcp server not found");
+        return await CallLoadedAsync(server, toolName, arguments, null, ct)
+               ?? throw new NotFoundException("mcp server not found");
+    }
 
     public async Task<McpCallResult?> CallGatedAsync(McpCallScope scope, string toolName, JsonElement arguments, CancellationToken ct)
     {

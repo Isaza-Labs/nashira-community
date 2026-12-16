@@ -848,7 +848,10 @@ public class HiddenAdminRoutesTests
             var shared = Server(High, "srv", ConnectionOrigin.Legacy, ConnectionVisibility.Shared, null);
             shared.TrustToolHints = true;
             db.McpServers.Add(shared);
-            db.McpServers.Add(Server(Low, "srv", ConnectionOrigin.Hub, ConnectionVisibility.OwnerOnly, secondVisible ? me.UserId : Guid.NewGuid()));
+            // Visible: a shared hub server (someone else's). Not visible: someone else's owner-only one. (The caller's own
+            // owner-only server is not ambiguous with a shared one: it wins; see Own_server_wins_over_a_shared_one_with_its_name.)
+            db.McpServers.Add(Server(Low, "srv", ConnectionOrigin.Hub,
+                secondVisible ? ConnectionVisibility.Shared : ConnectionVisibility.OwnerOnly, Guid.NewGuid()));
             db.McpTools.Add(new McpTool { McpToolId = Guid.NewGuid(), McpServerId = High, Name = "list_vms", Enabled = true, IsActive = true, ReadOnlyHint = true });
             await db.SaveChangesAsync();
             var mcp = new Mcp();
@@ -1305,13 +1308,9 @@ public class HiddenAdminRoutesTests
         Assert.Equal(unknown.ErrorCode, hidden.ErrorCode);
         Assert.Equal(unknown.Error.Replace("Nowhere", "Billing"), hidden.Error);
         Assert.Equal(unknown.Retryable, hidden.Retryable);
-        // The gate still records its refusal of the hidden integration (for its owner's trail), named by the reference.
-        var record = Assert.Single(await db.AuditEvents.Where(a => a.EntityType == HybridAuditEvents.Tool.EntityType && a.EntityId == Low
-            && a.Action == HybridAuditEvents.Tool.Call).ToListAsync());
-        var body = record.BeforeJson + record.AfterJson;
-        Assert.Contains("\"refused\"", body);
-        Assert.Contains("\"action:" + action + "\"", body);
-        Assert.DoesNotContain("/g", body);
+        // No trail row names the hidden integration: the caller can read the trail filtered by their own id, and a row
+        // naming it would tell them it exists (a missing one leaves none). The refusal is in the log only.
+        Assert.Empty(await db.AuditEvents.Where(a => a.EntityId == Low).ToListAsync());
         Assert.DoesNotContain(actionId, seen.Ids);
         Assert.DoesNotContain(Low, seen.Ids);
     }
@@ -1505,12 +1504,8 @@ public class HiddenAdminRoutesTests
         Assert.Equal(unknown.ErrorCode, hidden.ErrorCode);
         Assert.Equal(unknown.Error.Replace("Nowhere", "Billing"), hidden.Error);
         Assert.Equal(unknown.Retryable, hidden.Retryable);
-        var record = Assert.Single(await db.AuditEvents.Where(a => a.EntityType == HybridAuditEvents.Tool.EntityType && a.EntityId == Low
-            && a.Action == HybridAuditEvents.Tool.Call).ToListAsync());
-        var body = record.BeforeJson + record.AfterJson;
-        Assert.Contains("\"" + ToolCallRefusal.NotFound + "\"", body);
-        Assert.Contains("\"action:" + action + "\"", body);
-        Assert.DoesNotContain("entry-sha", body);
+        // No trail row names the hidden integration (see above).
+        Assert.Empty(await db.AuditEvents.Where(a => a.EntityId == Low).ToListAsync());
     }
 
     [Theory]

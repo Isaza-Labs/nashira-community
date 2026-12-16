@@ -431,7 +431,7 @@ public sealed class RestOperationExecutor : IRestOperationExecutor
         {
             // The exception's message names host:port, so only its type is logged.
             _logger.LogError("rest.executor.http_error operation_id={OperationId} error={Error}", operationId, ex.GetType().Name);
-            return Fail($"http error: {ex.Message}");
+            return Fail($"http error: {Net.TransportFailure.Describe(ex)}");
         }
     }
 

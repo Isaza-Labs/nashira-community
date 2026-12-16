@@ -6,9 +6,9 @@ namespace nashira_backend.Services.Net;
 // Security:AllowInternalUrls turns off every SSRF check (UrlGuard and the pinned connector).
 // It exists for local development against services on the same machine. In Production it
 // would silently make every integration, MCP server and spec able to reach loopback, the
-// metadata address and the private network, so the process refuses to start instead.
-// (Staging is allowed; whether to refuse it everywhere but Development is an open product
-// decision.)
+// metadata address and the private network, so the process refuses to start instead in every
+// environment except Development (and Testing, the test host's). A literal "Production" check let
+// Staging, "Prod" or "production-eu" boot with SSRF protection off.
 //
 // Ai:SelfBaseUrl is where the backend reaches its own API, and the one endpoint the
 // trusted self-call transport may dial. It is validated here, in every environment, instead of
@@ -19,17 +19,20 @@ public static class EgressStartupCheck
     public const string AllowInternalUrlsKey = "Security:AllowInternalUrls";
     public const string SelfBaseUrlKey = "Ai:SelfBaseUrl";
 
+    // The only environments Security:AllowInternalUrls may be set in.
+    private static readonly string[] DevelopmentOnlyEnvironments = [Environments.Development, "Testing"];
+
     public static void ValidateForBoot(IConfiguration configuration, string environmentName)
     {
         SelfEndpoint(configuration);
 
-        if (!string.Equals(environmentName, Environments.Production, StringComparison.OrdinalIgnoreCase)) return;
         if (!configuration.GetValue<bool>(AllowInternalUrlsKey)) return;
+        if (DevelopmentOnlyEnvironments.Contains(environmentName.Trim(), StringComparer.OrdinalIgnoreCase)) return;
 
         throw new InvalidOperationException(
-            $"{AllowInternalUrlsKey} is true in the Production environment. It disables all SSRF protection " +
+            $"{AllowInternalUrlsKey} is true in the {environmentName} environment. It disables all SSRF protection " +
             "and is for local development only. Refusing to start: remove the setting (or set it to false) " +
-            "for Production.");
+            "outside Development.");
     }
 
     /// <summary>
