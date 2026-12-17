@@ -1,3 +1,4 @@
+using nashira_backend.Services.Ai.Enforcement;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using Microsoft.EntityFrameworkCore;
@@ -159,8 +160,30 @@ public sealed class WorkflowBundleService : IWorkflowBundleService
 
         // Name or slug: a node authored here names its integration, one that arrived in
         // a bundle carries the slug the exporter wrote (§4). Both have to find the row.
+        // Only integrations the exporter may see: someone else's owner-only hub integration with the name or
+        // slug is not exported, as one that does not exist. Each reference is resolved as the
+        // integration_action step resolves it: slug first, then name, without regard to case (one invariant
+        // comparison, in memory, over the visible integrations' ids, names and slugs). Two visible matches at
+        // the same step are ambiguous: refused, never guessed.
+        var visibleHeads = await ConnectionVisibilityFilters.IntegrationHeads(_db.Integrations.Where(i => i.IsActive).VisibleTo(_user)).ToListAsync(ct);
+        var chosenByReference = new Dictionary<string, Guid>(StringComparer.OrdinalIgnoreCase);
+        foreach (var reference in integrationNames)
+        {
+            var match = ConnectionVisibilityFilters.MatchIntegrationReference(visibleHeads, reference);
+            if (match.Ambiguous)
+                throw new ValidationException(ConnectionVisibilityFilters.AmbiguousIntegration(reference), ConnectionVisibilityFilters.AmbiguousCode);
+            if (match.Head is { } chosen) chosenByReference[reference] = chosen.IntegrationId;
+        }
+        // Only the integrations the references resolved to, each once, lowest id first: never another row
+        // that happens to carry the reference as its name when a slug decided.
+        // Loaded again under the same filters as the heads: a row deleted, or hidden from the exporter, since
+        // they were read is not loaded, so it is neither exported nor named, and the references that chose it
+        // stay as they are (unresolved, as an unknown one).
+        var chosenIds = chosenByReference.Values.Distinct().ToList();
         var integrations = await _db.Integrations.AsNoTracking()
-            .Where(i => i.IsActive && (integrationNames.Contains(i.Name) || integrationNames.Contains(i.Slug)))
+            .Where(i => chosenIds.Contains(i.IntegrationId))
+            .Where(i => i.IsActive).VisibleTo(_user)
+            .OrderBy(i => i.IntegrationId)
             .ToListAsync(ct);
 
         var bundleIntegrations = new List<BundleIntegration>();
@@ -170,7 +193,7 @@ public sealed class WorkflowBundleService : IWorkflowBundleService
             // catalogue would bloat the file and describe systems the recipient has no
             // business knowing the shape of.
             var actions = await _db.IntegrationActions.AsNoTracking()
-                .Where(a => a.IntegrationId == integration.IntegrationId && a.Enabled)
+                .Where(a => a.IntegrationId == integration.IntegrationId && a.Enabled && a.IsActive)
                 .Select(a => new BundleAction
                 {
                     Id = a.IntegrationActionId,
@@ -186,7 +209,8 @@ public sealed class WorkflowBundleService : IWorkflowBundleService
                 Slug = integration.Slug,
                 Name = integration.Name,
                 Type = integration.Type,
-                BaseUrl = integration.BaseUrl,
+                // Credentials do not travel, including ones written into the URL (https://user:pass@host).
+                BaseUrl = WithoutUserInfo(integration.BaseUrl),
                 Actions = actions,
                 // AuthConfig / HeadersJson / AuthCredentialId are deliberately absent.
                 // Credentials do not travel.
@@ -194,9 +218,13 @@ public sealed class WorkflowBundleService : IWorkflowBundleService
         }
 
         var mcpServers = await _db.McpServers.AsNoTracking()
-            .Where(m => m.IsActive && serverNames.Contains(m.Name))
+            .Where(m => m.IsActive && serverNames.Contains(m.Name)).VisibleTo(_user)
+            .OrderBy(m => m.McpServerId)
             .Select(m => new BundleMcpServer { Id = m.McpServerId, Name = m.Name, Transport = m.Transport })
             .ToListAsync(ct);
+        foreach (var reference in serverNames)
+            if (mcpServers.Count(m => m.Name == reference) > 1)
+                throw new ValidationException(ConnectionVisibilityFilters.AmbiguousMcpServer(reference), ConnectionVisibilityFilters.AmbiguousCode);
 
         // Identity only (§5.3): the name a node uses to find it, plus what a human
         // needs to recognise which one to create. No material.
@@ -220,12 +248,11 @@ public sealed class WorkflowBundleService : IWorkflowBundleService
         var repositoryNamesById = repositories.ToDictionary(r => r.Id, r => r.Name);
         // Whatever a node currently calls an integration → its slug, the canonical value.
         var integrationSlugs = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-        foreach (var i in integrations)
-        {
-            if (string.IsNullOrWhiteSpace(i.Slug)) continue;
-            integrationSlugs[i.Name] = i.Slug;
-            integrationSlugs[i.Slug] = i.Slug;
-        }
+        // Each reference a node uses maps to the slug of the integration it resolved to above.
+        var slugsById = integrations.ToDictionary(i => i.IntegrationId, i => i.Slug);
+        foreach (var (reference, chosenId) in chosenByReference)
+            if (slugsById.TryGetValue(chosenId, out var chosenSlug) && !string.IsNullOrWhiteSpace(chosenSlug))
+                integrationSlugs[reference] = chosenSlug;
         rootNodes = NodeReferences.WithPortableKeys(rootNodes, credentialNamesById, repositoryNamesById, integrationSlugs);
         foreach (var sub in subWorkflows)
             sub.Nodes = NodeReferences.WithPortableKeys(
@@ -420,9 +447,13 @@ public sealed class WorkflowBundleService : IWorkflowBundleService
             .Distinct(StringComparer.OrdinalIgnoreCase);
         foreach (var name in serverNames)
         {
-            var exists = await _db.McpServers.AsNoTracking()
-                .AnyAsync(m => m.IsActive && m.Name.ToLower() == name.ToLower(), ct);
-            if (!exists) missing.Add($"MCP server '{name}'");
+            // Only servers the importer may see: someone else's owner-only one is missing here; two visible
+            // ones with the name are ambiguous.
+            var visibleCount = await _db.McpServers.AsNoTracking()
+                .Where(m => m.IsActive && m.Name.ToLower() == name.ToLower()).VisibleTo(_user).CountAsync(ct);
+            if (visibleCount > 1)
+                throw new ValidationException(ConnectionVisibilityFilters.AmbiguousMcpServer(name), ConnectionVisibilityFilters.AmbiguousCode);
+            if (visibleCount == 0) missing.Add($"MCP server '{name}'");
         }
 
         // ── credentials (§5.3) ──────────────────────────────────────────
@@ -699,9 +730,10 @@ public sealed class WorkflowBundleService : IWorkflowBundleService
             "ai_provider" => isGuid
                 ? await _db.AIProviders.AsNoTracking().AnyAsync(p => p.IsActive && p.AIProviderId == id, ct)
                 : await _db.AIProviders.AsNoTracking().AnyAsync(p => p.IsActive && p.Name == key, ct),
+            // As the resolver reads it: only an integration the importer may see.
             "integration" => isGuid
-                ? await _db.Integrations.AsNoTracking().AnyAsync(i => i.IsActive && i.IntegrationId == id, ct)
-                : await _db.Integrations.AsNoTracking().AnyAsync(i => i.IsActive && i.Name == key, ct),
+                ? await _db.Integrations.AsNoTracking().Where(i => i.IsActive && i.IntegrationId == id).VisibleTo(_user).AnyAsync(ct)
+                : await VisibleIntegrationNamedAsync(key, ct),
             "session" => true,
             _ => false,
         };
@@ -984,17 +1016,46 @@ public sealed class WorkflowBundleService : IWorkflowBundleService
     private async Task<Data.Models.Integration?> ResolveIntegrationAsync(
         string? slug, string name, CancellationToken ct)
     {
+        // Only an integration the importer may see: someone else's owner-only hub integration is not a
+        // match, as one that does not exist. Two visible ones at the same step are ambiguous: refused.
+        // Compared in memory, one invariant comparison over the visible integrations' ids, names and slugs;
+        // only the row returned is loaded, under the same filters as the heads: one deleted, or hidden from the
+        // importer, since they were read is not loaded, and the reference is unresolved (as an unknown one).
+        var heads = await ConnectionVisibilityFilters.IntegrationHeads(_db.Integrations.Where(i => i.IsActive).VisibleTo(_user)).ToListAsync(ct);
         if (!string.IsNullOrWhiteSpace(slug))
         {
-            var bySlug = await _db.Integrations.AsNoTracking()
-                .FirstOrDefaultAsync(i => i.IsActive && i.Slug == slug, ct);
-            if (bySlug is not null) return bySlug;
+            var bySlug = heads.Where(i => string.Equals(i.Slug, slug, StringComparison.OrdinalIgnoreCase)).ToList();
+            if (bySlug.Count > 1)
+                throw new ValidationException(ConnectionVisibilityFilters.AmbiguousIntegration(slug), ConnectionVisibilityFilters.AmbiguousCode);
+            if (bySlug.Count == 1)
+                return await _db.Integrations.AsNoTracking()
+                    .Where(i => i.IntegrationId == bySlug[0].IntegrationId)
+                    .Where(i => i.IsActive).VisibleTo(_user)
+                    .FirstOrDefaultAsync(ct);
         }
 
         // Exact, case-insensitive — never fuzzy. A near-miss here points a workflow at
         // the wrong system, with that system's credentials.
-        return await _db.Integrations.AsNoTracking()
-            .FirstOrDefaultAsync(i => i.IsActive && i.Name.ToLower() == name.ToLower(), ct);
+        var byName = heads.Where(i => string.Equals(i.Name, name, StringComparison.OrdinalIgnoreCase)).ToList();
+        if (byName.Count > 1)
+            throw new ValidationException(ConnectionVisibilityFilters.AmbiguousIntegration(name), ConnectionVisibilityFilters.AmbiguousCode);
+        return byName.Count == 1
+            ? await _db.Integrations.AsNoTracking()
+                .Where(i => i.IntegrationId == byName[0].IntegrationId)
+                .Where(i => i.IsActive).VisibleTo(_user)
+                .FirstOrDefaultAsync(ct)
+            : null;
+    }
+
+    // An integration secret reference by name: exactly one integration the importer may see; two are
+    // ambiguous (refused, as the resolver will not pick one either).
+    private async Task<bool> VisibleIntegrationNamedAsync(string name, CancellationToken ct)
+    {
+        var heads = await ConnectionVisibilityFilters.IntegrationHeads(_db.Integrations.Where(i => i.IsActive).VisibleTo(_user)).ToListAsync(ct);
+        var count = heads.Count(i => string.Equals(i.Name, name, StringComparison.OrdinalIgnoreCase));
+        if (count > 1)
+            throw new ValidationException(ConnectionVisibilityFilters.AmbiguousIntegration(name), ConnectionVisibilityFilters.AmbiguousCode);
+        return count == 1;
     }
 
     private async Task<SnippetEntity?> ResolveSnippetAsync(BundleSnippet wanted, CancellationToken ct)
@@ -1169,4 +1230,11 @@ public sealed class WorkflowBundleService : IWorkflowBundleService
         element is { ValueKind: not JsonValueKind.Null and not JsonValueKind.Undefined }
             ? element.Value.GetRawText()
             : null;
+
+    // A base URL without user information: the rest of it (scheme, host, port, path) is kept as written.
+    internal static string WithoutUserInfo(string url)
+    {
+        if (!Uri.TryCreate(url, UriKind.Absolute, out var u) || u.UserInfo.Length == 0) return url;
+        return new UriBuilder(u) { UserName = string.Empty, Password = string.Empty }.Uri.ToString();
+    }
 }

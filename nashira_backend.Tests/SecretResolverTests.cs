@@ -29,7 +29,11 @@ public class SecretResolverTests
         db = new AppDbContext(new DbContextOptionsBuilder<AppDbContext>()
             .UseInMemoryDatabase($"secret-resolver-{Guid.NewGuid()}")
             .Options);
+        return Build(db);
+    }
 
+    private static SecretResolver Build(AppDbContext db)
+    {
         return new SecretResolver(
             db, new PassthroughProtector(), new AdminUser(),
             new HttpContextAccessor(),
@@ -299,6 +303,116 @@ public class SecretResolverTests
 
     // Grammar/field-map tests run as an authorized caller. Denied identities are
     // covered with the real resolver in SecretAuthorizationTests.
+    // Someone else's owner-only hub integration: its credentials resolve to nothing, by id or by name, as
+    // for one that does not exist; by name a visible integration with the same name is the one read.
+    [Fact]
+    public async Task An_integration_the_caller_may_not_see_resolves_no_secret()
+    {
+        var resolver = Build(out var db);
+        var hiddenId = Guid.NewGuid();
+        db.Integrations.Add(new Integration
+        {
+            IntegrationId = hiddenId, Name = "Private Box", Slug = "private-box", Type = "generic", BaseUrl = "https://hidden.example",
+            AuthConfig = """{"token":"hidden_tok"}""", IsActive = true, Origin = ConnectionOrigin.Hub, OwnerUserId = Guid.NewGuid(),
+            Visibility = ConnectionVisibility.OwnerOnly,
+        });
+        await db.SaveChangesAsync();
+
+        Assert.Null(await resolver.ResolveAsync("integration", hiddenId.ToString(), "token", default));
+        Assert.Null(await resolver.ResolveAsync("integration", "Private Box", "token", default));
+
+        db.Integrations.Add(new Integration
+        {
+            IntegrationId = Guid.NewGuid(), Name = "Private Box", Slug = "private-box-shared", Type = "generic", BaseUrl = "https://visible.example",
+            AuthConfig = """{"token":"visible_tok"}""", IsActive = true, Origin = ConnectionOrigin.Hub, OwnerUserId = Guid.NewGuid(),
+            Visibility = ConnectionVisibility.Shared,
+        });
+        await db.SaveChangesAsync();
+        Assert.Equal("visible_tok", await resolver.ResolveAsync("integration", "Private Box", "token", default));
+        Assert.Null(await resolver.ResolveAsync("integration", hiddenId.ToString(), "token", default));
+    }
+
+    // Two integrations the caller may see share the name: the reference is ambiguous and resolves nothing
+    // (an id still resolves its own integration).
+    [Fact]
+    public async Task An_integration_name_two_visible_integrations_share_resolves_nothing()
+    {
+        var resolver = Build(out var db);
+        var firstId = Guid.NewGuid();
+        db.Integrations.Add(new Integration
+        {
+            IntegrationId = firstId, Name = "Dup Box", Slug = "dup-box", Type = "generic", BaseUrl = "https://a.example",
+            AuthConfig = """{"token":"tok_a"}""", IsActive = true,
+        });
+        db.Integrations.Add(new Integration
+        {
+            IntegrationId = Guid.NewGuid(), Name = "Dup Box", Slug = "dup-box-2", Type = "generic", BaseUrl = "https://b.example",
+            AuthConfig = """{"token":"tok_b"}""", IsActive = true, Origin = ConnectionOrigin.Hub, OwnerUserId = Guid.NewGuid(),
+            Visibility = ConnectionVisibility.Shared,
+        });
+        await db.SaveChangesAsync();
+
+        Assert.Null(await resolver.ResolveAsync("integration", "Dup Box", "token", default));
+        Assert.Equal("tok_a", await resolver.ResolveAsync("integration", firstId.ToString(), "token", default));
+    }
+
+    // Matched by name from the visible integrations' heads, then read in full: a row hidden from the caller,
+    // deactivated or deleted in between resolves nothing, as an unknown name, and is never read.
+    [Theory]
+    [InlineData("none")]
+    [InlineData("hide")]
+    [InlineData("deactivate")]
+    [InlineData("delete")]
+    public async Task An_integration_that_changes_after_its_name_is_matched_resolves_no_secret(string change)
+    {
+        var seen = Security.Integrations.MaterializedIds.Record();
+        var (db, other) = Security.Integrations.SetWatchDb.Create();
+        await using var _db = db;
+        var id = Guid.NewGuid();
+        db.Integrations.Add(new Integration
+        {
+            IntegrationId = id, Name = "Watch Box", Slug = "watch-box", Type = "generic", BaseUrl = "https://watch.example",
+            AuthConfig = """{"token":"watch_tok"}""", IsActive = true, Origin = ConnectionOrigin.Hub, OwnerUserId = Guid.NewGuid(),
+            Visibility = ConnectionVisibility.Shared,
+        });
+        await db.SaveChangesAsync();
+        db.ChangeTracker.Clear();
+        var resolver = Build(db);
+        var unknown = await resolver.ResolveAsync("integration", "Nowhere Box", "token", default);
+        seen.Clear();
+        // Two queries from one query object (one opening of the set): the heads, then the row matched by name.
+        // The change is made as the second one starts.
+        db.AtQuery = db.Queries + 2;
+        db.ThenQuery = () =>
+        {
+            using var side = other();
+            var row = side.Integrations.Single(i => i.IntegrationId == id);
+            switch (change)
+            {
+                case "none": return;
+                case "hide": row.Visibility = ConnectionVisibility.OwnerOnly; row.OwnerUserId = Guid.NewGuid(); break;
+                case "deactivate": row.IsActive = false; break;
+                case "delete": side.Integrations.Remove(row); break;
+                default: throw new ArgumentOutOfRangeException(nameof(change));
+            }
+            side.SaveChanges();
+        };
+
+        var resolved = await resolver.ResolveAsync("integration", "Watch Box", "token", default);
+
+        Assert.True(db.Fired);
+        Assert.Equal(db.AtQuery, db.Queries);
+        if (change == "none")
+        {
+            Assert.Equal("watch_tok", resolved);
+            Assert.Contains(id, seen);
+            return;
+        }
+        Assert.Null(unknown);
+        Assert.Equal(unknown, resolved);
+        Assert.DoesNotContain(id, seen);
+    }
+
     private sealed class AdminUser : ICurrentUser
     {
         public Guid UserId { get; } = Guid.NewGuid();

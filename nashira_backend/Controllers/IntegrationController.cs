@@ -14,6 +14,7 @@ using nashira_backend.Services.Integration;
 using IntegrationEntity = nashira_backend.Data.Models.Integration;
 using Microsoft.AspNetCore.RateLimiting;
 using nashira_backend.Services.Security;
+using nashira_backend.Services.Ai.Enforcement;
 
 namespace nashira_backend.Controllers;
 
@@ -53,7 +54,7 @@ public class IntegrationController : ControllerBase
         string? type = null, int limit = 50, int offset = 0, CancellationToken ct = default)
     {
         (limit, offset) = Pagination.Clamp(limit, offset);
-        var q = IntegrationQuery.FilterByType(_db.Integrations.AsNoTracking().Where(i => i.IsActive), type);
+        var q = IntegrationQuery.FilterByType(_db.Integrations.AsNoTracking().Where(i => i.IsActive).VisibleTo(_user), type);
 
         var total = await q.CountAsync(ct);
         var rows = await q.OrderBy(i => i.Name).Skip(offset).Take(limit).ToListAsync(ct);
@@ -198,10 +199,20 @@ public class IntegrationController : ControllerBase
             credential = await RequireCredentialAsync(credentialId, ct);
 
         var name = dto.Name.Trim();
-        if (await _db.Integrations.AnyAsync(i => i.Name == name && i.IsActive, ct))
+        // Only an integration the caller can see is a conflict: a name someone else holds privately is free
+        // (names are unique per audience), so the answer never shows that such an integration exists.
+        if (await _db.Integrations.Where(i => i.Name == name && i.IsActive).VisibleTo(_user).AnyAsync(ct))
             throw new ConflictException("an integration with this name already exists", "integration_name_taken");
 
-        var takenSlugs = await _db.Integrations.Select(i => i.Slug).ToListAsync(ct);
+        // Slugs taken in the new row's audience (everyone's, deleted rows included), and the caller's own
+        // private ones so they never see two rows with one slug; never someone else's private slug, which
+        // would show through the suffix.
+        var signedIn = _user.IsAuthenticated;
+        var callerId = signedIn ? _user.UserId : Guid.Empty;
+        var takenSlugs = await _db.Integrations
+            .Where(i => !(i.Origin == Data.Models.ConnectionOrigin.Hub && i.Visibility == Data.Models.ConnectionVisibility.OwnerOnly)
+                        || (signedIn && i.OwnerUserId == callerId))
+            .Select(i => i.Slug).ToListAsync(ct);
         var taken = new HashSet<string>(takenSlugs, StringComparer.OrdinalIgnoreCase);
 
         var now = DateTime.UtcNow;
@@ -243,7 +254,9 @@ public class IntegrationController : ControllerBase
         if (dto.Name is not null && dto.Name.Trim().Length > 0)
         {
             var name = dto.Name.Trim();
-            if (await _db.Integrations.AnyAsync(i => i.Name == name && i.IsActive && i.IntegrationId != id, ct))
+            // Keeping its own name is never a conflict (the caller may see another row with that name).
+            if (!string.Equals(name, row.Name, StringComparison.Ordinal)
+                && await _db.Integrations.Where(i => i.Name == name && i.IsActive && i.IntegrationId != id).VisibleTo(_user).AnyAsync(ct))
                 throw new ConflictException("an integration with this name already exists", "integration_name_taken");
             // Slug is deliberately not recomputed — see Integration.Slug.
             row.Name = name;
@@ -287,7 +300,7 @@ public class IntegrationController : ControllerBase
         if (dto.Enabled is not null) row.Enabled = dto.Enabled.Value;
         row.UpdatedAt = DateTime.UtcNow;
 
-        await _db.SaveChangesAsync(ct);
+        await SaveTranslatingNameCollisionAsync(row.Name, ct);
 
         // After the save, not before: dropping it first would let a call that still read
         // the old row cache a token under the old settings again. Any change is enough: a
@@ -333,6 +346,14 @@ public class IntegrationController : ControllerBase
             .ToListAsync(ct);
         foreach (var action in actions) { action.IsActive = false; action.UpdatedAt = now; }
 
+        // A hub integration's skills go too: they were written for it, and whoever could not see it must
+        // not start reading them now. (A legacy integration's skills stay, loaded for everyone as before.)
+        if (row.Origin == Data.Models.ConnectionOrigin.Hub)
+        {
+            var skills = await _db.AiPromptSkills.Where(x => x.IntegrationId == id && x.IsActive).ToListAsync(ct);
+            foreach (var skill in skills) { skill.IsActive = false; skill.UpdatedAt = now; }
+        }
+
         await _db.SaveChangesAsync(ct);
 
         // A deleted integration's bearer has no reason to stay in memory until it expires.
@@ -375,6 +396,7 @@ public class IntegrationController : ControllerBase
     [SkipAudit] // diagnostic, not a configuration mutation
     public async Task<ActionResult<IntegrationHealthResponse>> Check(Guid id, CancellationToken ct)
     {
+        // Before any request goes out or any status changes.
         var row = await Find(id, ct);
         var result = await _health.CheckAsync(row, ct);
 
@@ -390,6 +412,7 @@ public class IntegrationController : ControllerBase
             StatusCode = result.StatusCode,
             ElapsedMs = result.ElapsedMs,
             Error = result.Error,
+            ErrorCode = result.ErrorCode,
         };
     }
 
@@ -414,8 +437,11 @@ public class IntegrationController : ControllerBase
     // The skills and specs scoped to this integration, so the integrations screen can
     // show what it owns instead of sending an admin to two other screens to find out.
     [HttpGet("{id:guid}/bundle")]
-    public Task<IntegrationBundleView> GetBundle(Guid id, CancellationToken ct)
-        => _catalog.GetBundleAsync(id, ct);
+    public async Task<IntegrationBundleView> GetBundle(Guid id, CancellationToken ct)
+    {
+        await Find(id, ct);
+        return await _catalog.GetBundleAsync(id, ct);
+    }
 
     // Attach or replace an OpenAPI spec and re-materialise the actions in the same
     // call. Uploading a spec and then forgetting to sync produced an integration whose
@@ -424,18 +450,25 @@ public class IntegrationController : ControllerBase
     [HttpPost("{id:guid}/specs")]
     [EnableRateLimiting(RateLimitingConfiguration.WriteNormal)]
     [Authorize(Policy = "Admin")]
-    public Task<AttachSpecResult> AttachSpec(
+    public async Task<AttachSpecResult> AttachSpec(
         Guid id, [FromBody] AttachSpecRequest dto, CancellationToken ct)
-        => _catalog.AttachSpecAsync(id, dto, ct);
+    {
+        // Someone else's owner-only hub integration is a missing one, before anything is attached.
+        await Find(id, ct);
+        return await _catalog.AttachSpecAsync(id, dto, ct);
+    }
 
     // Attach or replace a prompt skill scoped to this integration. It joins the agent
     // prompt on the next turn — no restart, and no visit to Admin → Skills.
     [HttpPost("{id:guid}/skills")]
     [EnableRateLimiting(RateLimitingConfiguration.WriteNormal)]
     [Authorize(Policy = "Admin")]
-    public Task<AiPromptSkillResponse> AttachSkill(
+    public async Task<AiPromptSkillResponse> AttachSkill(
         Guid id, [FromBody] AttachSkillRequest dto, CancellationToken ct)
-        => _catalog.AttachSkillAsync(id, dto, ct);
+    {
+        await Find(id, ct);
+        return await _catalog.AttachSkillAsync(id, dto, ct);
+    }
 
     // auth_method is computed from auth_config (or from the linked credential), so
     // accepting it silently produced a PUT that echoed back a different value than the
@@ -509,10 +542,17 @@ public class IntegrationController : ControllerBase
         }
     }
 
+    // Every route by id: someone else's owner-only hub integration is a missing one, before anything is
+    // read, changed or called.
     private async Task<IntegrationEntity> Find(Guid id, CancellationToken ct)
     {
+        // Whose first (ownership columns only); the row, configuration included, is loaded only once the
+        // caller may reach it.
+        if (!await _db.Integrations.AnyAsync(i => i.IntegrationId == id && i.IsActive, ct)
+            || await _db.IntegrationHiddenFromAsync(id, _user, ct))
+            throw new NotFoundException("integration not found");
         var row = await _db.Integrations.FirstOrDefaultAsync(i => i.IntegrationId == id && i.IsActive, ct);
-        if (row is null) throw new NotFoundException("integration not found");
+        if (row is null || row.HiddenFrom(_user)) throw new NotFoundException("integration not found");
         return row;
     }
 

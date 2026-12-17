@@ -13,6 +13,7 @@ public class NavigationVisibilityItem
 
 public class UpdateNavigationVisibilityRequest
 {
+    // Nullable on the wire so an explicit null reaches the action, which refuses it in the usual error shape.
     [JsonPropertyName("permissions")]
-    public List<NavigationVisibilityItem> Permissions { get; set; } = [];
+    public List<NavigationVisibilityItem>? Permissions { get; set; } = [];
 }

@@ -2,7 +2,10 @@ using System.Text;
 using System.Text.Json;
 using Microsoft.EntityFrameworkCore;
 using nashira_backend.Data.Db;
+using nashira_backend.Data.Models;
+using nashira_backend.Services.Ai.Enforcement;
 using nashira_backend.Services.Ai.Specs;
+using nashira_backend.Services.Identity;
 
 namespace nashira_backend.Services.Ai.Skills;
 
@@ -47,32 +50,59 @@ public sealed class ScopedSkillCatalog
 {
     private readonly AppDbContext _db;
     private readonly IApiSpecIndex _specs;
+    // Whose prompt this is: a hub integration the caller may not see contributes nothing. Null (tests
+    // that pass none) sees no hub integration at all.
+    private readonly ICurrentUser? _user;
 
-    public ScopedSkillCatalog(AppDbContext db, IApiSpecIndex specs)
+    public ScopedSkillCatalog(AppDbContext db, IApiSpecIndex specs, ICurrentUser? user = null)
     {
         _db = db;
         _specs = specs;
+        _user = user;
     }
+
+    // A hub integration the caller may not see does not exist for this prompt. Legacy integrations are
+    // seen as before.
+    private bool Hidden(string origin, Guid? owner, string visibility) =>
+        origin == ConnectionOrigin.Hub
+        && (_user is null || !ConnectionAccess.CanSee(
+            new ConnectionRef(ConnectionKind.Api, Guid.Empty, string.Empty, owner, visibility, string.Empty, origin, true), _user));
 
     // Active skills with an IntegrationId, joined to their integration. Ordered as
     // the loader orders global rows (priority, then name) so a loaded skill lands in
     // the prompt where it would have landed before scoping.
     public async Task<IReadOnlyList<ScopedSkill>> ListAsync(CancellationToken ct)
     {
+        // A skill's content is selected only for a skill whose integration the caller may see, decided in the
+        // query that reads it: a legacy integration (live or not, as before), or a live hub integration that is
+        // shared or the caller's own (none without a caller). A skill whose integration row is gone is left out.
+        var allowed = _user is null
+            ? _db.Integrations.Where(i => i.Origin != ConnectionOrigin.Hub)
+            : _db.Integrations.Where(i => i.Origin != ConnectionOrigin.Hub || i.IsActive).VisibleTo(_user);
         var rows = await _db.AiPromptSkills.AsNoTracking()
             .Where(s => s.IsActive && s.IntegrationId != null)
+            .Where(s => allowed.Any(i => i.IntegrationId == s.IntegrationId))
             .OrderBy(s => s.Priority).ThenBy(s => s.Name)
             .Select(s => new { s.AiPromptSkillId, s.Name, s.Content, s.Priority, IntegrationId = s.IntegrationId!.Value })
             .ToListAsync(ct);
         if (rows.Count == 0) return [];
 
         var ids = rows.Select(r => r.IntegrationId).Distinct().ToList();
-        var integrations = await _db.Integrations.AsNoTracking()
-            .Where(i => ids.Contains(i.IntegrationId) && i.IsActive)
-            .Select(i => new { i.IntegrationId, i.Name, i.Slug })
-            .ToDictionaryAsync(i => i.IntegrationId, ct);
+        // Every row, active or not: who may see an integration does not change when it is deleted.
+        var found = await _db.Integrations.AsNoTracking()
+            .Where(i => ids.Contains(i.IntegrationId))
+            .Select(i => new { i.IntegrationId, i.Name, i.Slug, i.Origin, i.OwnerUserId, i.Visibility, i.IsActive })
+            .ToListAsync(ct);
+        // Left out altogether, never treated as orphans (which load for everyone): a skill whose
+        // integration row is gone (nothing says whose it was), and every skill of a hub integration
+        // that is hidden from the caller or deleted.
+        var known = found.Select(i => i.IntegrationId).ToHashSet();
+        var excluded = found.Where(i => Hidden(i.Origin, i.OwnerUserId, i.Visibility) || (i.Origin == ConnectionOrigin.Hub && !i.IsActive))
+            .Select(i => i.IntegrationId).ToHashSet();
+        excluded.UnionWith(rows.Select(r => r.IntegrationId).Where(id => !known.Contains(id)));
+        var integrations = found.Where(i => i.IsActive && !excluded.Contains(i.IntegrationId)).ToDictionary(i => i.IntegrationId);
 
-        return rows.Select(r => integrations.TryGetValue(r.IntegrationId, out var i)
+        return rows.Where(r => !excluded.Contains(r.IntegrationId)).Select(r => integrations.TryGetValue(r.IntegrationId, out var i)
                 ? new ScopedSkill(r.AiPromptSkillId, r.Name, TitleOf(r.Content, r.Name), r.IntegrationId,
                     i.Name, i.Slug, r.Content, r.Priority, AlwaysLoaded: false)
                 : new ScopedSkill(r.AiPromptSkillId, r.Name, TitleOf(r.Content, r.Name), r.IntegrationId,
@@ -93,8 +123,7 @@ public sealed class ScopedSkillCatalog
             case "operation_detail":
                 if (Str(args, "operation_id") is { Length: > 0 } operationId)
                 {
-                    await _specs.EnsureLoadedAsync(ct);
-                    api = _specs.GetByOperationId(operationId)?.Api;
+                    api = (await OperationResolution.ResolveAsync(_db, _specs, _user, operationId, null, includeHidden: false, ct))?.Api;
                 }
                 break;
             case "discover_operations":
@@ -103,10 +132,17 @@ public sealed class ScopedSkillCatalog
         }
         if (string.IsNullOrWhiteSpace(api)) return null;
 
-        return await _db.AiApiSpecs.AsNoTracking()
+        var integrationId = await _db.AiApiSpecs.AsNoTracking()
             .Where(s => s.Api == api && s.IsActive && s.IntegrationId != null)
             .Select(s => s.IntegrationId)
             .FirstOrDefaultAsync(ct);
+        if (integrationId is not { } id) return null;
+        var integration = await _db.Integrations.AsNoTracking()
+            .Where(i => i.IntegrationId == id)
+            .Select(i => new { i.Origin, i.OwnerUserId, i.Visibility, i.IsActive })
+            .FirstOrDefaultAsync(ct);
+        return integration is null || !integration.IsActive || Hidden(integration.Origin, integration.OwnerUserId, integration.Visibility)
+            ? null : id;
     }
 
     // Integrations whose skill, integration name or slug appears in the text. A

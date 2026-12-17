@@ -37,6 +37,6 @@ public interface IApiSpecIndex
         // The real index overrides this with a search that also finds the shadowed one.
         var op = GetByOperationId(operationId);
         if (op is null || string.IsNullOrWhiteSpace(api)) return op;
-        return string.Equals(op.Api, api, StringComparison.OrdinalIgnoreCase) ? op : null;
+        return string.Equals(op.Api, api, StringComparison.Ordinal) ? op : null;
     }
 }

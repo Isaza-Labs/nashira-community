@@ -1,3 +1,4 @@
+using nashira_backend.Services.Ai.Enforcement;
 using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
@@ -309,10 +310,26 @@ public sealed partial class SecretResolver : ISecretResolver
     private async Task<string?> ResolveIntegrationAsync(
         Guid id, string name, bool isGuid, string field, CancellationToken ct)
     {
-        var q = _db.Integrations.AsNoTracking().Where(i => i.IsActive);
-        var row = isGuid
-            ? await q.FirstOrDefaultAsync(i => i.IntegrationId == id, ct)
-            : await q.FirstOrDefaultAsync(i => i.Name == name, ct);
+        // Only an integration the caller may see: someone else's owner-only hub integration resolves to
+        // nothing, as one that does not exist, before its configuration is read. By name (without regard to
+        // case, as the integration_action step reads it), exactly one visible integration; two are ambiguous.
+        var q = _db.Integrations.AsNoTracking().Where(i => i.IsActive).VisibleTo(_user);
+        Data.Models.Integration? row;
+        if (isGuid) row = await q.FirstOrDefaultAsync(i => i.IntegrationId == id, ct);
+        else
+        {
+            // Compared in memory (one invariant comparison over the visible integrations' names); only the
+            // row returned is loaded. Two visible integrations with the name: ambiguous, so nothing resolves
+            // (never a guess).
+            var heads = await ConnectionVisibilityFilters.IntegrationHeads(q).ToListAsync(ct);
+            var named = heads.Where(i => string.Equals(i.Name, name, StringComparison.OrdinalIgnoreCase)).Take(2).ToList();
+            if (named.Count > 1)
+            {
+                _logger.LogWarning("secret.resolve.ambiguous source=integration name={Name}", name);
+                return null;
+            }
+            row = named.Count == 1 ? await q.FirstOrDefaultAsync(i => i.IntegrationId == named[0].IntegrationId, ct) : null;
+        }
         if (row is null || string.IsNullOrWhiteSpace(row.AuthConfig)) return null;
 
         JsonElement node;

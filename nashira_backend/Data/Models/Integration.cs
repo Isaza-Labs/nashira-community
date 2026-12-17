@@ -1,3 +1,6 @@
+using System.ComponentModel.DataAnnotations.Schema;
+using System.Text.Json.Serialization;
+
 namespace nashira_backend.Data.Models;
 
 // An external system Nashira talks to: a base URL, how to authenticate against it,
@@ -14,7 +17,7 @@ namespace nashira_backend.Data.Models;
 // stay in one store with one rotation path, and a config row is safe to export.
 // McpServer is the exception and encrypts, because OAuth refresh tokens are obtained
 // at runtime and cannot be expressed as a reference to something an admin typed.
-public class Integration : BaseModel
+public class Integration : BaseModel, IOwnedConnection
 {
     public const string StatusUnknown = "unknown";
     public const string StatusHealthy = "healthy";
@@ -73,4 +76,30 @@ public class Integration : BaseModel
     public bool Enabled { get; set; } = true;
 
     public Guid? CreatedBy { get; set; }
+
+    // Hybrid P0 ownership metadata (see ConnectionOwnership.cs). Not enforced yet.
+    // OwnerUserId: the creator; backfilled from CreatedBy, null when that is null.
+    public Guid? OwnerUserId { get; set; }
+    // ConnectionVisibility.*. "shared" is today's behaviour; new rows get "owner_only"
+    // only when Integrations:Hub is on, the row has an owner, and nobody chose a visibility
+    // (ConnectionOwnershipInterceptor).
+    private string _visibility = ConnectionVisibility.Shared;
+    public string Visibility
+    {
+        get => _visibility;
+        set
+        {
+            _visibility = value;
+            VisibilityIsExplicit = true;
+        }
+    }
+    // True once code assigned Visibility. EF reads and writes the backing field directly, so a
+    // row loaded from the database is not "explicit"; only new (Added) rows are ever looked at.
+    [NotMapped, JsonIgnore]
+    public bool VisibilityIsExplicit { get; private set; }
+    // ConnectionTrustState.*.
+    public string TrustState { get; set; } = ConnectionTrustState.Custom;
+    // ConnectionOrigin.*: "hub" rows get per-tool grants, tiers and exact-call approvals;
+    // "legacy" (the default and every existing row) keeps today's behaviour.
+    public string Origin { get; set; } = ConnectionOrigin.Legacy;
 }

@@ -278,7 +278,7 @@ public class SnippetAliasTests
         var notHttp = await handler.ExecuteAsync(Request("""{"url":"file:///etc/passwd"}"""), default);
 
         Assert.False(blocked.Success);
-        Assert.Equal("blocked", blocked.ErrorCode);
+        Assert.Equal("egress_refused", blocked.ErrorCode);
         Assert.False(notAbsolute.Success);
         Assert.Equal("bad_input", notAbsolute.ErrorCode);
         Assert.False(notHttp.Success);
@@ -380,8 +380,8 @@ public class SnippetAliasTests
             {"integration":"netbox","action":"get_device","path_params":{"id":"42"},"query_params":{"brief":"true"}}
             """), default);
 
-        Assert.Equal("blocked", canonical.ErrorCode);
-        Assert.Equal("blocked", alias.ErrorCode);
+        Assert.Equal("egress_refused", canonical.ErrorCode);
+        Assert.Equal("egress_refused", alias.ErrorCode);
         Assert.Equal("https://netbox.example.test/api/dcim/devices/42/?brief=true", canonicalUrl);
         Assert.Equal(canonicalUrl, guard.Last);
         db.Dispose();
@@ -415,14 +415,14 @@ public class SnippetAliasTests
         var bySlug = await handler.ExecuteAsync(Request("""
             {"integration":"netbox","action":"get_device","params":{"id":"42"}}
             """), default);
-        Assert.Equal("blocked", bySlug.ErrorCode);
+        Assert.Equal("egress_refused", bySlug.ErrorCode);
         Assert.Equal("https://netbox.example.test/api/dcim/devices/42/", guard.Last);
 
         guard.Last = null;
         var byName = await handler.ExecuteAsync(Request("""
             {"integration":"NetBox Production","action":"get_device","params":{"id":"42"}}
             """), default);
-        Assert.Equal("blocked", byName.ErrorCode);
+        Assert.Equal("egress_refused", byName.ErrorCode);
         Assert.Equal("https://netbox.example.test/api/dcim/devices/42/", guard.Last);
 
         // Neither is case-significant to an author typing the key by hand.
@@ -430,7 +430,7 @@ public class SnippetAliasTests
         var casing = await handler.ExecuteAsync(Request("""
             {"integration":"NETBOX","action":"get_device","params":{"id":"42"}}
             """), default);
-        Assert.Equal("blocked", casing.ErrorCode);
+        Assert.Equal("egress_refused", casing.ErrorCode);
 
         guard.Last = null;
         var unknown = await handler.ExecuteAsync(Request("""
@@ -463,7 +463,7 @@ public class SnippetAliasTests
             {"integration":"netbox","action":"get_device","params":{"id":"42"}}
             """), default);
 
-        Assert.Equal("blocked", result.ErrorCode);
+        Assert.Equal("egress_refused", result.ErrorCode);
         Assert.StartsWith("https://netbox.example.test/", guard.Last);
         db.Dispose();
     }

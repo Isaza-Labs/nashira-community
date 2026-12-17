@@ -64,6 +64,11 @@ public class AppDbContext : DbContext
     public DbSet<IntegrationAction> IntegrationActions => Set<IntegrationAction>();
     public DbSet<McpServer> McpServers => Set<McpServer>();
     public DbSet<McpTool> McpTools => Set<McpTool>();
+    public DbSet<ToolManifest> ToolManifests => Set<ToolManifest>();
+    public DbSet<ToolManifestEntry> ToolManifestEntries => Set<ToolManifestEntry>();
+    public DbSet<ToolPolicy> ToolPolicies => Set<ToolPolicy>();
+    public DbSet<ToolGrant> ToolGrants => Set<ToolGrant>();
+    public DbSet<CallApproval> CallApprovals => Set<CallApproval>();
     public DbSet<Workflow> Workflows => Set<Workflow>();
     public DbSet<SimulationResult> SimulationResults => Set<SimulationResult>();
     public DbSet<WorkflowRun> WorkflowRuns => Set<WorkflowRun>();
@@ -172,6 +177,11 @@ public class AppDbContext : DbContext
         {
             e.ToTable("ai_api_specs");
             e.HasKey(x => x.AiApiSpecId);
+            // Hybrid P0: declared so the model matches the Phase23 migration's column defaults (see the
+            // HashVersion note on audit_events): otherwise the next `migrations add` would drop them.
+            e.Property(x => x.Visibility).HasDefaultValue(ConnectionVisibility.Shared);
+            e.Property(x => x.TrustState).HasDefaultValue(ConnectionTrustState.Custom);
+            e.Property(x => x.AllowPrivateNetworkExplicit).HasDefaultValue(false);
             e.HasIndex(x => x.Api)
                 .IsUnique()
                 .HasFilter("\"IsActive\" = true");
@@ -582,19 +592,34 @@ public class AppDbContext : DbContext
 
         modelBuilder.Entity<Integration>(e =>
         {
-            e.ToTable("integrations");
+            // A live owner-only hub row always has an owner (nobody could see one without; the per-owner
+            // indexes would treat a missing owner as distinct).
+            e.ToTable("integrations", table => table.HasCheckConstraint("CK_integrations_owner_only_has_owner", ConnectionUniqueness.OwnerOnlyHasOwner));
             e.HasKey(x => x.IntegrationId);
+            // Hybrid P0: declared so the model matches the Phase23 migration's column defaults (see the
+            // HashVersion note on audit_events): otherwise the next `migrations add` would drop them.
+            e.Property(x => x.Visibility).HasDefaultValue(ConnectionVisibility.Shared);
+            e.Property(x => x.TrustState).HasDefaultValue(ConnectionTrustState.Custom);
+            // Every row that existed before hub connections is legacy.
+            e.Property(x => x.Origin).HasDefaultValue(ConnectionOrigin.Legacy);
             // Unique among LIVE integrations only. A plain unique index disagreed with
             // the application's own check, which has always scoped uniqueness to
             // `IsActive`: deleting an integration and creating another by the same name
             // passed validation and then died on the index, surfacing as a 500 with a
             // stack trace instead of anything an operator could act on. Soft-deleted
             // rows have no business reserving a name nobody can see.
-            e.HasIndex(x => x.Name).IsUnique().HasFilter("\"IsActive\"");
+            //
+            // Hybrid P1: uniqueness is per audience. Rows everyone can see (legacy, or a hub row shared
+            // with everyone) are unique among themselves; someone's owner-only hub row is unique among
+            // that owner's own. A name or slug someone else holds privately is free to everyone else, so
+            // creating or renaming never tells a caller that a row they cannot see exists.
+            e.HasIndex(x => x.Name).IsUnique().HasFilter(ConnectionUniqueness.LiveEveryoneSees);
+            e.HasIndex(x => new { x.OwnerUserId, x.Name }).IsUnique().HasFilter(ConnectionUniqueness.LiveOwnerOnly);
             // The slug is the cross-instance identity an exported bundle names, so a
             // collision has to be impossible, not merely unlikely — including against
-            // a deleted row, because an import matches on it.
-            e.HasIndex(x => x.Slug).IsUnique();
+            // a deleted row, because an import matches on it (within the same audience).
+            e.HasIndex(x => x.Slug).IsUnique().HasFilter(ConnectionUniqueness.EveryoneSees);
+            e.HasIndex(x => new { x.OwnerUserId, x.Slug }).IsUnique().HasFilter(ConnectionUniqueness.OwnerOnly);
             e.HasIndex(x => x.Type);
         });
 
@@ -613,9 +638,17 @@ public class AppDbContext : DbContext
 
         modelBuilder.Entity<McpServer>(e =>
         {
-            e.ToTable("mcp_servers");
+            e.ToTable("mcp_servers", table => table.HasCheckConstraint("CK_mcp_servers_owner_only_has_owner", ConnectionUniqueness.OwnerOnlyHasOwner));
             e.HasKey(x => x.McpServerId);
-            e.HasIndex(x => x.Name).IsUnique().HasFilter("\"IsActive\"");
+            // Hybrid P0: declared so the model matches the Phase23 migration's column defaults (see the
+            // HashVersion note on audit_events): otherwise the next `migrations add` would drop them.
+            e.Property(x => x.Visibility).HasDefaultValue(ConnectionVisibility.Shared);
+            e.Property(x => x.TrustState).HasDefaultValue(ConnectionTrustState.Custom);
+            // Every row that existed before hub connections is legacy.
+            e.Property(x => x.Origin).HasDefaultValue(ConnectionOrigin.Legacy);
+            // Unique per audience, as for integrations: a name someone else holds privately is free.
+            e.HasIndex(x => x.Name).IsUnique().HasFilter(ConnectionUniqueness.LiveEveryoneSees);
+            e.HasIndex(x => new { x.OwnerUserId, x.Name }).IsUnique().HasFilter(ConnectionUniqueness.LiveOwnerOnly);
         });
 
         modelBuilder.Entity<McpTool>(e =>
@@ -625,6 +658,66 @@ public class AppDbContext : DbContext
             e.HasIndex(x => x.McpServerId);
             e.HasIndex(x => new { x.McpServerId, x.Name }).IsUnique();
             e.Property(x => x.InputSchemaJson).HasColumnType("text");
+        });
+
+        // Hub connection enforcement (ToolEnforcement.cs).
+        modelBuilder.Entity<ToolManifest>(e =>
+        {
+            e.ToTable("tool_manifests");
+            e.HasKey(x => x.ToolManifestId);
+            e.Property(x => x.ManifestSha256).HasMaxLength(64);
+            e.HasIndex(x => new { x.ConnectionKind, x.ConnectionId, x.VersionSeq }).IsUnique();
+            // At most one active manifest per connection.
+            e.HasIndex(x => new { x.ConnectionKind, x.ConnectionId })
+                .IsUnique()
+                .HasFilter("\"Status\" = 'active'")
+                .HasDatabaseName("IX_tool_manifests_one_active");
+            e.HasMany(x => x.Entries).WithOne().HasForeignKey(x => x.ToolManifestId).OnDelete(DeleteBehavior.Cascade);
+        });
+
+        modelBuilder.Entity<ToolManifestEntry>(e =>
+        {
+            e.ToTable("tool_manifest_entries");
+            e.HasKey(x => new { x.ToolManifestId, x.ToolName });
+            e.Property(x => x.InputSchemaJson).HasColumnType("text");
+            e.Property(x => x.HintsJson).HasColumnType("text");
+            e.Property(x => x.ToolSha256).HasMaxLength(64);
+        });
+
+        modelBuilder.Entity<ToolPolicy>(e =>
+        {
+            e.ToTable("tool_policies");
+            e.HasKey(x => new { x.ConnectionKind, x.ConnectionId, x.ToolName });
+            e.Property(x => x.ReviewedManifestSha256).HasMaxLength(64);
+        });
+
+        modelBuilder.Entity<ToolGrant>(e =>
+        {
+            e.ToTable("tool_grants");
+            e.HasKey(x => x.ToolGrantId);
+            e.Property(x => x.GrantedToolSha256).HasMaxLength(64);
+            // One live grant per (connection, tool, principal). The principal is nullable ("everyone the
+            // connection is shared with"), and NULLs are distinct in a plain unique index, so the shared
+            // grant gets its own index.
+            e.HasIndex(x => new { x.ConnectionKind, x.ConnectionId, x.ToolName, x.PrincipalUserId })
+                .IsUnique()
+                .HasFilter("\"RevokedAt\" IS NULL AND \"PrincipalUserId\" IS NOT NULL")
+                .HasDatabaseName("IX_tool_grants_one_live_per_user");
+            e.HasIndex(x => new { x.ConnectionKind, x.ConnectionId, x.ToolName })
+                .IsUnique()
+                .HasFilter("\"RevokedAt\" IS NULL AND \"PrincipalUserId\" IS NULL")
+                .HasDatabaseName("IX_tool_grants_one_live_shared");
+        });
+
+        modelBuilder.Entity<CallApproval>(e =>
+        {
+            e.ToTable("call_approvals");
+            e.HasKey(x => x.ApprovalId);
+            e.Property(x => x.ToolSha256).HasMaxLength(64);
+            e.Property(x => x.ArgsSha256).HasMaxLength(64);
+            e.Property(x => x.ConfirmTextSha256).HasMaxLength(64);
+            e.Property(x => x.RedactedArgsPreview).HasColumnType("text");
+            e.HasIndex(x => new { x.RequesterUserId, x.Status });
         });
 
         modelBuilder.Entity<Workflow>(e =>
@@ -660,4 +753,14 @@ public class AppDbContext : DbContext
             e.HasIndex(x => x.WorkflowRunId);
         });
     }
+}
+
+// Hybrid P1: the audiences connection names and slugs are unique within (index filters, Postgres SQL).
+internal static class ConnectionUniqueness
+{
+    public const string OwnerOnly = "\"Origin\" = 'hub' AND \"Visibility\" = 'owner_only'";
+    public const string EveryoneSees = "NOT (" + OwnerOnly + ")";
+    public const string LiveOwnerOnly = "\"IsActive\" AND " + OwnerOnly;
+    public const string LiveEveryoneSees = "\"IsActive\" AND " + EveryoneSees;
+    public const string OwnerOnlyHasOwner = "NOT (\"IsActive\" AND " + OwnerOnly + " AND \"OwnerUserId\" IS NULL)";
 }

@@ -4,6 +4,7 @@ using System.Text.Json;
 using Microsoft.EntityFrameworkCore;
 using nashira_backend.Data.Db;
 using nashira_backend.Data.Models;
+using nashira_backend.Services.Ai.Enforcement;
 using nashira_backend.Services.Ai.Secrets;
 using nashira_backend.Services.Ai.Specs;
 using nashira_backend.Services.Net;
@@ -37,7 +38,16 @@ public sealed class RestExecutionResult
     // was wrong.
     public string? Diagnosis { get; init; }
 
+    /// <summary>The body was longer than the result cap: only its first part was read, and the body says so.</summary>
+    public bool Truncated { get; init; }
+
     public bool Success => Error is null && StatusCode is >= 200 and < 400;
+
+    /// <summary>
+    /// The operation, its spec or its integration is not there for this caller (never was, or went away, or was
+    /// hidden from them, after resolution): answered exactly as an operation that does not exist.
+    /// </summary>
+    internal bool TargetMissing { get; init; }
 }
 
 public interface IRestOperationExecutor
@@ -51,7 +61,26 @@ public interface IRestOperationExecutor
     Task<RestExecutionResult> ExecuteAsync(
         string operationId, JsonElement pathParams, JsonElement queryParams, JsonElement body,
         CancellationToken ct, string? source = null);
+
+    /// <summary>
+    /// The hub path: runs the operation only on the integration the gate allowed (<paramref name="gated"/>), still
+    /// live and still one the caller may see when its spec and configuration are read, otherwise it is an operation
+    /// that does not exist; and only while it is still the operation the gate checked (same pinned name, summary,
+    /// method and path), otherwise it is refused before anything is read or sent. The default (test doubles) runs it
+    /// as <see cref="ExecuteAsync"/>; the executor itself implements it.
+    /// </summary>
+    Task<RestExecutionResult> ExecuteGatedAsync(
+        CheckedOperation gated, string operationId, JsonElement pathParams, JsonElement queryParams, JsonElement body,
+        string? source, CancellationToken ct) =>
+        ExecuteAsync(operationId, pathParams, queryParams, body, ct, source);
 }
+
+/// <summary>
+/// A catalogued operation as the gate checked it: the integration it allowed and the operation's pinned tool hash
+/// (<see cref="ToolCallGate.OperationToolSha256"/>: its name, summary, method and path), which the caller's grant
+/// and any approval were issued for.
+/// </summary>
+public sealed record CheckedOperation(Guid ConnectionId, string ToolSha256);
 
 // Executes one operation against the live API. The target base URL + auth come
 // from the AiApiSpec row (self-contained, admin-configured). ${secret:...} refs
@@ -63,7 +92,8 @@ public interface IRestOperationExecutor
 // caller's own session bearer.
 public sealed class RestOperationExecutor : IRestOperationExecutor
 {
-    private static readonly TimeSpan RequestTimeout = TimeSpan.FromSeconds(15);
+    // Per-request budget (settable by tests only).
+    internal TimeSpan RequestTimeout { get; init; } = TimeSpan.FromSeconds(15);
 
     internal const string SelfBaseUrlKey = "Ai:SelfBaseUrl";
 
@@ -101,26 +131,38 @@ public sealed class RestOperationExecutor : IRestOperationExecutor
         _logger = logger;
     }
 
-    public async Task<RestExecutionResult> ExecuteAsync(
+    public Task<RestExecutionResult> ExecuteAsync(
         string operationId, JsonElement pathParams, JsonElement queryParams, JsonElement body,
-        CancellationToken ct, string? source = null)
-    {
-        using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-        cts.CancelAfter(RequestTimeout);
+        CancellationToken ct, string? source = null) =>
+        RunAsync(null, operationId, pathParams, queryParams, body, ct, source);
 
-        await _index.EnsureLoadedAsync(cts.Token);
-        var op = _index.GetByOperationId(operationId, source);
+    public Task<RestExecutionResult> ExecuteGatedAsync(
+        CheckedOperation gated, string operationId, JsonElement pathParams, JsonElement queryParams, JsonElement body,
+        string? source, CancellationToken ct) =>
+        RunAsync(gated, operationId, pathParams, queryParams, body, ct, source);
+
+    private async Task<RestExecutionResult> RunAsync(
+        CheckedOperation? gated, string operationId, JsonElement pathParams, JsonElement queryParams, JsonElement body,
+        CancellationToken ct, string? source)
+    {
+        using var cts = RequestBudget.Start(ct, RequestTimeout);
+
+        // The shared resolution, visible specs only: a hidden spec is never run from here.
+        var op = await Specs.OperationResolution.ResolveAsync(_db, _index, _user, operationId, source, includeHidden: false, cts.Token);
         if (op is null)
             // Naming both is the point: with a source given, "not found" means this source
             // does not define it, and falling back to another one would be the silent
             // mis-resolution the scope exists to prevent.
-            return Fail(string.IsNullOrWhiteSpace(source)
-                ? $"operation '{operationId}' not found"
-                : $"operation '{operationId}' not found in source '{source}'");
+            return OperationNotFound(operationId, source);
 
+        // The spec, its configuration and its credentials are read only if the caller may see it now (unbound, or
+        // bound to a live integration the caller may see), decided in the query that reads it; on the hub path,
+        // only the spec of the integration the gate allowed. Otherwise the operation does not exist for them.
         var spec = await _db.AiApiSpecs.AsNoTracking()
-            .FirstOrDefaultAsync(s => s.Api == op.Api && s.IsActive, cts.Token);
-        if (spec is null) return Fail($"spec '{op.Api}' not available");
+            .Where(s => s.Api == op.Api && s.IsActive)
+            .VisibleTo(_db.Integrations, _user)
+            .FirstOrDefaultAsync(cts.Token);
+        if (spec is null || (gated is not null && spec.IntegrationId != gated.ConnectionId)) return OperationNotFound(operationId, source);
 
         // A spec linked to an integration inherits that integration's base URL and
         // credentials, so NetBox is configured once instead of once per spec. The
@@ -130,7 +172,27 @@ public sealed class RestOperationExecutor : IRestOperationExecutor
         if (spec.IntegrationId is { } integrationId)
         {
             integration = await _db.Integrations.AsNoTracking()
-                .FirstOrDefaultAsync(i => i.IntegrationId == integrationId && i.IsActive, cts.Token);
+                .Where(i => i.IntegrationId == integrationId && i.IsActive)
+                .VisibleTo(_user)
+                .FirstOrDefaultAsync(cts.Token);
+            // Gone, or hidden from the caller, since the operation was resolved: the spec goes with it. Never
+            // another base URL or the self base URL in its place.
+            if (integration is null) return OperationNotFound(operationId, source);
+            // A hub integration's operations run only through the gate: one that became hub-bound after an ungated
+            // caller resolved it is not there for that caller (a retry resolves it again, through the gate).
+            if (gated is null && integration.Origin == ConnectionOrigin.Hub)
+            {
+                _logger.LogWarning("rest.executor.hub_operation_ungated operation_id={OperationId}", operationId);
+                return OperationNotFound(operationId, source);
+            }
+            // The spec changed since the gate checked the operation (another method, path or summary under the same
+            // id): what the grant and any approval were issued for is not what would be sent. Refused, final, before
+            // any credential is read or anything is sent.
+            if (gated is not null && ToolCallGate.OperationToolSha256(op) != gated.ToolSha256)
+            {
+                _logger.LogWarning("rest.executor.operation_changed operation_id={OperationId}", operationId);
+                return Fail(ToolCallRefusal.Message(ToolCallRefusal.ManifestMismatch), ToolCallRefusal.ManifestMismatch);
+            }
             if (integration is { Enabled: false })
                 return Fail($"integration '{integration.Name}' is disabled");
         }
@@ -192,7 +254,13 @@ public sealed class RestOperationExecutor : IRestOperationExecutor
         if (!isSelfCall)
         {
             try { _urlGuard.EnsureSafe(fullUrl, allowPrivate); }
-            catch (InvalidOperationException ex) { return Fail(ex.Message); }
+            catch (InvalidOperationException ex)
+            {
+                // Final and coded (no self-correction or retry), fixed text without host or address.
+                var refused = EgressRefusedException.FromGuardDenial(ex);
+                _logger.LogWarning("rest.executor.url_refused operation_id={OperationId} reason={Reason}", operationId, refused.Reason);
+                return Fail(refused.PublicMessage, EgressRefusedException.Code);
+            }
         }
 
         using var msg = new HttpRequestMessage(new HttpMethod(op.Method), fullUrl);
@@ -222,6 +290,24 @@ public sealed class RestOperationExecutor : IRestOperationExecutor
             {
                 await _integrationAuth.ApplyAsync(msg, integration, cts.Token);
             }
+            catch (Exception ex) when (CallerCancellation.Applies(ct))
+            {
+                // The caller stopped waiting: cancellation, not a refusal or a timeout result.
+                CallerCancellation.Throw(ex, ct);
+                throw;
+            }
+            catch (ConnectionGoneException)
+            {
+                // The integration went away, or out of the caller's sight, before its credential was read:
+                // nothing was read or sent, and the operation does not exist for this caller.
+                return OperationNotFound(operationId, source);
+            }
+            catch (Exception ex) when (EgressRefusedException.Find(ex) is { } authRefused)
+            {
+                _logger.LogWarning("rest.executor.auth_egress_refused operation_id={OperationId} reason={Reason}",
+                    operationId, authRefused.Reason);
+                return Fail($"authentication did not complete: {authRefused.PublicMessage}", EgressRefusedException.Code);
+            }
             catch (RedirectRefusedException ex)
             {
                 // The token endpoint redirected, before the API was called at all. Same final
@@ -232,6 +318,13 @@ public sealed class RestOperationExecutor : IRestOperationExecutor
                 return Fail(
                     $"authentication did not complete: the OAuth token endpoint answered HTTP {ex.StatusCode} " +
                     "with a redirect; configure the final token URL", RedirectRefusedException.Code);
+            }
+            catch (OperationCanceledException) when (!CallerCancellation.Applies(ct))
+            {
+                // A budget (this request's, or the token request's own) ran out while authenticating,
+                // with no redirect in hand: the same retryable timeout as for the API call itself. A
+                // cut-off redirect check never reaches here: the token request reports it as a refusal.
+                return Fail($"request timed out after {RequestTimeout.TotalSeconds:n0}s");
             }
         }
         else if (!applied && specDeclaresAuth)
@@ -244,19 +337,31 @@ public sealed class RestOperationExecutor : IRestOperationExecutor
                 op.Api, spec.AuthType);
         }
 
-        var client = _httpFactory.CreateClient(verifySsl ? "rest_call" : "rest_call_insecure");
+        // Self-calls use the trusted self-call transport, which may reach loopback but only the
+        // Ai:SelfBaseUrl endpoint; everything else uses the pinned client for the spec's policy.
+        var client = _httpFactory.CreateClient(isSelfCall
+            ? (verifySsl ? EgressClients.RestSelf : EgressClients.RestSelfInsecure)
+            : EgressClients.Name(verifySsl ? "rest_call" : "rest_call_insecure", allowPrivate));
 
-        var host = string.Empty;
-        try { host = new Uri(fullUrl).Host; } catch { /* best effort */ }
+        // The executor's log lines carry the operation id and fixed fields, not the request's host:
+        // a host logged here would also stand next to a connect-time refusal of that host.
         var sw = System.Diagnostics.Stopwatch.StartNew();
         _logger.LogInformation(
-            "rest.executor.begin operation_id={OperationId} method={Method} host={Host} self_call={SelfCall}",
-            operationId, op.Method, host, isSelfCall);
+            "rest.executor.begin operation_id={OperationId} method={Method} self_call={SelfCall}",
+            operationId, op.Method, isSelfCall);
 
         try
         {
-            using var resp = await client.SendAsync(msg, cts.Token);
-            var raw = await resp.Content.ReadAsStringAsync(cts.Token);
+            // Headers first, then at most the result cap of the body: a large (or endless) answer is never buffered
+            // whole. What is past the cap is not read at all; disposing the response drops the rest.
+            using var resp = await client.SendGuardedAsync(msg, HttpCompletionOption.ResponseHeadersRead, cts.Token, ct);
+            var (raw, truncated) = await ReadBoundedAsync(resp.Content, ResultScreening.MaxResultChars, cts.Token);
+            // A cut body keeps only what can be screened whole: the cut can leave the start of a secret that no longer
+            // looks like one, so what is unfinished at the cut is dropped, and a body that cannot be cut back safely
+            // (not text, not decodable, not lexable) is withheld entirely.
+            var kept = truncated && TruncatedText.Textual(resp.Content.Headers.ContentType?.MediaType) ? TruncatedText.SafePrefix(raw) : null;
+            if (truncated)
+                _logger.LogInformation("rest.executor.truncated operation_id={OperationId} withheld={Withheld}", operationId, kept is null);
 
             var headers = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
             foreach (var h in resp.Headers) headers[h.Key] = string.Join(", ", h.Value);
@@ -279,35 +384,54 @@ public sealed class RestOperationExecutor : IRestOperationExecutor
                     + "unrecognised scheme looks like, not a bad secret — check the integration's auth method "
                     + "rather than the token. NetBox and other Django REST Framework APIs require 'Token'.";
                 _logger.LogWarning(
-                    "rest.executor.auth_scheme_suspect operation_id={OperationId} host={Host} status={Status} scheme={Scheme}",
-                    operationId, host, (int)resp.StatusCode, msg.Headers.Authorization!.Scheme);
+                    "rest.executor.auth_scheme_suspect operation_id={OperationId} status={Status} scheme={Scheme}",
+                    operationId, (int)resp.StatusCode, msg.Headers.Authorization!.Scheme);
             }
 
             return new RestExecutionResult
             {
                 Method = op.Method,
                 StatusCode = (int)resp.StatusCode,
-                Body = TryParseJson(raw),
+                // A cut body is never parsed (its prefix could still read as different JSON): it is text, marked.
+                Body = truncated ? JsonSerializer.SerializeToElement(new { raw = (kept ?? string.Empty) + TruncatedMarker }) : TryParseJson(raw),
+                Truncated = truncated,
                 Headers = headers,
                 Diagnosis = diagnosis,
             };
         }
-        catch (OperationCanceledException) when (cts.IsCancellationRequested && !ct.IsCancellationRequested)
+        catch (Exception ex) when (CallerCancellation.Applies(ct))
         {
+            // The caller stopped waiting: cancellation, not a refusal or a timeout result.
+            CallerCancellation.Throw(ex, ct);
+            throw;
+        }
+        catch (OperationCanceledException) when (cts.IsCancellationRequested && !CallerCancellation.Applies(ct))
+        {
+            // This request's budget ran out, whatever budget the caller's own token belongs to: a
+            // timeout, as when authentication runs out of time above.
             return Fail($"request timed out after {RequestTimeout.TotalSeconds:n0}s");
         }
         catch (RedirectRefusedException ex)
         {
-            // A redirect will not go away on a retry; say what to change instead.
+            // A redirect will not go away on a retry; say what to change instead. Logged with the
+            // operation id and the refusal's fields only.
             _logger.LogWarning(
-                "rest.executor.redirect_refused operation_id={OperationId} host={Host} status={Status} reason={Reason}",
-                operationId, host, ex.StatusCode, ex.Reason);
+                "rest.executor.redirect_refused operation_id={OperationId} status={Status} reason={Reason}",
+                operationId, ex.StatusCode, ex.Reason);
             return Fail($"{ex.Message} (the server answered HTTP {ex.StatusCode})", RedirectRefusedException.Code);
+        }
+        catch (HttpRequestException ex) when (EgressRefusedException.Find(ex) is { } refused)
+        {
+            _logger.LogWarning(
+                "rest.executor.egress_refused operation_id={OperationId} reason={Reason}",
+                operationId, refused.Reason);
+            return Fail(refused.PublicMessage, EgressRefusedException.Code);
         }
         catch (HttpRequestException ex)
         {
-            _logger.LogError(ex, "rest.executor.http_error operation_id={OperationId} host={Host}", operationId, host);
-            return Fail($"http error: {ex.Message}");
+            // The exception's message names host:port, so only its type is logged.
+            _logger.LogError("rest.executor.http_error operation_id={OperationId} error={Error}", operationId, ex.GetType().Name);
+            return Fail($"http error: {Net.TransportFailure.Describe(ex)}");
         }
     }
 
@@ -426,10 +550,13 @@ public sealed class RestOperationExecutor : IRestOperationExecutor
     // exists for installs where the backend is only reachable through a proxy.
     internal static string ResolveSelfBaseUrl(IConfiguration config)
     {
+        // Only an UNSET value takes the default. A configured value that strips to nothing ("/api",
+        // "/") is returned as it is, so the boot check (EgressStartupCheck) refuses it instead of the
+        // backend silently calling the default address.
         var configured = config[SelfBaseUrlKey]?.Trim();
-        var value = StripTrailingApiSegment(
-            string.IsNullOrWhiteSpace(configured) ? DefaultSelfBaseUrl : configured);
-        return value.Length > 0 ? value : DefaultSelfBaseUrl;
+        return string.IsNullOrWhiteSpace(configured)
+            ? StripTrailingApiSegment(DefaultSelfBaseUrl)
+            : StripTrailingApiSegment(configured);
     }
 
     // The shipped na_* documents carry absolute paths that already begin with /api —
@@ -451,7 +578,9 @@ public sealed class RestOperationExecutor : IRestOperationExecutor
         Uri.TryCreate(a, UriKind.Absolute, out var ua)
         && Uri.TryCreate(b, UriKind.Absolute, out var ub)
         && string.Equals(ua.Scheme, ub.Scheme, StringComparison.OrdinalIgnoreCase)
-        && string.Equals(ua.Host, ub.Host, StringComparison.OrdinalIgnoreCase)
+        // IdnHost, as the self-call transport compares: a Unicode and a punycode
+        // spelling of one host are one origin, and a homoglyph is not.
+        && string.Equals(ua.IdnHost, ub.IdnHost, StringComparison.OrdinalIgnoreCase)
         && ua.Port == ub.Port;
 
     private static string CombineUrl(string baseUrl, string path, List<KeyValuePair<string, string>> query)
@@ -462,12 +591,66 @@ public sealed class RestOperationExecutor : IRestOperationExecutor
         return joined.Contains('?', StringComparison.Ordinal) ? joined + "&" + qs : joined + "?" + qs;
     }
 
+    internal const string TruncatedMarker = "…[truncated]";
+
+    /// <summary>
+    /// The body as text, reading at most <paramref name="maxBytes"/> bytes of it (plus one, to know there is more):
+    /// truncated when the body is longer. Decoded with the declared charset (UTF-8 otherwise); a character cut at the
+    /// end is dropped.
+    /// </summary>
+    internal static async Task<(string Text, bool Truncated)> ReadBoundedAsync(HttpContent content, int maxBytes, CancellationToken ct)
+    {
+        await using var stream = await content.ReadAsStreamAsync(ct);
+        using var kept = new MemoryStream();
+        var buffer = new byte[16 * 1024];
+        var truncated = false;
+        while (true)
+        {
+            var room = maxBytes + 1 - (int)kept.Length;
+            var n = await stream.ReadAsync(buffer.AsMemory(0, Math.Min(buffer.Length, room)), ct);
+            if (n == 0) break;
+            kept.Write(buffer, 0, n);
+            if (kept.Length > maxBytes)
+            {
+                truncated = true;
+                kept.SetLength(maxBytes);
+                break;
+            }
+        }
+        Encoding encoding;
+        try
+        {
+            encoding = content.Headers.ContentType?.CharSet is { Length: > 0 } charset
+                ? Encoding.GetEncoding(charset.Trim('"'))
+                : Encoding.UTF8;
+        }
+        catch (ArgumentException)
+        {
+            encoding = Encoding.UTF8;
+        }
+        kept.Position = 0;
+        using var reader = new StreamReader(kept, encoding, detectEncodingFromByteOrderMarks: true);
+        var text = await reader.ReadToEndAsync(ct);
+        return (truncated ? text.TrimEnd('�') : text, truncated);
+    }
+
     private static JsonElement TryParseJson(string raw)
     {
         if (string.IsNullOrWhiteSpace(raw)) return JsonDocument.Parse("null").RootElement.Clone();
         try { return JsonDocument.Parse(raw).RootElement.Clone(); }
         catch { return JsonSerializer.SerializeToElement(new { raw }); }
     }
+
+    // An operation id that names nothing (in this source, when one is given).
+    internal static RestExecutionResult OperationNotFound(string operationId, string? source) => new()
+    {
+        StatusCode = 0,
+        Body = JsonDocument.Parse("null").RootElement.Clone(),
+        Error = string.IsNullOrWhiteSpace(source)
+            ? $"operation '{operationId}' not found"
+            : $"operation '{operationId}' not found in source '{source}'",
+        TargetMissing = true,
+    };
 
     private static RestExecutionResult Fail(string error, string? code = null) => new()
     {

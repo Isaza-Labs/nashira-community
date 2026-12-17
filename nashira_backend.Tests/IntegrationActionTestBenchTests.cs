@@ -110,7 +110,7 @@ public class IntegrationActionTestBenchTests
             Perm(gone.UserId, "integration:netbox", read: true));
         await db.SaveChangesAsync();
 
-        var controller = new PermissionsController(db, new Admin(), new PermissionCatalog(db), new RecordingAudit());
+        var controller = new PermissionsController(db, new Admin(), new PermissionCatalog(db, new Admin()), new RecordingAudit());
         var result = await controller.GetForTarget($"integration:{integration.Slug}", default);
 
         var rows = Assert.IsAssignableFrom<IEnumerable<TargetPermissionItem>>(
@@ -124,7 +124,7 @@ public class IntegrationActionTestBenchTests
     public async Task Permissions_for_an_unknown_target_are_not_found()
     {
         await using var db = Db();
-        var controller = new PermissionsController(db, new Admin(), new PermissionCatalog(db), new RecordingAudit());
+        var controller = new PermissionsController(db, new Admin(), new PermissionCatalog(db, new Admin()), new RecordingAudit());
 
         await Assert.ThrowsAsync<NotFoundException>(() => controller.GetForTarget("integration:nope", default));
     }

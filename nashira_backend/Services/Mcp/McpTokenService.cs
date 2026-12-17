@@ -12,6 +12,25 @@ namespace nashira_backend.Services.Mcp;
 public interface IMcpTokenService
 {
     Task<string?> GetValidAccessTokenAsync(McpServer server, CancellationToken ct);
+
+    /// <summary>
+    /// The token, with the server's stored configuration re-read only through <paramref name="scope"/> (null: the
+    /// server while it is live); <see cref="Ai.Enforcement.ConnectionGoneException"/>, with no refresh or grant,
+    /// when it is no longer there for the caller. McpTokenService implements it; the default serves test doubles.
+    /// </summary>
+    Task<string?> GetValidAccessTokenAsync(McpServer server, McpCallScope? scope, CancellationToken ct) =>
+        GetValidAccessTokenAsync(server, ct);
+}
+
+/// <summary>
+/// An OAuth-configured MCP server has no usable token: the refresh failed or timed out, or only an administrator can
+/// authorize it again. The call is not sent at all (never without a bearer). Final, with fixed text: nothing of the
+/// token endpoint's answer or of any token is in it.
+/// </summary>
+public sealed class McpAuthUnavailableException() : nashira_backend.Exceptions.DomainException(FailureCode,
+    "the MCP server's authorization is not available; an administrator has to authorize it again", StatusCodes.Status409Conflict)
+{
+    public const string FailureCode = "mcp_auth_unavailable";
 }
 
 // OAuth client-credentials tokens for MCP servers.
@@ -24,11 +43,15 @@ public interface IMcpTokenService
 public sealed class McpTokenService : IMcpTokenService
 {
     private static readonly TimeSpan ExpiryMargin = TimeSpan.FromSeconds(60);
-    private static readonly TimeSpan RequestTimeout = TimeSpan.FromSeconds(15);
+    // Per-request budget (settable by tests only).
+    internal TimeSpan RequestTimeout { get; init; } = TimeSpan.FromSeconds(15);
 
     // One grant in flight per server; a burst of tool calls on an expired token
-    // would otherwise fire N identical grants.
-    private readonly SemaphoreSlim _gate = new(1, 1);
+    // would otherwise fire N identical grants. Per server, not global: one slow token
+    // endpoint must not hold every other server's calls until their deadlines pass.
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<Guid, SemaphoreSlim> _gates = new();
+
+    private SemaphoreSlim GateFor(Guid serverId) => _gates.GetOrAdd(serverId, static _ => new SemaphoreSlim(1, 1));
 
     private readonly IServiceScopeFactory _scopes;
     private readonly ISecretProtector _protector;
@@ -49,19 +72,26 @@ public sealed class McpTokenService : IMcpTokenService
         _logger = logger;
     }
 
-    public async Task<string?> GetValidAccessTokenAsync(McpServer server, CancellationToken ct)
+    public Task<string?> GetValidAccessTokenAsync(McpServer server, CancellationToken ct) =>
+        GetValidAccessTokenAsync(server, null, ct);
+
+    public async Task<string?> GetValidAccessTokenAsync(McpServer server, McpCallScope? scope, CancellationToken ct)
     {
         var auth = McpAuthConfigCodec.Decrypt(server.AuthConfigEncrypted, _protector);
         if (IsUsable(auth, server.AuthType)) return auth.AccessToken;
 
-        await _gate.WaitAsync(ct);
+        var gate = GateFor(server.McpServerId);
+        await gate.WaitAsync(ct);
         try
         {
-            // Re-read: another caller may have refreshed and persisted while we waited.
-            using var scope = _scopes.CreateScope();
-            var db = scope.ServiceProvider.GetRequiredService<AppDbContext>();
-            var row = await db.McpServers.FirstOrDefaultAsync(s => s.McpServerId == server.McpServerId, ct);
-            if (row is null) return null;
+            // Re-read: another caller may have refreshed and persisted while we waited. Only while the server
+            // is still there for the caller (live, and the one the scope allows), decided in the query that
+            // reads it: gone since it was loaded, or while this call waited its turn, it is a missing server, and
+            // nothing of it is decrypted, refreshed or granted.
+            using var services = _scopes.CreateScope();
+            var db = services.ServiceProvider.GetRequiredService<AppDbContext>();
+            var row = await McpCallScope.Live(db.McpServers, server.McpServerId, scope).FirstOrDefaultAsync(ct);
+            if (row is null) throw new Ai.Enforcement.ConnectionGoneException();
 
             auth = McpAuthConfigCodec.Decrypt(row.AuthConfigEncrypted, _protector);
             if (IsUsable(auth, server.AuthType))
@@ -88,7 +118,7 @@ public sealed class McpTokenService : IMcpTokenService
         }
         finally
         {
-            _gate.Release();
+            gate.Release();
         }
     }
 
@@ -102,7 +132,7 @@ public sealed class McpTokenService : IMcpTokenService
         if (string.IsNullOrEmpty(auth.RefreshToken))
         {
             await MarkNeedsAuthorizationAsync(server, row, db, ct);
-            return null;
+            throw new McpAuthUnavailableException();
         }
 
         try
@@ -131,9 +161,9 @@ public sealed class McpTokenService : IMcpTokenService
         catch (OperationCanceledException)
         {
             // Transient timeout — don't downgrade the server's status; the next
-            // call retries.
+            // call retries. This one is not sent: without a token it would go out with no bearer.
             _logger.LogWarning("mcp.oauth.token_refresh_timeout server={Server}", server.McpServerId);
-            return null;
+            throw new McpAuthUnavailableException();
         }
         catch (RedirectRefusedException ex)
         {
@@ -147,11 +177,24 @@ public sealed class McpTokenService : IMcpTokenService
                 server.McpServerId, ex.StatusCode, ex.Reason);
             throw;
         }
+        catch (Exception ex) when (EgressRefusedException.Find(ex) is { } refused)
+        {
+            // The token or metadata endpoint's address was refused by the egress policy. Like a refused
+            // redirect this is configuration, not an expired grant: the status is left alone, and the
+            // refusal goes to the caller (returning null would send the MCP request without a bearer).
+            _logger.LogWarning(
+                "mcp.oauth.token_egress_refused server={Server} reason={Reason}", server.McpServerId, refused.Reason);
+            // The refusal itself goes up (fixed text): the transport exception around it names the host.
+            System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(refused).Throw();
+            throw; // unreachable
+        }
         catch (Exception ex)
         {
-            _logger.LogWarning(ex, "mcp.oauth.token_resolve_failed server={Server}", server.McpServerId);
+            // The exception's type only: its text (or an inner one's) may carry the endpoint's answer.
+            _logger.LogWarning("mcp.oauth.token_resolve_failed server={Server} error={Error}", server.McpServerId, ex.GetType().Name);
             await MarkNeedsAuthorizationAsync(server, row, db, ct);
-            return null;
+            // Not null: the factory would build the connection without a bearer. The call fails, final.
+            throw new McpAuthUnavailableException();
         }
     }
 
@@ -193,7 +236,7 @@ public sealed class McpTokenService : IMcpTokenService
             throw new InvalidOperationException(
                 $"MCP server '{server.Name}' uses oauth_client_credentials but has no token_url");
 
-        _urlGuard.EnsureSafe(auth.TokenUrl!, allowPrivate: server.AllowPrivateNetwork);
+        await _urlGuard.EnsureAllowedAsync(auth.TokenUrl!, server.AllowPrivateNetwork, ct);
 
         var form = new Dictionary<string, string> { ["grant_type"] = "client_credentials" };
         if (!string.IsNullOrEmpty(auth.Scope)) form["scope"] = auth.Scope!;
@@ -206,13 +249,11 @@ public sealed class McpTokenService : IMcpTokenService
             "Basic",
             Convert.ToBase64String(Encoding.UTF8.GetBytes($"{auth.ClientId}:{auth.ClientSecret}")));
 
-        using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-        cts.CancelAfter(RequestTimeout);
+        using var cts = RequestBudget.Start(ct, RequestTimeout);
 
-        var client = _httpFactory.CreateClient(
-            server.TlsSkipVerify ? McpHttpClients.Insecure : McpHttpClients.Secure);
+        var client = _httpFactory.CreateClient(McpHttpClients.For(server.TlsSkipVerify, server.AllowPrivateNetwork));
 
-        using var response = await client.SendAsync(request, cts.Token);
+        using var response = await client.SendGuardedAsync(request, cts.Token, ct);
         var body = await response.Content.ReadAsStringAsync(cts.Token);
         if (!response.IsSuccessStatusCode)
         {

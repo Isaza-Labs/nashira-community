@@ -10,7 +10,8 @@ using IntegrationEntity = nashira_backend.Data.Models.Integration;
 
 namespace nashira_backend.Services.Notifications;
 
-public sealed record NotificationResult(bool Success, int? StatusCode, string? Error, int Attempts, int ElapsedMs);
+// ErrorCode is egress_refused or redirect_refused for a refusal by policy, and null otherwise.
+public sealed record NotificationResult(bool Success, int? StatusCode, string? Error, int Attempts, int ElapsedMs, string? ErrorCode = null);
 
 public interface INotificationDispatcher
 {
@@ -38,7 +39,8 @@ public sealed class NotificationDispatcher : INotificationDispatcher
 {
     private const int MaxAttempts = 3;
     private const int PreviewChars = 500;
-    private static readonly TimeSpan Timeout = TimeSpan.FromSeconds(15);
+    // Per-attempt budget (settable by tests only).
+    internal TimeSpan Timeout { get; init; } = TimeSpan.FromSeconds(15);
 
     private readonly AppDbContext _db;
     private readonly ISecretProtector _protector;
@@ -110,6 +112,19 @@ public sealed class NotificationDispatcher : INotificationDispatcher
         int? lastStatus = null;
         var attemptsMade = 0;
 
+        // The guarded client refuses to follow a redirect, and a redirect will not go away on a retry.
+        // Recorded as a failed delivery so the channel's health and delivery history say so. Fixed
+        // text: the Location header belongs to the remote server, and the request URL is the
+        // webhook's secret.
+        NotificationResult RedirectRefused(int attempt)
+        {
+            _logger.LogWarning("notifications.redirect_refused channel={Channel} attempt={Attempt}", channel.Name, attempt);
+            sw.Stop();
+            return new NotificationResult(
+                false, null, "redirect refused; configure the channel's final webhook URL",
+                attempt, (int)sw.ElapsedMilliseconds, RedirectRefusedException.Code);
+        }
+
         for (var attempt = 1; attempt <= MaxAttempts; attempt++)
         {
             attemptsMade = attempt;
@@ -122,9 +137,13 @@ public sealed class NotificationDispatcher : INotificationDispatcher
             }
             catch (InvalidOperationException ex)
             {
-                // A blocked target will not unblock on a retry.
+                // A blocked target will not unblock on a retry. Fixed text: the URL is the channel's
+                // secret, and the guard's reason category is logged with the channel.
+                var refused = EgressRefusedException.FromGuardDenial(ex);
+                _logger.LogWarning("notifications.url_refused channel={Channel} reason={Reason}", channel.Name, refused.Reason);
                 sw.Stop();
-                return new NotificationResult(false, null, ex.Message, attempt, (int)sw.ElapsedMilliseconds);
+                return new NotificationResult(false, null, refused.PublicMessage, attempt, (int)sw.ElapsedMilliseconds,
+                    EgressRefusedException.Code);
             }
 
             using var request = new HttpRequestMessage(HttpMethod.Post, url)
@@ -133,13 +152,13 @@ public sealed class NotificationDispatcher : INotificationDispatcher
             };
             ApplyHeaders(request, channel.HeadersJson);
 
-            using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-            cts.CancelAfter(Timeout);
+            using var cts = RequestBudget.Start(ct, Timeout);
 
             try
             {
-                var client = _httpFactory.CreateClient(NotificationHttpClients.Name);
-                using var response = await client.SendAsync(request, cts.Token);
+                var client = _httpFactory.CreateClient(
+                    EgressClients.Name(NotificationHttpClients.Name, channel.AllowPrivateNetwork));
+                using var response = await client.SendGuardedAsync(request, cts.Token, ct);
                 var code = (int)response.StatusCode;
 
                 if (response.IsSuccessStatusCode)
@@ -164,23 +183,25 @@ public sealed class NotificationDispatcher : INotificationDispatcher
             {
                 lastError = $"timed out after {Timeout.TotalSeconds:0}s";
             }
+            catch (HttpRequestException ex) when (EgressRefusedException.Find(ex) is { } refused)
+            {
+                // The egress policy refused the webhook's address. A retry would be refused again, so it
+                // is recorded once as a failed delivery. Fixed text: the URL is the channel's secret.
+                _logger.LogWarning(
+                    "notifications.egress_refused channel={Channel} attempt={Attempt} reason={Reason}",
+                    channel.Name, attempt, refused.Reason);
+                sw.Stop();
+                return new NotificationResult(
+                    false, null, refused.PublicMessage, attempt, (int)sw.ElapsedMilliseconds, EgressRefusedException.Code);
+            }
             catch (HttpRequestException ex)
             {
-                lastError = ex.Message;
+                // Fixed text: the message names the webhook's host:port, and the URL is the channel's secret.
+                lastError = Net.TransportFailure.Describe(ex);
             }
             catch (RedirectRefusedException)
             {
-                // The guarded client refuses to follow a redirect, and a redirect will
-                // not go away on a retry. Record it as a failed delivery so the channel's
-                // health and delivery history say so. The message is fixed text: the
-                // Location header belongs to the remote server, and the request URL is
-                // the webhook's secret.
-                _logger.LogWarning(
-                    "notifications.redirect_refused channel={Channel} attempt={Attempt}", channel.Name, attempt);
-                sw.Stop();
-                return new NotificationResult(
-                    false, null, "redirect refused; configure the channel's final webhook URL",
-                    attempt, (int)sw.ElapsedMilliseconds);
+                return RedirectRefused(attempt);
             }
             catch (InvalidOperationException ex)
             {

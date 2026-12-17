@@ -38,6 +38,24 @@ public sealed class SseAgentEventSink : IAgentEventSink
     public Task ConfirmationRequiredAsync(string name, JsonElement args, string tier, CancellationToken ct)
         => WriteAsync(new { type = "confirmation_required", name, args, tier }, ct);
 
+    // The same frame for an exact-call approval: the approval id and what it covers, with a redacted
+    // preview of the arguments instead of the arguments.
+    public Task ApprovalRequiredAsync(string name, Enforcement.ApprovalTicket ticket, CancellationToken ct)
+        => WriteAsync(new
+        {
+            type = "confirmation_required",
+            name,
+            tier = ticket.Tier,
+            approval_id = ticket.ApprovalId,
+            exact_call = true,
+            connection = ticket.ConnectionName,
+            tool = ticket.ToolName,
+            hint_tier = ticket.HintTier,
+            args_preview = ticket.RedactedArgsPreview,
+            expires_at = ticket.ExpiresAt,
+            confirm_text = ticket.ConfirmText,
+        }, ct);
+
     public Task DoneAsync(int tokensIn, int tokensOut, int cacheRead, int iterations, CancellationToken ct)
         => WriteAsync(new
         {

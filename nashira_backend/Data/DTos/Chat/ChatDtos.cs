@@ -11,6 +11,8 @@ public class ChatRequest
     [JsonPropertyName("attachments")] public List<ChatAttachment>? Attachments { get; set; }
     // Tool names the user has approved for this turn (governance confirmation).
     [JsonPropertyName("approvals")] public List<string>? Approvals { get; set; }
+    // Exact-call approvals (hub tools) the user decided, by id. A name in `approvals` never approves a hub tool.
+    [JsonPropertyName("approval_ids")] public List<Guid>? ApprovalIds { get; set; }
 
     // Which configured provider should answer, and optionally which of its models.
     // Both optional: omitted, the turn keeps whatever the conversation already used,

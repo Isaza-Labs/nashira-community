@@ -2,6 +2,7 @@
 	import ChatMarkdown from './ChatMarkdown.svelte';
 	import ChatToolCalls from './ChatToolCalls.svelte';
 	import ChatThinkingDots from './ChatThinkingDots.svelte';
+	import CallApprovalCard from './CallApprovalCard.svelte';
 	import type { ChatMessage } from '$lib/stores/chat.svelte';
 	import { Button, toast } from '$lib/components/ui';
 	import { toolLabel } from '$lib/utils/tool-labels';
@@ -11,11 +12,13 @@
 	let {
 		message,
 		onapprove,
-		oncancel
+		oncancel,
+		ondecide
 	}: {
 		message: ChatMessage;
 		onapprove?: (messageId: number, toolName: string) => void;
 		oncancel?: (messageId: number) => void;
+		ondecide?: (messageId: number, approve: boolean, confirmText?: string) => void;
 	} = $props();
 
 	const isUser = $derived(message.role === 'user');
@@ -100,7 +103,15 @@
 				</div>
 			{/if}
 
-			{#if message.confirmation && !message.confirmation.resolved}
+			{#if message.confirmation?.exactCall && !message.confirmation.resolved}
+				<!-- A hub connection's call: approved as this exact call, never by name. -->
+				<CallApprovalCard
+					call={message.confirmation.exactCall}
+					deciding={message.confirmation.deciding}
+					error={message.confirmation.decisionError}
+					ondecide={(approve, text) => ondecide?.(message.id, approve, text)}
+				/>
+			{:else if message.confirmation && !message.confirmation.resolved}
 				{@const conf = message.confirmation}
 				{@const elevated = conf.tier === 'elevated_confirm'}
 				<!-- elevated_confirm marks the platform's highest-impact actions

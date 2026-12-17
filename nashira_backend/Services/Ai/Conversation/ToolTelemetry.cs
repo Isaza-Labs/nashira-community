@@ -5,8 +5,9 @@ namespace nashira_backend.Services.Ai.Conversation;
 
 // One tool call as it will be recorded: the arguments that went out, whether it
 // worked, and what came back.
+// Untrusted: the result is a hub connection's data (screened, read by the model only inside a fence).
 public sealed record ToolTelemetryEntry(
-    string Name, JsonElement Arguments, bool Ok, JsonElement Result, int ElapsedMs);
+    string Name, JsonElement Arguments, bool Ok, JsonElement Result, int ElapsedMs, bool Untrusted = false);
 
 // Turns tool calls into something safe and bounded to store.
 //
@@ -50,7 +51,7 @@ public static class ToolTelemetry
                 ["ok"] = c.Ok,
                 ["elapsed_ms"] = c.ElapsedMs,
                 ["arguments"] = Redact(c.Arguments, MaxArgumentChars),
-                ["result"] = Truncate(c.Result, MaxResultChars),
+                ["result"] = RedactResult(c.Result, MaxResultChars),
             });
         }
 
@@ -109,10 +110,13 @@ public static class ToolTelemetry
         }
     }
 
-    private static JsonNode? Truncate(JsonElement value, int maxChars)
+    // What came back, with secret material redacted by the result screening's own rules (secret-named fields,
+    // credential shapes, high-entropy tokens), and only then capped: a token cut in half by the cap would no
+    // longer look like one.
+    private static JsonNode? RedactResult(JsonElement value, int maxChars)
     {
         if (value.ValueKind is JsonValueKind.Undefined or JsonValueKind.Null) return null;
-        var raw = value.GetRawText();
+        var raw = Enforcement.ResultScreening.Sanitize(value).GetRawText();
         return raw.Length <= maxChars
             ? JsonNode.Parse(raw)
             : JsonValue.Create(raw[..maxChars] + $"…[truncated {raw.Length - maxChars} chars]");

@@ -16,7 +16,7 @@ public class EntityRestoreTests
         var db = new AppDbContext(new DbContextOptionsBuilder<AppDbContext>()
             .UseInMemoryDatabase($"restore-{Guid.NewGuid()}")
             .Options);
-        return (new EntityRestoreService(db), db);
+        return (new EntityRestoreService(db, nashira_backend.Tests.Security.Integrations.EnforcementTestKit.NewUser("admin")), db);
     }
 
     [Fact]

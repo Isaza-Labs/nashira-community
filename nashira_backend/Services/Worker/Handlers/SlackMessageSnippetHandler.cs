@@ -154,6 +154,7 @@ public sealed class SlackMessageSnippetHandler : ISnippetHandler
             channel_name = channel.Name,
             kind = channel.Kind,
             status_code = result.StatusCode,
+            error_code = result.ErrorCode,
             attempts = result.Attempts,
             elapsed_ms = result.ElapsedMs,
         };
@@ -169,7 +170,9 @@ public sealed class SlackMessageSnippetHandler : ISnippetHandler
                 Change = StepChange.Unchanged,
                 Output = JsonSerializer.SerializeToElement(output),
                 Error = $"delivery to '{channel.Name}' failed: {result.Error ?? "unknown error"}",
-                ErrorCode = "delivery_failed",
+                // A refusal by the egress policy or a refused redirect keeps its own code, so the run
+                // (and anything reading it) can tell a policy refusal from a failed delivery.
+                ErrorCode = result.ErrorCode ?? "delivery_failed",
                 // The dispatcher already retried what was worth retrying (5xx, 429,
                 // transport); what reaches here as a failure will fail again.
                 Retryable = false,

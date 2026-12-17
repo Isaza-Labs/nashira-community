@@ -1,3 +1,4 @@
+using nashira_backend.Services.Ai.Enforcement;
 using Microsoft.EntityFrameworkCore;
 using nashira_backend.Data.Db;
 using nashira_backend.Data.Models;
@@ -48,8 +49,13 @@ public sealed class EntityRestoreService
     };
 
     private readonly AppDbContext _db;
+    private readonly Identity.ICurrentUser _user;
 
-    public EntityRestoreService(AppDbContext db) => _db = db;
+    public EntityRestoreService(AppDbContext db, Identity.ICurrentUser user)
+    {
+        _db = db;
+        _user = user;
+    }
 
     public static bool CanRestore(string entityType) => Restorable.ContainsKey(entityType);
 
@@ -61,7 +67,10 @@ public sealed class EntityRestoreService
 
         // FindAsync resolves the primary key from EF metadata, so one call covers
         // every mapped type without a per-entity key-name switch.
-        var entity = await _db.FindAsync(clr, [entityId], ct);
+        // Whose first, from the ownership columns only; the record is loaded only once the caller may reach it.
+        if (await HiddenAsync(entityType, entityId, ct))
+            throw new NotFoundException("record not found — it may have been permanently removed");
+        var entity = await LoadAsync(entityType, clr, entityId, ct);
         if (entity is not BaseModel row)
             throw new NotFoundException("record not found — it may have been permanently removed");
         if (row.IsActive)
@@ -72,6 +81,16 @@ public sealed class EntityRestoreService
         try
         {
             await _db.SaveChangesAsync(ct);
+        }
+        catch (DbUpdateException ex) when (ex.InnerException is Npgsql.PostgresException { SqlState: Npgsql.PostgresErrorCodes.CheckViolation })
+        {
+            // A check constraint, not a name: the row may not be live as it is (an owner-only hub connection with no
+            // owner, for one). Saying "rename the other record" here would send the operator after the wrong thing.
+            _db.Entry(row).State = EntityState.Unchanged;
+            row.IsActive = false;
+            throw new ConflictException(
+                "the record cannot be restored as it is: it breaks a rule a live record must meet "
+                + "(for example, an owner-only connection with no owner)");
         }
         catch (DbUpdateException)
         {
@@ -101,6 +120,43 @@ public sealed class EntityRestoreService
 
         return new RestoreResult(entityType, entityId, NameOf(row));
     }
+
+    // Someone else's owner-only hub connection, or an action, spec or skill bound to one: answered exactly
+    // as a record that does not exist, before anything changes.
+    private async Task<bool> HiddenAsync(string entityType, Guid id, CancellationToken ct)
+    {
+        switch (entityType.ToLowerInvariant())
+        {
+            case "mcp_server":
+                return await _db.McpServerHiddenFromAsync(id, _user, ct);
+            case "integration":
+                return await _db.IntegrationHiddenFromAsync(id, _user, ct);
+        }
+        Guid? owner = entityType.ToLowerInvariant() switch
+        {
+            "integration_action" => await _db.IntegrationActions.Where(a => a.IntegrationActionId == id).Select(a => (Guid?)a.IntegrationId).FirstOrDefaultAsync(ct),
+            "ai_api_spec" => await _db.AiApiSpecs.Where(s => s.AiApiSpecId == id).Select(s => s.IntegrationId).FirstOrDefaultAsync(ct),
+            "ai_prompt_skill" => await _db.AiPromptSkills.Where(s => s.AiPromptSkillId == id).Select(s => s.IntegrationId).FirstOrDefaultAsync(ct),
+            _ => null,
+        };
+        return owner is { } integrationId && await _db.IntegrationHiddenFromAsync(integrationId, _user, ct);
+    }
+
+    // The record, tracked, for the change below. A hub connection, or an action, spec or skill bound to one, is loaded by a
+    // query that carries the visibility rule of the check above (someone else's owner-only hub integration or server,
+    // active or not, is never selected), so a record re-linked or hidden after the check is not loaded and not restored:
+    // it answers as a missing one. Every other type has no owner to check and is found by its key as before.
+    private async Task<object?> LoadAsync(string entityType, Type clr, Guid id, CancellationToken ct) =>
+        entityType.ToLowerInvariant() switch
+        {
+            "mcp_server" => await _db.McpServers.Where(s => s.McpServerId == id).VisibleTo(_user).FirstOrDefaultAsync(ct),
+            "integration" => await _db.Integrations.Where(i => i.IntegrationId == id).VisibleTo(_user).FirstOrDefaultAsync(ct),
+            "integration_action" => await _db.IntegrationActions.Where(a => a.IntegrationActionId == id)
+                .NotHiddenFrom(_db.Integrations, _user).FirstOrDefaultAsync(ct),
+            "ai_api_spec" => await _db.AiApiSpecs.Where(s => s.AiApiSpecId == id).NotHiddenFrom(_db.Integrations, _user).FirstOrDefaultAsync(ct),
+            "ai_prompt_skill" => await _db.AiPromptSkills.Where(s => s.AiPromptSkillId == id).NotHiddenFrom(_db.Integrations, _user).FirstOrDefaultAsync(ct),
+            _ => await _db.FindAsync(clr, [id], ct),
+        };
 
     // Best-effort display name for the toast and the audit row; each entity names
     // itself differently and none of this is load-bearing.

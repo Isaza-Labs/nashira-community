@@ -58,8 +58,10 @@ public sealed class YamlSpecIndex : IApiSpecIndex
                 .Select(s => new { s.Api, s.Content })
                 .ToListAsync(ct);
 
+            // Ordered by API name, so "the first spec that defines an id" does not depend on storage order.
             var rows = stored
                 .Where(row => ModuleContentCatalog.IsSpecAvailable(row.Api, _modules))
+                .OrderBy(row => row.Api, StringComparer.Ordinal)
                 .ToList();
             if (rows.Count < stored.Count)
                 _logger.LogInformation(
@@ -71,6 +73,14 @@ public sealed class YamlSpecIndex : IApiSpecIndex
             {
                 try
                 {
+                    // Operation ids are trimmed when parsed (the one lookup every caller makes). A spec
+                    // in which two different ids become one after trimming is left out whole: which of
+                    // them a call meant is not knowable.
+                    if (OperationIdsCollide(row.Api, row.Content))
+                    {
+                        _logger.LogWarning("ai.spec.quarantined api={Api} reason=operation_ids_collide", row.Api);
+                        continue;
+                    }
                     ops.AddRange(ParseOperations(row.Api, row.Content).Where(operation =>
                         ModuleContentCatalog.IsOperationAvailable(
                             row.Api, operation.OperationId, _modules)));
@@ -98,7 +108,8 @@ public sealed class YamlSpecIndex : IApiSpecIndex
     public IReadOnlyList<ApiOperation> Search(string keyword, string? api = null, string? method = null)
     {
         IEnumerable<ApiOperation> query = _index.Operations;
-        if (!string.IsNullOrWhiteSpace(api)) query = query.Where(o => o.Api.Equals(api, StringComparison.OrdinalIgnoreCase));
+        // An API is named exactly (ordinal): two names that differ only by case are two APIs.
+        if (!string.IsNullOrWhiteSpace(api)) query = query.Where(o => o.Api.Equals(api, StringComparison.Ordinal));
         if (!string.IsNullOrWhiteSpace(method)) query = query.Where(o => o.Method.Equals(method, StringComparison.OrdinalIgnoreCase));
         if (!string.IsNullOrWhiteSpace(keyword))
             query = query.Where(o =>
@@ -121,7 +132,7 @@ public sealed class YamlSpecIndex : IApiSpecIndex
             ? GetByOperationId(operationId)
             : _index.Operations.FirstOrDefault(o =>
                 string.Equals(o.OperationId, operationId, StringComparison.Ordinal)
-                && string.Equals(o.Api, api, StringComparison.OrdinalIgnoreCase));
+                && string.Equals(o.Api, api, StringComparison.Ordinal));
 
     // Returns the same OpenAPI document with disabled operations removed. The api id,
     // metadata and component schemas stay intact, so callers of get_spec cannot bypass
@@ -173,7 +184,42 @@ public sealed class YamlSpecIndex : IApiSpecIndex
     }
     // Parses OpenAPI paths -> operations. Public + static so the AiApiSpec service
     // can compute OperationCount without duplicating the walk.
-    public static IEnumerable<ApiOperation> ParseOperations(string api, string yaml)
+    public static IEnumerable<ApiOperation> ParseOperations(string api, string yaml) =>
+        ParseOperations(api, yaml, normalize: true);
+
+    /// <summary>
+    /// True when two operations whose ids differ as written have the same id once trimmed (a spec the
+    /// index refuses).
+    /// </summary>
+    public static bool OperationIdsCollide(string api, string yaml) =>
+        ParseOperations(api, yaml, normalize: false)
+            .GroupBy(o => FoldOperationId(NormalizeOperationId(o.OperationId)), StringComparer.Ordinal)
+            .Any(g => g.Select(o => o.OperationId).Distinct(StringComparer.Ordinal).Count() > 1);
+
+    /// <summary>
+    /// An id with case, compatibility forms, marks and invisible characters folded away: two ids that fold
+    /// to one are one name to a reader (and to the gate), so a spec holding both is refused.
+    /// </summary>
+    public static string FoldOperationId(string text)
+    {
+        var sb = new System.Text.StringBuilder(text.Length);
+        // Compatibility-decomposed first (fullwidth letters, a dotted capital I become their plain base
+        // plus marks), marks and invisible characters dropped, case folded last.
+        foreach (var r in text.Normalize(System.Text.NormalizationForm.FormKD).EnumerateRunes())
+        {
+            var category = System.Text.Rune.GetUnicodeCategory(r);
+            if (category is System.Globalization.UnicodeCategory.Format or System.Globalization.UnicodeCategory.NonSpacingMark
+                || System.Text.Rune.IsWhiteSpace(r) || System.Text.Rune.IsControl(r))
+                continue;
+            sb.Append(r.ToString());
+        }
+        return sb.ToString().ToLowerInvariant();
+    }
+
+    /// <summary>The one normalization of an operation id: what the index stores and every lookup uses.</summary>
+    public static string NormalizeOperationId(string operationId) => operationId.Trim();
+
+    private static IEnumerable<ApiOperation> ParseOperations(string api, string yaml, bool normalize)
     {
         using var reader = new StringReader(yaml);
         var stream = new YamlStream();
@@ -200,7 +246,10 @@ public sealed class YamlSpecIndex : IApiSpecIndex
                 var path = pathScalar.Value ?? string.Empty;
                 yield return new ApiOperation
                 {
-                    OperationId = GetScalar(opNode, "operationId") ?? $"{api}:{method.ToLowerInvariant()}_{path}",
+                    OperationId = GetScalar(opNode, "operationId") is { } written
+                                  && (normalize ? NormalizeOperationId(written) : written) is { Length: > 0 } id
+                        ? id
+                        : $"{api}:{method.ToLowerInvariant()}_{path}",
                     Api = api,
                     Method = method.ToUpperInvariant(),
                     Path = path,

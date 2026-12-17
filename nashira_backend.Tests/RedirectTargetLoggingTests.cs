@@ -130,7 +130,8 @@ public class RedirectTargetLoggingTests
 
         Assert.Throws<InvalidOperationException>(() => guard.EnsureSafe("https://example-configured.example.net/x"));
 
-        Assert.Contains("net.url_guard.blocked host=example-configured.example.net reason=private_address", log.Text);
+        Assert.Contains("net.url_guard.blocked reason=private_address", log.Text);
+        Assert.DoesNotContain("example-configured.example.net", log.Text);
     }
 
     private static Exception? Throws(Action act)

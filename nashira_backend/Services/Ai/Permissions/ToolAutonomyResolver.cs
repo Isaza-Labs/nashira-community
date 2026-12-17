@@ -38,22 +38,29 @@ public sealed class ToolAutonomyResolver : IToolAutonomyResolver
     private readonly IApiSpecIndex _specs;
     private readonly ILogger<ToolAutonomyResolver> _logger;
 
-    public ToolAutonomyResolver(AppDbContext db, IApiSpecIndex specs, ILogger<ToolAutonomyResolver> logger)
+    // Whose call it is: the operation an id names depends on which specs the caller may see. Null (tests
+    // that pass none) sees no hub spec.
+    private readonly Identity.ICurrentUser? _user;
+
+    public ToolAutonomyResolver(AppDbContext db, IApiSpecIndex specs, ILogger<ToolAutonomyResolver> logger,
+        Identity.ICurrentUser? user = null)
     {
         _db = db;
         _specs = specs;
         _logger = logger;
+        _user = user;
     }
 
     public async Task<bool> IsReadOnlyCallAsync(string toolName, JsonElement args, CancellationToken ct)
     {
+        // Arguments that cannot be read name nothing that could be a known read.
+        if (!Enforcement.ArgumentText.Readable(args)) return false;
         switch (toolName)
         {
             case "execute_operation":
             {
                 if (Str(args, "operation_id") is not { Length: > 0 } operationId) return false;
-                await _specs.EnsureLoadedAsync(ct);
-                var op = _specs.GetByOperationId(operationId);
+                var op = await Specs.OperationResolution.ResolveAsync(_db, _specs, _user, operationId, null, includeHidden: false, ct);
                 if (op is null) return false;
 
                 var readOnly = ReadMethods.Contains(op.Method);
@@ -69,9 +76,12 @@ public sealed class ToolAutonomyResolver : IToolAutonomyResolver
                 if (Str(args, "server") is not { Length: > 0 } serverName) return false;
                 if (Str(args, "tool") is not { Length: > 0 } tool) return false;
 
-                var server = await _db.McpServers.AsNoTracking()
-                    .FirstOrDefaultAsync(s => s.IsActive && s.Name == serverName, ct);
+                // The server the name reaches for this caller (the gate's rule). Someone else's owner-only one
+                // is a missing one here too, whatever its hints say. No caller sees no hub server.
+                var server = await Enforcement.ConnectionVisibilityFilters.McpServerByNameAsync(_db, _user, serverName, ct);
                 if (server is null || !server.TrustToolHints) return false;
+                if (server.Origin == Data.Models.ConnectionOrigin.Hub && (_user is null || Enforcement.ConnectionVisibilityFilters.HiddenFrom(server, _user)))
+                    return false;
 
                 var readOnly = await _db.McpTools.AsNoTracking().AnyAsync(
                     t => t.McpServerId == server.McpServerId && t.Name == tool

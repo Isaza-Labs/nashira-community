@@ -1,3 +1,4 @@
+using nashira_backend.Services.Ai.Enforcement;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
@@ -60,8 +61,14 @@ public class AiApiSpecController : ControllerBase
         var hiddenBuiltinApis = ModuleContentCatalog.AllSpecs
             .Where(api => !ModuleContentCatalog.IsSpecAvailable(api, _modules))
             .ToArray();
+        // Never a spec bound to someone else's owner-only hub integration. A spec whose integration is gone
+        // stays listed (an admin has to be able to find it to release its name).
+        var signedIn = _user.IsAuthenticated;
+        var callerId = signedIn ? _user.UserId : Guid.Empty;
         var q = _db.AiApiSpecs.AsNoTracking()
-            .Where(s => s.IsActive && !hiddenBuiltinApis.Contains(s.Api));
+            .Where(s => s.IsActive && !hiddenBuiltinApis.Contains(s.Api))
+            .Where(s => s.IntegrationId == null || !_db.Integrations.Any(i => i.IntegrationId == s.IntegrationId && i.Origin == Data.Models.ConnectionOrigin.Hub
+                && !(signedIn && (i.Visibility == Data.Models.ConnectionVisibility.Shared || i.OwnerUserId == callerId))));
         // "Global" means "not owned by an integration anyone can open", not merely
         // "IntegrationId is null". A spec whose owner was deleted satisfies neither the
         // old filter nor any per-integration view, so it vanished from the UI entirely
@@ -131,6 +138,8 @@ public class AiApiSpecController : ControllerBase
             AuthConfig = dto.AuthConfig,
             VerifySsl = dto.VerifySsl ?? true,
             AllowPrivateNetwork = dto.AllowPrivateNetwork ?? true,
+            // Recorded for the private-network migration report; behaviour is unchanged.
+            AllowPrivateNetworkExplicit = dto.AllowPrivateNetwork is not null,
             IntegrationId = dto.IntegrationId,
             CreatedBy = _user.UserId,
             IsActive = true,
@@ -166,7 +175,11 @@ public class AiApiSpecController : ControllerBase
         if (dto.AuthType is not null) row.AuthType = NormalizeAuthType(dto.AuthType);
         if (dto.AuthConfig is not null) row.AuthConfig = dto.AuthConfig;
         if (dto.VerifySsl is not null) row.VerifySsl = dto.VerifySsl.Value;
-        if (dto.AllowPrivateNetwork is not null) row.AllowPrivateNetwork = dto.AllowPrivateNetwork.Value;
+        if (dto.AllowPrivateNetwork is not null)
+        {
+            row.AllowPrivateNetwork = dto.AllowPrivateNetwork.Value;
+            row.AllowPrivateNetworkExplicit = true;
+        }
         if (dto.ClearIntegration == true) row.IntegrationId = null;
         else if (dto.IntegrationId is not null)
         {
@@ -239,7 +252,8 @@ public class AiApiSpecController : ControllerBase
     private async Task RequireIntegrationAsync(Guid? integrationId, CancellationToken ct)
     {
         if (integrationId is not { } id) return;
-        if (!await _db.Integrations.AnyAsync(i => i.IntegrationId == id && i.IsActive, ct))
+        // Someone else's owner-only hub integration is a missing one.
+        if (!await _db.Integrations.Where(i => i.IntegrationId == id && i.IsActive).VisibleTo(_user).AnyAsync(ct))
             throw new ValidationException("integration_id not found");
     }
 
@@ -253,11 +267,18 @@ public class AiApiSpecController : ControllerBase
 
     private async Task<AiApiSpecEntity> Find(Guid id, CancellationToken ct)
     {
-        var row = await _db.AiApiSpecs
-            .FirstOrDefaultAsync(s => s.AiApiSpecId == id && s.IsActive, ct);
-        if (row is null || !ModuleContentCatalog.IsSpecAvailable(row.Api, _modules))
+        // Which spec and whose first; the row (its content included) is loaded only once the caller may
+        // reach it. Someone else's owner-only hub integration's spec is a missing one.
+        var key = await _db.AiApiSpecs.AsNoTracking().Where(s => s.AiApiSpecId == id && s.IsActive)
+            .Select(s => new { s.Api, s.IntegrationId }).FirstOrDefaultAsync(ct);
+        if (key is null || !ModuleContentCatalog.IsSpecAvailable(key.Api, _modules)
+            || (key.IntegrationId is { } iid && await _db.IntegrationHiddenFromAsync(iid, _user, ct)))
             throw new NotFoundException("api spec not found");
-        return row;
+        // The load carries the same rule, so a spec bound to a hidden integration after the check is not loaded.
+        // Deliberately not the live-integration rule: this route is admin-only, and an administrator still reaches a
+        // spec whose integration is inactive or deleted (to rebind or remove it), as before. Hidden stays excluded.
+        return await _db.AiApiSpecs.Where(s => s.AiApiSpecId == id && s.IsActive).NotHiddenFrom(_db.Integrations, _user).FirstOrDefaultAsync(ct)
+               ?? throw new NotFoundException("api spec not found");
     }
 
     private AiApiSpecResponse ToResponse(AiApiSpecEntity s) => new()

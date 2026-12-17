@@ -1,4 +1,6 @@
+using nashira_backend.Data.Models;
 using System.Text.Json;
+using nashira_backend.Services.Ai.Enforcement;
 using Microsoft.EntityFrameworkCore;
 using nashira_backend.Data.Db;
 using nashira_backend.Services.Ai.Loader;
@@ -54,6 +56,13 @@ public sealed class UpdateSpecHandler : IToolHandler
         var row = await ResolveAsync(args, ct);
         if (row is null) return Err("api spec not found (pass a valid spec_id or api)");
 
+        // A spec bound to a hub connection is part of what that connection's grants and exact-call approvals were
+        // given for (its operations, base URL and auth). This legacy tool is approved by name only, so it must not
+        // change such a spec: that would move approved calls to another host or change what they run.
+        if (row.IntegrationId is { } boundTo
+            && await _db.Integrations.AsNoTracking().AnyAsync(i => i.IntegrationId == boundTo && i.Origin == ConnectionOrigin.Hub, ct))
+            return Err("this spec belongs to a hub connection; change it from the connection's settings, not from chat");
+
         if (Str(args, "content") is { } content)
         {
             if (await ValidateAndRecordAsync(row.Api, content, ct) is { } validationError) return validationError;
@@ -80,13 +89,21 @@ public sealed class UpdateSpecHandler : IToolHandler
 
     private async Task<SpecEntity?> ResolveAsync(JsonElement args, CancellationToken ct)
     {
-        if (Str(args, "spec_id")?.Trim() is { Length: > 0 } sid && Guid.TryParse(sid, out var id))
-            return await _db.AiApiSpecs.FirstOrDefaultAsync(
-                s => s.AiApiSpecId == id && s.IsActive, ct);
-        if (Str(args, "api")?.Trim().ToLowerInvariant() is { Length: > 0 } api)
-            return await _db.AiApiSpecs.FirstOrDefaultAsync(
-                s => s.Api == api && s.IsActive, ct);
-        return null;
+        // Which spec, and whose, first: the row itself (its content included) is read only once the caller
+        // may reach it. An API is its exact name: two names that differ only by case are two APIs.
+        var live = _db.AiApiSpecs.AsNoTracking().Where(s => s.IsActive);
+        var key = Str(args, "spec_id")?.Trim() is { Length: > 0 } sid && Guid.TryParse(sid, out var id)
+            ? await live.Where(s => s.AiApiSpecId == id).Select(s => new { s.AiApiSpecId, s.IntegrationId }).FirstOrDefaultAsync(ct)
+            : Str(args, "api")?.Trim() is { Length: > 0 } api
+                ? await live.Where(s => s.Api == api).Select(s => new { s.AiApiSpecId, s.IntegrationId }).FirstOrDefaultAsync(ct)
+                : null;
+        // Someone else's owner-only hub spec, or one whose integration is gone, is a missing one.
+        if (key is null || await _db.SpecHiddenFromAsync(key.IntegrationId, _user, ct)) return null;
+        // The load carries the same rule, so a spec hidden after the check is neither read nor changed.
+        // Unlike the admin routes (ConnectionVisibilityFilters.NotHiddenFrom), the spec tools take no exception for an
+        // inactive or deleted integration: its spec is a missing one here, for administrators too.
+        return await _db.AiApiSpecs.Where(s => s.AiApiSpecId == key.AiApiSpecId && s.IsActive)
+            .VisibleTo(_db.Integrations, _user).FirstOrDefaultAsync(ct);
     }
 
     // Security-validate the spec content and record the outcome; returns an Err element on failure.
