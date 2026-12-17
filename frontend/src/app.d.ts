@@ -6,7 +6,10 @@ declare global {
 	namespace App {
 		// interface Error {}
 		// interface Locals {}
-		// interface PageData {}
+		interface PageData {
+			/** Set by a page's load to widen the content column (see +layout.svelte). */
+			wide?: boolean;
+		}
 		// interface PageState {}
 		// interface Platform {}
 	}

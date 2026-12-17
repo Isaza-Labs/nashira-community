@@ -106,7 +106,11 @@ public sealed class McpConnectionFactory : IMcpConnectionFactory
                 break;
         }
 
-        return new McpConnection(endpoint, headers, server.TlsSkipVerify);
+        var post = string.Equals(server.ConnectionMode, McpServer.ModePost, StringComparison.OrdinalIgnoreCase);
+        return new McpConnection(
+            endpoint, headers, server.TlsSkipVerify,
+            post ? McpServer.ModePost : McpServer.ModeAuto,
+            post ? server.ProtocolVersion : null);
     }
 
     private static void ApplyStaticHeaders(Dictionary<string, string> headers, string? json)

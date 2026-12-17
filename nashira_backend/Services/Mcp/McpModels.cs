@@ -17,7 +17,9 @@ public sealed record McpCallResult(string Content, JsonElement? Structured, bool
 
 // Everything needed to open a session to one server. Built by IMcpConnectionFactory,
 // which decrypts the auth material and applies the SSRF guard.
-public sealed record McpConnection(Uri Endpoint, Dictionary<string, string> Headers, bool TlsSkipVerify);
+public sealed record McpConnection(
+    Uri Endpoint, Dictionary<string, string> Headers, bool TlsSkipVerify,
+    string ConnectionMode = nashira_backend.Data.Models.McpServer.ModeAuto, string? ProtocolVersion = null);
 
 // Named clients for MCP traffic. The insecure variant accepts any TLS certificate
 // (TlsSkipVerify) and mirrors the integration pair.

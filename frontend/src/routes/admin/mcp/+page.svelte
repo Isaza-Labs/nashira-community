@@ -12,6 +12,9 @@
 		setMcpToolEnabled,
 		oauthStartMcpServer,
 		MCP_AUTH_TYPES,
+		MCP_CONNECTION_MODES,
+		MCP_PROTOCOL_VERSIONS,
+		type McpConnectionMode,
 		type McpServer,
 		type McpServerPayload,
 		type McpTool,
@@ -67,6 +70,8 @@
 	let fName = $state('');
 	let fDescription = $state('');
 	let fUrl = $state('');
+	let fConnectionMode = $state<McpConnectionMode>('auto');
+	let fProtocolVersion = $state('');
 	// Auth is edited as a source ("where do the credentials come from") plus either a
 	// stored credential or typed fields; the JSON editor stays as an escape hatch.
 	let fAuthSource = $state<'none' | 'stored' | 'custom' | 'json'>('none');
@@ -88,6 +93,19 @@
 	let toolsLoading = $state(false);
 	let togglingId = $state<string | null>(null);
 
+	const connectionModeLabels: Record<McpConnectionMode, string> = {
+		auto: 'Auto — try Streamable HTTP (POST), then SSE (GET); no protocol version pin',
+		post: 'POST — Streamable HTTP only'
+	};
+	const connectionModeOptions = MCP_CONNECTION_MODES.map((v) => ({
+		value: v,
+		label: connectionModeLabels[v]
+	}));
+	const protocolVersionOptions = [
+		{ value: '', label: 'Auto (negotiated by the SDK)' },
+		...MCP_PROTOCOL_VERSIONS.map((v) => ({ value: v, label: v }))
+	];
+
 	const authSourceOptions = [
 		{ value: 'none', label: 'No authentication' },
 		{ value: 'stored', label: 'Use a stored credential' },
@@ -105,6 +123,7 @@
 	const columns: Column[] = [
 		{ key: 'name', header: 'Name' },
 		{ key: 'url', header: 'Endpoint' },
+		{ key: 'method', header: 'Method', sortValue: (s: McpServer) => s.connectionMode },
 		{ key: 'auth', header: 'Auth' },
 		{ key: 'tools', header: 'Tools', sortValue: (s: McpServer) => s.toolCount },
 		{ key: 'status', header: 'Status' },
@@ -161,6 +180,8 @@
 		fName = '';
 		fDescription = '';
 		fUrl = '';
+		fConnectionMode = 'auto';
+		fProtocolVersion = '';
 		fAuthSource = 'none';
 		fAuthType = 'none';
 		fDraft = emptyDraft();
@@ -187,6 +208,12 @@
 		fName = s.name;
 		fDescription = s.description ?? '';
 		fUrl = s.url;
+		fConnectionMode = s.connectionMode;
+		// A pin that is no longer offered (2024-11-05, saved before it was withdrawn)
+		// shows as Auto, so saving drops it instead of being refused by the backend.
+		fProtocolVersion = (MCP_PROTOCOL_VERSIONS as readonly string[]).includes(s.protocolVersion ?? '')
+			? (s.protocolVersion as string)
+			: '';
 		fAuthType = s.authType;
 		fTlsSkip = s.tlsSkipVerify;
 		fAllowPrivate = s.allowPrivateNetwork;
@@ -204,6 +231,8 @@
 			name: fName.trim(),
 			description: fDescription,
 			url: fUrl.trim(),
+			connectionMode: fConnectionMode,
+			protocolVersion: fConnectionMode === 'post' ? fProtocolVersion : '',
 			authType: fAuthSource === 'none' ? 'none' : fAuthType,
 			authDraft: fDraft,
 			authCredentialId: fAuthSource === 'stored' ? fCredentialId : '',
@@ -382,7 +411,11 @@
 							<div class="max-w-[20rem] truncate text-xs text-surface-600-400">{row.description}</div>
 						{/if}
 					{:else if col.key === 'url'}
-						<code class="text-xs text-surface-600-400">{row.url}</code>
+						<code class="block max-w-[22rem] truncate text-xs text-surface-600-400" title={row.url}>{row.url}</code>
+					{:else if col.key === 'method'}
+						<span title={row.protocolVersion ? `Protocol ${row.protocolVersion}` : undefined}>
+							<Badge>{row.connectionMode === 'post' ? 'POST' : 'Auto'}</Badge>
+						</span>
 					{:else if col.key === 'auth'}
 						<div class="flex items-center gap-1.5">
 							<Badge>{row.authType}</Badge>
@@ -467,6 +500,20 @@
 			required
 			hint="Absolute http(s) URL. Streamable HTTP / SSE — stdio servers are not supported."
 		/>
+		<Select
+			label="Connection mode"
+			bind:value={fConnectionMode}
+			options={connectionModeOptions}
+			hint="Auto: tries Streamable HTTP (POST), then SSE (GET); does not pin a protocol version. Use POST when the server is Streamable-HTTP-only (e.g. Mist) and optionally pin the version it accepts."
+		/>
+		{#if fConnectionMode === 'post'}
+			<Select
+				label="Protocol version"
+				bind:value={fProtocolVersion}
+				options={protocolVersionOptions}
+				hint="Only for POST / Streamable HTTP. Leave Auto unless the server rejects the SDK default — then pin the revision it advertises (Mist: 2025-11-25)."
+			/>
+		{/if}
 		<Textarea label="Description" bind:value={fDescription} rows={2} />
 
 		<fieldset class="ui-surface space-y-3 rounded-lg p-3">

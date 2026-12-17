@@ -493,6 +493,23 @@ a,
 	--focus-color: var(--color-primary-400);
 }
 
+/* Height of the environment ribbon (LINE_TEST, injected by src/hooks.server.ts),
+   0 when it is off. The shell sizes itself and its top-fixed elements with it, so
+   the ribbon never covers the sidebar or the menu button. */
+:root {
+	--na-ribbon-h: 0px;
+}
+
+/* Full viewport height minus the ribbon. Use these instead of h-screen /
+   min-h-screen for the app shell. */
+@utility h-app-screen {
+	height: calc(100vh - var(--na-ribbon-h));
+}
+
+@utility min-h-app-screen {
+	min-height: calc(100vh - var(--na-ribbon-h));
+}
+
 /* Shape is mode-independent: generous on containers, tighter on controls. */
 :root {
 	--srf-radius: 0.75rem;

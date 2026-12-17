@@ -4,6 +4,30 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 
+## 2026-12-03 — MCP connection mode, an environment ribbon, and modals that stay open
+
+- **MCP servers: connection mode.** Each server now has a **Connection mode**. **Auto** (the
+  default) tries Streamable HTTP (POST) and falls back to SSE (GET) and pins no protocol
+  version, which is what every server did before, so existing servers are unchanged. **POST**
+  is Streamable HTTP only, for systems such as Mist that insist on one revision. With POST, a
+  **Protocol version** can be pinned: Auto (negotiated by the SDK), `2025-03-26`,
+  `2025-06-18`, `2025-11-25` or `2026-07-28`. A pinned version is the only one the client
+  accepts: if the server negotiates another, the connection fails instead of downgrading.
+  `2024-11-05` cannot be pinned: it is the HTTP+SSE revision, older than Streamable HTTP, so a
+  server that only speaks it belongs on Auto. Both fields are stored per server
+  (`connection_mode`, `protocol_version` on `/api/mcp/servers`, migration
+  `Phase23_McpConnectionMode`). An unknown mode or version is rejected with 400, and so is a
+  non-empty `protocol_version` with mode `auto`: it is never dropped silently. Switching back
+  to Auto without sending a version drops the stored pin.
+- **Environment ribbon.** `LINE_TEST` (default `false`) and `LINE_TEST_TEXT` (default `TEST`)
+  in `deploy/docker-compose.yml` and `deploy/.env.example`. With `LINE_TEST=true` the frontend
+  shows a fixed yellow ribbon across the top with that text, so QA is not mistaken for
+  production. It is off in production and no URL is prefixed. The shell, the mobile sidebar
+  and the menu button move down by the ribbon's height (`--na-ribbon-h`) instead of sitting
+  under it.
+- **Modals no longer close on an outside click.** A click on the backdrop used to close any
+  modal and discard what was typed. They now close only with the X, Cancel or Esc.
+
 ## 2026-11-27 — Python environments built with uv, and SSH to devices that only offer ssh-rsa
 
 Some switches only offer the `ssh-rsa` host key algorithm (an Extreme EXOS switch on

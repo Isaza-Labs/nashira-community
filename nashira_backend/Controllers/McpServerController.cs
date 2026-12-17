@@ -83,6 +83,8 @@ public class McpServerController : ControllerBase
         if (string.IsNullOrWhiteSpace(dto.Url)) throw new ValidationException("url is required");
         RequireAbsoluteHttpUrl(dto.Url);
         var authType = NormalizeAuthType(dto.AuthType);
+        var connectionMode = NormalizeConnectionMode(dto.ConnectionMode);
+        var protocolVersion = NormalizeProtocolVersion(connectionMode, dto.ProtocolVersion);
         RequireJsonObject(dto.Headers, "headers");
 
         CredentialRef? credential = null;
@@ -102,6 +104,8 @@ public class McpServerController : ControllerBase
             Url = dto.Url.Trim(),
             Transport = McpServerEntity.TransportHttp,
             AuthType = authType,
+            ConnectionMode = connectionMode,
+            ProtocolVersion = protocolVersion,
             AuthConfigEncrypted = EncryptAuth(dto.AuthConfig),
             AuthCredentialId = dto.AuthCredentialId,
             HeadersJson = dto.Headers,
@@ -147,6 +151,17 @@ public class McpServerController : ControllerBase
             row.Url = dto.Url.Trim();
         }
         if (dto.AuthType is not null) row.AuthType = NormalizeAuthType(dto.AuthType);
+        if (dto.ConnectionMode is not null || dto.ProtocolVersion is not null)
+        {
+            var mode = NormalizeConnectionMode(dto.ConnectionMode ?? row.ConnectionMode);
+            // An absent protocol_version keeps the stored pin only while the server stays on
+            // POST: switching to auto drops it instead of rejecting a request that never
+            // mentioned a version. A version that is sent is always validated.
+            var rawVersion = dto.ProtocolVersion
+                ?? (mode == McpServerEntity.ModePost ? row.ProtocolVersion : null);
+            row.ProtocolVersion = NormalizeProtocolVersion(mode, rawVersion);
+            row.ConnectionMode = mode;
+        }
 
         // Absent auth_config keeps the stored credentials: the API never returns them,
         // so the client cannot resubmit what it has, and treating "absent" as "clear"
@@ -217,6 +232,8 @@ public class McpServerController : ControllerBase
         url = m.Url,
         transport = m.Transport,
         auth_type = m.AuthType,
+        connection_mode = m.ConnectionMode,
+        protocol_version = m.ProtocolVersion,
         auth_credential_id = m.AuthCredentialId,
         tls_skip_verify = m.TlsSkipVerify,
         allow_private_network = m.AllowPrivateNetwork,
@@ -391,6 +408,38 @@ public class McpServerController : ControllerBase
             throw new ValidationException("url must be an absolute http(s) URL");
     }
 
+    // Absent or blank means auto, the original behaviour.
+    internal static string NormalizeConnectionMode(string? rawMode)
+    {
+        var mode = string.IsNullOrWhiteSpace(rawMode)
+            ? McpServerEntity.ModeAuto : rawMode.Trim().ToLowerInvariant();
+        if (!McpServerEntity.ConnectionModes.Contains(mode))
+            throw new ValidationException(
+                $"connection_mode must be one of: {string.Join(", ", McpServerEntity.ConnectionModes)}");
+        return mode;
+    }
+
+    // A pinned protocol version only applies to POST. Blank means "no pin" in any mode;
+    // anything else is validated and, with auto, refused rather than silently dropped, so
+    // a caller never believes it pinned a version that was thrown away.
+    internal static string? NormalizeProtocolVersion(string mode, string? rawVersion)
+    {
+        var version = string.IsNullOrWhiteSpace(rawVersion) ? null : rawVersion.Trim();
+        if (version is null) return null;
+
+        if (version == McpServerEntity.ProtocolVersionHttpSse)
+            throw new ValidationException(
+                $"protocol_version {version} predates Streamable HTTP and cannot be pinned; " +
+                "use connection_mode \"auto\" for HTTP+SSE servers");
+        if (!McpServerEntity.ProtocolVersions.Contains(version))
+            throw new ValidationException(
+                $"protocol_version must be empty or one of: {string.Join(", ", McpServerEntity.ProtocolVersions)}");
+        if (mode != McpServerEntity.ModePost)
+            throw new ValidationException(
+                "protocol_version can only be pinned with connection_mode \"post\"; send it empty for \"auto\"");
+        return version;
+    }
+
     private static void RequireJsonObject(string? json, string field)
     {
         if (string.IsNullOrWhiteSpace(json)) return;
@@ -421,6 +470,8 @@ public class McpServerController : ControllerBase
         Url = s.Url,
         Transport = s.Transport,
         AuthType = s.AuthType,
+        ConnectionMode = s.ConnectionMode,
+        ProtocolVersion = s.ProtocolVersion,
         HasCredentials = s.AuthConfigEncrypted is { Length: > 0 } || s.AuthCredentialId is not null,
         AuthCredentialId = s.AuthCredentialId,
         AuthCredentialName = credential?.Name,

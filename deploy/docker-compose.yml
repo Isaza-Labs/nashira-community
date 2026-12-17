@@ -165,6 +165,9 @@ services:
       - backend
     environment:
       NODE_ENV: production
+      # Yellow ribbon across the top to tell QA from production. Off by default.
+      LINE_TEST: ${LINE_TEST:-false}
+      LINE_TEST_TEXT: ${LINE_TEST_TEXT:-TEST}
       HOST: 0.0.0.0
       PORT: 3000
       # Public origin the SPA is reached at (SvelteKit CSRF / origin check).

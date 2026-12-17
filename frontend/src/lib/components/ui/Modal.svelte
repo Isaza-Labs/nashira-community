@@ -6,6 +6,10 @@
 	// Reusable modal built on the native <dialog> (focus trap, Esc, inert
 	// background for free). Own `open` in the parent with bind:open. `footer` is a
 	// named snippet for actions.
+	//
+	// A click on the backdrop does NOT close it, for every modal in the app: it used
+	// to, and discarded whatever had been typed into a form. Only the X, Esc
+	// (oncancel) or the parent setting `open = false` (a Cancel button) close it.
 	let {
 		open = $bindable(false),
 		title = '',
@@ -65,9 +69,6 @@
 	oncancel={(e) => {
 		e.preventDefault();
 		requestClose();
-	}}
-	onclick={(e) => {
-		if (e.target === dialog) requestClose();
 	}}
 >
 	{#if open}

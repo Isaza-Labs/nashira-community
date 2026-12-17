@@ -29,7 +29,7 @@
 
 <svelte:head><title>Sign in · Nashira</title></svelte:head>
 
-<div class="fixed right-4 top-4"><ModeToggle /></div>
+<div class="fixed right-4 top-[calc(var(--na-ribbon-h)+1rem)]"><ModeToggle /></div>
 
 <div class="w-full max-w-sm">
 	<div class="mb-6 flex flex-col items-center text-center">
