@@ -345,6 +345,49 @@ the end of a long reply would be the part that is dropped. A reply that finished
 normally is unchanged, and so is the apology sent when the model had said nothing.
 
 
+## 2026-11-14 — Optional: plain show commands over SSH without a confirmation
+
+Chat asks for a confirmation before every SSH call, whatever the commands are. An
+admin can now turn on **Run plain show commands over SSH without asking**
+(`Ssh:AutoRunReadCommands`, Settings, Safety). With it on, an SSH call whose commands
+are all plain `show` / `display` commands runs without a confirmation, the way a REST
+`GET` already does. A pipe is accepted only into an output filter (`include`,
+`exclude`, `begin`, `section`, `count`, `match`, `no-more`).
+
+**It is off unless you turn it on.** Anything else in the call still asks: a
+configuration command, a chained command (`;`, `&&`), redirection, or a second line.
+A show command can print a device's configuration, so enable it only where reading
+that without a prompt is acceptable.
+
+## 2026-11-14 — SSH sessions are prepared the way the device type expects
+
+Commands sent over SSH (from chat and from a workflow `ssh` step) ran on a session that
+had only been logged in. The per-vendor preparation that follows a login was skipped:
+turning paging off, setting the terminal width, and getting past a login screen.
+
+- A long `show` on a device with paging on stopped at `--More--` and timed out.
+- A switch that greets with "Press any key to continue" (HP ProCurve / ArubaOS-Switch)
+  never reached a prompt, so every command failed.
+
+The session is now prepared before the first command. If preparation fails on a device,
+the commands still run as they did before and the result carries the reason in
+`session_preparation_error`. Nokia SR Linux is not affected; it does not use this path.
+
+## 2026-11-14 — The `ssh` step uses the prompt options a node sets
+
+A workflow `ssh` node could not push configuration to a device whose prompt changes in
+configuration mode. After `configure terminal` the prompt is `host(config)#`, the step
+kept waiting for `host#`, and the command timed out although the device had accepted it.
+
+The options that deal with this were already accepted on a node and then dropped before
+the step ran: `read_until_pattern`, `use_timing`, `setup_commands`, `preserve_ansi` and
+`direct_exec`. They now reach the SSH runner. To send configuration commands one per
+line, give the node a pattern that ends a command's output in any mode, for example
+`"read_until_pattern": "[>#]\\s*$"`.
+
+A node that sets none of them runs as before. A node that already set one of them now
+gets what it asked for, so check any workflow that carries these keys.
+
 ## 2026-11-13 — A limit for a reply that goes silent, per provider
 
 A model server that stops sending part-way through a reply, without closing the
