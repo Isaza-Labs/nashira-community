@@ -174,10 +174,12 @@ try
     builder.Services.Configure<AuthOptions>(builder.Configuration.GetSection(AuthOptions.SectionName));
     var jwt = builder.Configuration.GetSection(JwtOptions.SectionName).Get<JwtOptions>();
     JwtOptions.ValidateForBoot(jwt, builder.Environment.EnvironmentName);
+    EgressStartupCheck.ValidateForBoot(builder.Configuration, builder.Environment.EnvironmentName);
+    var integrationsOptions = builder.Services.AddHybridIntegrations(builder.Configuration);
 
     // ── Data ──────────────────────────────────────────────────────
     var connectionString = builder.Configuration.GetConnectionString("DefaultConnection");
-    builder.Services.AddDbContext<AppDbContext>(options => options.UseNpgsql(connectionString));
+    builder.Services.AddAppDbContextWithOwnership(connectionString);
 
     // Data Protection: encrypts Secret values at rest. Keyring persists to disk
     // (mount a volume in prod; wrap with a KMS provider later if required).
@@ -361,13 +363,14 @@ try
     builder.Services.AddScoped<IMcpConnectionFactory, McpConnectionFactory>();
     builder.Services.AddScoped<IMcpClient, McpClient>();
     builder.Services.AddScoped<IMcpServerService, McpServerService>();
+    builder.Services.AddScoped<nashira_backend.Services.Ai.Enforcement.ToolGrantService>();
     // The OAuth authorization-code flow, ported from FlowWeaver: the stateless
     // 2.1 client mechanics (singleton) and the redirect flow that persists the
     // PKCE verifier and tokens (scoped — it writes McpServer rows).
     builder.Services.AddSingleton<IMcpOAuthService, McpOAuthService>();
     builder.Services.AddScoped<IMcpOAuthFlowService, McpOAuthFlowService>();
-    // GuardedHttpClients keeps MCP's transport timeout infinite for SSE; McpClient
-    // supplies the per-operation deadlines.
+    // GuardedHttpClients gives the MCP clients a 3-minute timeout backstop; McpClient
+    // supplies the deadlines (120 s per call, with the handshake and operation inside it).
 
     // SSH command execution (Phase 4): spawns the Python netmiko runner as a subprocess.
     builder.Services.AddSingleton<ISshCommandRunner, SshCommandRunner>();
@@ -606,6 +609,10 @@ try
         "deployment.modules.seeders ran={Ran} of={Total}",
         SeederModuleCatalog.Enabled(moduleSelection, app.Environment.IsDevelopment()).Count,
         SeederModuleCatalog.All.Count);
+
+    // Integrations:PrivateNetworkMigration=report: list rows that reach private networks and
+    // where that came from. Read-only; a failure to report never blocks startup.
+    await HybridIntegrationsSetup.RunPrivateNetworkReportAsync(app.Services, integrationsOptions, app.Logger);
 
     // Populate the tool registry (metadata) from the registered handlers.
     using (var toolScope = app.Services.CreateScope())

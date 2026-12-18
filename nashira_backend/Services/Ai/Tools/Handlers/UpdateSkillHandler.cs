@@ -1,6 +1,7 @@
 using System.Text.Json;
 using Microsoft.EntityFrameworkCore;
 using nashira_backend.Data.Db;
+using nashira_backend.Services.Ai.Enforcement;
 using nashira_backend.Services.Ai.Loader;
 using nashira_backend.Services.Ai.Skills;
 using nashira_backend.Services.Identity;
@@ -79,12 +80,14 @@ public sealed class UpdateSkillHandler : IToolHandler
 
     private async Task<SkillEntity?> ResolveAsync(JsonElement args, CancellationToken ct)
     {
+        // Never a skill of someone else's owner-only hub integration (hidden is answered as missing), decided in the query
+        // that loads it. Like the admin routes (ConnectionVisibilityFilters.NotHiddenFrom), a skill whose integration is
+        // inactive or gone is still reached, to fix or remove it.
+        var reachable = _db.AiPromptSkills.Where(s => s.IsActive).NotHiddenFrom(_db.Integrations, _user);
         if (Str(args, "skill_id")?.Trim() is { Length: > 0 } sid && Guid.TryParse(sid, out var id))
-            return await _db.AiPromptSkills.FirstOrDefaultAsync(
-                s => s.AiPromptSkillId == id && s.IsActive, ct);
+            return await reachable.FirstOrDefaultAsync(s => s.AiPromptSkillId == id, ct);
         if (Str(args, "name")?.Trim() is { Length: > 0 } name)
-            return await _db.AiPromptSkills.FirstOrDefaultAsync(
-                s => s.Name == name && s.IsActive, ct);
+            return await reachable.FirstOrDefaultAsync(s => s.Name == name, ct);
         return null;
     }
 

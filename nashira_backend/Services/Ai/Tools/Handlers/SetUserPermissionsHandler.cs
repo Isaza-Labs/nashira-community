@@ -53,33 +53,49 @@ public sealed class SetUserPermissionsHandler : IToolHandler
         var exists = await _db.Users.AnyAsync(u => u.UserId == id && u.IsActive, ct);
         if (!exists) return Err("user not found");
 
+        // Every item is checked, against one snapshot of what the caller may grant on, before anything
+        // changes: one refused item (malformed, unknown, or a target the caller cannot see, which reads as
+        // unknown) leaves every row as it was. The audit record the dispatcher writes afterwards saves this
+        // context, so nothing may be staged before the last item is accepted.
+        var known = await _catalog.ListAsync(ct);
+        var items = new List<(JsonElement Item, string Domain)>();
+        foreach (var item in permsEl.EnumerateArray())
+        {
+            if (item.ValueKind != JsonValueKind.Object)
+                return Err("each entry of permissions must be an object with a tool_domain");
+            // Case preserved: an MCP key carries the server's name as it was registered.
+            var domain = (Str(item, "tool_domain") ?? string.Empty).Trim();
+            if (domain.Length == 0 || !known.Any(r => Permissions.PermissionCatalog.SameTarget(r.Key, domain)))
+                return Err($"unknown tool_domain '{domain}' — call list_permission_domains for valid keys");
+            items.Add((item, domain));
+        }
+
         var existing = await _db.UserToolPermissions
             .Where(p => p.UserId == id)
             .ToListAsync(ct);
 
         var now = DateTime.UtcNow;
-        foreach (var item in permsEl.EnumerateArray())
+        foreach (var (item, domain) in items)
         {
-            if (item.ValueKind != JsonValueKind.Object) continue;
-            // Case preserved: an MCP key carries the server's name as it was registered.
-            var domain = (Str(item, "tool_domain") ?? string.Empty).Trim();
-            if (!await _catalog.ExistsAsync(domain, ct))
-                return Err($"unknown tool_domain '{domain}' — call list_permission_domains for valid keys");
 
-            var row = existing.FirstOrDefault(p =>
-                string.Equals(p.ToolDomain, domain, StringComparison.OrdinalIgnoreCase));
+            // The guard's rule for which row this is: an API is its exact name.
+            // Every row that names it (older rows may differ only by case), as the HTTP endpoint does.
+            // The row kept is the one spelled exactly as requested, else the lowest id.
+            var rows = existing.Where(p => Permissions.PermissionCatalog.SameTarget(p.ToolDomain, domain))
+                .OrderBy(p => string.Equals(p.ToolDomain, domain, StringComparison.Ordinal) ? 0 : 1)
+                .ThenBy(p => p.UserToolPermissionId)
+                .ToList();
+            var row = rows.FirstOrDefault();
 
             // Same three states as the HTTP endpoint: inherit removes the restriction,
             // which is not the same as granting nothing.
-            if (Bool(item, "inherit"))
+            var inherit = Bool(item, "inherit");
+            foreach (var extra in inherit ? rows : rows.Skip(1))
             {
-                if (row is not null)
-                {
-                    _db.UserToolPermissions.Remove(row);
-                    existing.Remove(row);
-                }
-                continue;
+                _db.UserToolPermissions.Remove(extra);
+                existing.Remove(extra);
             }
+            if (inherit) continue;
 
             if (row is null)
             {
@@ -100,7 +116,9 @@ public sealed class SetUserPermissionsHandler : IToolHandler
         }
 
         await _db.SaveChangesAsync(ct);
-        var result = existing.Select(p => new
+        // Rows on targets the caller cannot see are not shown (they stay in force for the user).
+        var hidden = await _catalog.HiddenTargetTestAsync(ct);
+        var result = existing.Where(p => !hidden(p.ToolDomain)).Select(p => new
         {
             tool_domain = p.ToolDomain, can_read = p.CanRead, can_write = p.CanWrite, can_execute = p.CanExecute,
         });

@@ -24,9 +24,26 @@ export type ChatStreamEvent =
 	| { type: 'token'; delta: string }
 	| { type: 'tool_start'; name: string; args?: unknown }
 	| { type: 'tool_result'; name: string; success: boolean; result?: unknown }
-	// The agent wants to run a tool that needs the user's approval; the turn ends
-	// and the client re-sends with the tool name in `approvals` to proceed.
-	| { type: 'confirmation_required'; name: string; args?: unknown; tier: string }
+	// The agent wants to run a tool that needs the user's approval; the turn ends.
+	// A built-in tool is approved by name: the client re-sends with the tool name in
+	// `approvals`. A call on a hub connection (`exact_call`) is approved as this
+	// exact call only: the client decides `approval_id` (POST /api/approvals/{id}/decide)
+	// and re-sends with it in `approval_ids`. Its arguments arrive only as the
+	// server's redacted preview.
+	| {
+			type: 'confirmation_required';
+			name: string;
+			args?: unknown;
+			tier: string;
+			exact_call?: boolean;
+			approval_id?: string;
+			connection?: string;
+			tool?: string;
+			hint_tier?: string | null;
+			args_preview?: string;
+			expires_at?: string;
+			confirm_text?: string | null;
+	  }
 	// tokens_cache_read is the part of tokens_in the provider served from its prompt
 	// cache (0 when it reports none).
 	| { type: 'done'; tokens_in?: number; tokens_out?: number; tokens_cache_read?: number; iterations?: number }
@@ -45,6 +62,8 @@ export interface ChatStreamRequest {
 	conversation_id?: string;
 	attachments?: ChatStreamAttachment[];
 	approvals?: string[];
+	// Exact-call approvals the user decided, offered for this turn (at most 32).
+	approval_ids?: string[];
 	// Which provider answers, and optionally which of its models. Omitted, the
 	// turn keeps whatever the conversation already used.
 	provider_id?: string;

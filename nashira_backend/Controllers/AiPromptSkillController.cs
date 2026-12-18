@@ -1,3 +1,4 @@
+using nashira_backend.Services.Ai.Enforcement;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
@@ -50,7 +51,12 @@ public class AiPromptSkillController : ControllerBase
         int limit = 50, int offset = 0, CancellationToken ct = default)
     {
         (limit, offset) = Pagination.Clamp(limit, offset);
-        var q = _db.AiPromptSkills.AsNoTracking().Where(s => s.IsActive);
+        // Never a skill bound to someone else's owner-only hub integration.
+        var signedIn = _user.IsAuthenticated;
+        var callerId = signedIn ? _user.UserId : Guid.Empty;
+        var q = _db.AiPromptSkills.AsNoTracking().Where(s => s.IsActive)
+            .Where(s => s.IntegrationId == null || !_db.Integrations.Any(i => i.IntegrationId == s.IntegrationId && i.Origin == Data.Models.ConnectionOrigin.Hub
+                && !(signedIn && (i.Visibility == Data.Models.ConnectionVisibility.Shared || i.OwnerUserId == callerId))));
         // Catalog pages split global (unscoped) skills from the ones bound to an
         // integration; both filters ride the IntegrationId index.
         if (globalOnly) q = q.Where(s => s.IntegrationId == null);
@@ -105,6 +111,7 @@ public class AiPromptSkillController : ControllerBase
         if (string.IsNullOrWhiteSpace(dto.Name)) throw new ValidationException("name is required");
         var name = dto.Name.Trim();
         await ValidateAndRecordAsync(name, dto.Content, ct);
+        await RequireIntegrationAsync(dto.IntegrationId, ct);
 
         if (await _db.AiPromptSkills.AnyAsync(s => s.Name == name && s.IsActive, ct))
             throw new ConflictException("a skill with this name already exists", "skill_name_taken");
@@ -150,6 +157,7 @@ public class AiPromptSkillController : ControllerBase
         if (dto.Files.Count > MaxImportFiles)
             throw new ValidationException($"at most {MaxImportFiles} files per import");
 
+        await RequireIntegrationAsync(dto.IntegrationId, ct);
         var overwrite = dto.Overwrite ?? false;
         var response = new ImportSkillsResponse();
         var now = DateTime.UtcNow;
@@ -168,14 +176,25 @@ public class AiPromptSkillController : ControllerBase
                 // it would be the way around it.
                 await ValidateAndRecordAsync(name, file.Content, ct);
 
-                var existing = await _db.AiPromptSkills
-                    .FirstOrDefaultAsync(s => s.Name == name && s.IsActive, ct);
+                // Whose skill first (its id and integration only); the row, content included, is loaded only
+                // when it will be changed. Someone else's owner-only integration's skill is never changed from
+                // here, and its id is not shown (skill names are unique, so the name stays taken).
+                var holder = await _db.AiPromptSkills.AsNoTracking().Where(s => s.Name == name && s.IsActive)
+                    .Select(s => new { s.AiPromptSkillId, s.IntegrationId }).FirstOrDefaultAsync(ct);
+                var hiddenExisting = holder?.IntegrationId is { } eid && await _db.IntegrationHiddenFromAsync(eid, _user, ct);
+                // The load carries the same rule (ConnectionVisibilityFilters.NotHiddenFrom), so a skill re-linked to a
+                // hidden integration, or deactivated, after the check is not loaded and not changed.
+                var existing = holder is not null && !hiddenExisting && overwrite
+                    ? await _db.AiPromptSkills.Where(s => s.AiPromptSkillId == holder.AiPromptSkillId && s.IsActive)
+                        .NotHiddenFrom(_db.Integrations, _user).FirstOrDefaultAsync(ct)
+                    : null;
 
-                if (existing is not null && !overwrite)
+                // Every skip is one body, whoever holds the name: no id, no hint about overwriting (which a
+                // hidden holder would never allow). A holder that could not be loaded is skipped the same way.
+                if (holder is not null && existing is null)
                 {
                     result.Status = "skipped";
-                    result.Error = "a skill with this name already exists; re-run with overwrite to replace it";
-                    result.AiPromptSkillId = existing.AiPromptSkillId;
+                    result.Error = SkillNameExists;
                     response.Skipped++;
                 }
                 else if (existing is not null)
@@ -260,7 +279,11 @@ public class AiPromptSkillController : ControllerBase
         }
         if (dto.Priority is not null) row.Priority = dto.Priority.Value;
         if (dto.ClearIntegration == true) row.IntegrationId = null;
-        else if (dto.IntegrationId is not null) row.IntegrationId = dto.IntegrationId;
+        else if (dto.IntegrationId is not null)
+        {
+            await RequireIntegrationAsync(dto.IntegrationId, ct);
+            row.IntegrationId = dto.IntegrationId;
+        }
         if (dto.IsActive is not null) row.IsActive = dto.IsActive.Value;
         // Last editor, not original author — this is the audit trail for "who changed
         // the agent's prompt", which is the question an admin actually asks.
@@ -313,12 +336,30 @@ public class AiPromptSkillController : ControllerBase
         }
     }
 
+    internal const string SkillNameExists = "a skill with this name already exists";
+
     private async Task<SkillEntity> Find(Guid id, CancellationToken ct)
     {
-        var row = await _db.AiPromptSkills.FirstOrDefaultAsync(
-            s => s.AiPromptSkillId == id && s.IsActive, ct);
-        if (row is null) throw new NotFoundException("skill not found");
-        return row;
+        // Whose first; the row (its content included) is loaded only once the caller may reach it. Someone
+        // else's owner-only hub integration's skill is a missing one.
+        var key = await _db.AiPromptSkills.AsNoTracking().Where(s => s.AiPromptSkillId == id && s.IsActive)
+            .Select(s => new { s.IntegrationId }).FirstOrDefaultAsync(ct);
+        if (key is null || (key.IntegrationId is { } iid && await _db.IntegrationHiddenFromAsync(iid, _user, ct)))
+            throw new NotFoundException("skill not found");
+        // The load carries the same rule, so a skill bound to a hidden integration after the check is not loaded.
+        // Deliberately not the live-integration rule: this route is admin-only, and an administrator still reaches a
+        // skill whose integration is inactive or deleted (to rebind or remove it), as before. Hidden stays excluded.
+        return await _db.AiPromptSkills.Where(s => s.AiPromptSkillId == id && s.IsActive).NotHiddenFrom(_db.Integrations, _user).FirstOrDefaultAsync(ct)
+               ?? throw new NotFoundException("skill not found");
+    }
+
+    // A skill may be bound only to an integration that exists and that the caller may see: someone else's
+    // owner-only hub integration is answered as one that does not exist.
+    private async Task RequireIntegrationAsync(Guid? integrationId, CancellationToken ct)
+    {
+        if (integrationId is not { } id) return;
+        if (!await _db.Integrations.Where(i => i.IntegrationId == id && i.IsActive).VisibleTo(_user).AnyAsync(ct))
+            throw new ValidationException("integration_id not found");
     }
 
     private static AiPromptSkillResponse ToResponse(SkillEntity s) => new()

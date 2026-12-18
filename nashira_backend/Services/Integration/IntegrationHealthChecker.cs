@@ -6,7 +6,8 @@ using IntegrationEntity = nashira_backend.Data.Models.Integration;
 
 namespace nashira_backend.Services.Integration;
 
-public sealed record IntegrationHealth(string Status, int? StatusCode, int ElapsedMs, string? Error);
+// ErrorCode is egress_refused or redirect_refused for a refusal by policy, and null otherwise.
+public sealed record IntegrationHealth(string Status, int? StatusCode, int ElapsedMs, string? Error, string? ErrorCode = null);
 
 public interface IIntegrationHealthChecker
 {
@@ -21,7 +22,8 @@ public interface IIntegrationHealthChecker
 // a normal call.
 public sealed class IntegrationHealthChecker : IIntegrationHealthChecker
 {
-    private static readonly TimeSpan Timeout = TimeSpan.FromSeconds(10);
+    // Probe budget (settable by tests only).
+    internal TimeSpan Timeout { get; init; } = TimeSpan.FromSeconds(10);
 
     private readonly IIntegrationAuthApplier _auth;
     private readonly ISecretResolver _secrets;
@@ -93,17 +95,17 @@ public sealed class IntegrationHealthChecker : IIntegrationHealthChecker
                 return new IntegrationHealth(
                     IntegrationEntity.StatusDegraded, null, (int)sw.ElapsedMilliseconds,
                     $"authentication did not complete: the OAuth token endpoint answered HTTP {ex.StatusCode} " +
-                    "with a redirect; configure the final token URL");
+                    "with a redirect; configure the final token URL", RedirectRefusedException.Code);
             }
 
-            using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-            cts.CancelAfter(Timeout);
+            using var cts = RequestBudget.Start(ct, Timeout);
 
-            var client = _httpFactory.CreateClient(
-                integration.VerifySsl ? IntegrationHttpClients.Secure : IntegrationHttpClients.Insecure);
+            var client = _httpFactory.CreateClient(EgressClients.Name(
+                integration.VerifySsl ? IntegrationHttpClients.Secure : IntegrationHttpClients.Insecure,
+                integration.AllowPrivateNetwork));
 
-            using var response = await client.SendAsync(
-                request, HttpCompletionOption.ResponseHeadersRead, cts.Token);
+            using var response = await client.SendGuardedAsync(
+                request, HttpCompletionOption.ResponseHeadersRead, cts.Token, ct);
             sw.Stop();
 
             var code = (int)response.StatusCode;
@@ -142,13 +144,36 @@ public sealed class IntegrationHealthChecker : IIntegrationHealthChecker
             sw.Stop();
             return new IntegrationHealth(
                 IntegrationEntity.StatusDegraded, ex.StatusCode, (int)sw.ElapsedMilliseconds,
-                $"reachable, but the probe was redirected (HTTP {ex.StatusCode}); configure the final endpoint");
+                $"reachable, but the probe was redirected (HTTP {ex.StatusCode}); configure the final endpoint",
+                RedirectRefusedException.Code);
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            // The caller stopped waiting: that is cancellation, not a verdict about the system.
+            throw;
         }
         catch (ForbiddenException)
         {
             // An authorization denial says nothing about the system being probed. Turning
             // it into "unreachable" would persist a false status; let it surface as a 403.
             throw;
+        }
+        catch (Ai.Enforcement.ConnectionGoneException)
+        {
+            // The integration went away, or out of the caller's sight, before its credential was read: the
+            // answer for an integration that does not exist, and no status is stored for it.
+            throw new NotFoundException("integration not found");
+        }
+        catch (Exception ex) when (EgressRefusedException.Find(ex) is { } refused)
+        {
+            // The egress policy refused the address. Unreachable from here, said with
+            // fixed text: the transport exception around the refusal names the host.
+            sw.Stop();
+            _logger.LogWarning(
+                "integration.health.egress_refused integration={Integration} reason={Reason}", integration.Name, refused.Reason);
+            return new IntegrationHealth(
+                IntegrationEntity.StatusUnreachable, null, (int)sw.ElapsedMilliseconds, refused.PublicMessage,
+                EgressRefusedException.Code);
         }
         catch (Exception ex)
         {

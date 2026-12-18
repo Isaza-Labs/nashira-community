@@ -12,4 +12,10 @@ public interface ICurrentUser
     string? Username { get; }
     IReadOnlyList<string> Roles { get; }
     bool IsAuthenticated { get; }
+
+    // True when this principal runs content that somebody else wrote (a trigger-fired run whose
+    // trigger, workflow, snippet or subflow was last saved by another user). Such a run keeps the
+    // bound identity for auditing and self-API calls, but it must not act with what belongs to that
+    // identity personally: its owner-only connections and its personal tool grants. See RunAuthority.
+    bool ActsForOthers => false;
 }

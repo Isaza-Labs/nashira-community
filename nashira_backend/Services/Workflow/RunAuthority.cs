@@ -66,6 +66,18 @@ public sealed class RunAuthority
         // Nothing bound means an anonymous run; there is no role to lower.
         if (!_user.IsAuthenticated) return;
 
+        // Content written by someone other than the bound user: lowering the role is not enough,
+        // because owner-only connections and personal tool grants are decided by user id, not by
+        // role. From here on the run is treated as acting for others (ICurrentUser.ActsForOthers),
+        // so it sees only shared connections and shared grants.
+        if (authorId != _user.UserId && !_user.ActsForOthers)
+        {
+            _user.MarkActingForOthers();
+            _logger.LogWarning(
+                "workflow.run_authority.acting_for_others run_as={User} because={What} author={AuthorId}",
+                _user.Username, what, authorId);
+        }
+
         var current = Highest(_user.Roles);
         var authorRole = await RoleOfAsync(authorId, ct);
         if (RankOf(authorRole) >= RankOf(current)) return;

@@ -5,7 +5,7 @@ namespace nashira_backend.Services.Ai.Tools.Handlers;
 
 // Invokes one OpenAPI operation on the live API. The work lives in
 // IRestOperationExecutor; this adapts the tool-call contract (JsonElement in/out).
-public sealed class ExecuteOperationHandler : IToolHandler
+public sealed class ExecuteOperationHandler : IToolHandler, IHubOperationHandler
 {
     private static readonly JsonElement Schema = JsonDocument.Parse("""
         {"type":"object","properties":{
@@ -28,6 +28,19 @@ public sealed class ExecuteOperationHandler : IToolHandler
         "pairs and `body` for JSON bodies. Returns status, body, and headers.";
     public JsonElement ParametersSchema => Schema;
 
+    /// <summary>
+    /// Runs the operation the gate resolved, by its exact id and source, with the canonical parts
+    /// (path_params, query_params, body), on the integration the gate allowed and only while it is the operation the
+    /// gate checked. Only the dispatcher's hub path calls this. Null when the operation is not there for the caller any more.
+    /// </summary>
+    public async Task<JsonElement?> ExecuteOperationAsync(CheckedOperation gated, string operationId, string source, JsonElement parts, CancellationToken ct)
+    {
+        var body = parts.TryGetProperty("body", out var b) && b.ValueKind != JsonValueKind.Null ? b : JsonDocument.Parse("null").RootElement;
+        var result = await _executor.ExecuteGatedAsync(gated, operationId, GetOrEmptyObject(parts, "path_params"),
+            GetOrEmptyObject(parts, "query_params"), body, source, ct);
+        return result.TargetMissing ? null : Output(result);
+    }
+
     public async Task<JsonElement> ExecuteAsync(JsonElement args, CancellationToken ct)
     {
         if (!args.TryGetProperty("operation_id", out var opIdEl) || opIdEl.ValueKind != JsonValueKind.String)
@@ -39,7 +52,12 @@ public sealed class ExecuteOperationHandler : IToolHandler
         var body = args.TryGetProperty("body", out var b) ? b : JsonDocument.Parse("null").RootElement;
 
         var result = await _executor.ExecuteAsync(operationId, pathParams, queryParams, body, ct);
+        return Output(result);
+    }
 
+    // The tool's answer for an executor result (also what an operation that does not exist looks like).
+    internal static JsonElement Output(RestExecutionResult result)
+    {
         var output = new Dictionary<string, object?>
         {
             ["status_code"] = result.StatusCode,
@@ -52,6 +70,8 @@ public sealed class ExecuteOperationHandler : IToolHandler
         // than folded into `error` so it cannot be mistaken for what the upstream
         // itself said.
         output["diagnosis"] = result.Diagnosis;
+        // Only when the body was cut at the result cap, so ordinary results keep their shape.
+        if (result.Truncated) output["truncated"] = true;
         output["body"] = result.Body;
         output["headers"] = result.Headers;
         return JsonSerializer.SerializeToElement(output);

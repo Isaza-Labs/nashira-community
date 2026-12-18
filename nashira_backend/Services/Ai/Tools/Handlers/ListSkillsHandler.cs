@@ -1,6 +1,7 @@
 using System.Text.Json;
 using Microsoft.EntityFrameworkCore;
 using nashira_backend.Data.Db;
+using nashira_backend.Services.Ai.Enforcement;
 using nashira_backend.Services.Identity;
 
 namespace nashira_backend.Services.Ai.Tools.Handlers;
@@ -29,8 +30,11 @@ public sealed class ListSkillsHandler : IToolHandler
 
     public async Task<JsonElement> ExecuteAsync(JsonElement args, CancellationToken ct)
     {
+        // Never a skill of someone else's owner-only hub integration, decided in the query; a skill whose integration is
+        // inactive or gone is listed, as on the admin routes (ConnectionVisibilityFilters.NotHiddenFrom).
         var rows = await _db.AiPromptSkills.AsNoTracking()
             .Where(s => s.IsActive)
+            .NotHiddenFrom(_db.Integrations, _user)
             .OrderBy(s => s.Priority).ThenBy(s => s.Name)
             .Select(s => new
             {

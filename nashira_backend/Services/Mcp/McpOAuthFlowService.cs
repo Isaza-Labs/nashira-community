@@ -5,6 +5,7 @@ using nashira_backend.Data.Db;
 using nashira_backend.Data.Models;
 using nashira_backend.Services.Security;
 using IntegrationEntity = nashira_backend.Data.Models.Integration;
+using nashira_backend.Services.Net;
 
 namespace nashira_backend.Services.Mcp;
 
@@ -13,7 +14,7 @@ namespace nashira_backend.Services.Mcp;
 // becomes ISecretProtector, statuses map onto Nashira's vocabulary ("ok" →
 // healthy) and the frontend redirect lands on /admin/mcp.
 
-public sealed record McpOAuthStartResult(string? AuthorizationUrl, string? Error);
+public sealed record McpOAuthStartResult(string? AuthorizationUrl, string? Error, string? ErrorCode = null);
 
 // The authorization-code + PKCE redirect flow for MCP servers. `StartAsync`
 // (admin) resolves metadata / DCR, mints PKCE + a signed state, persists the
@@ -67,10 +68,27 @@ public sealed class McpOAuthFlowService : IMcpOAuthFlowService
 
         McpOAuthMetadata meta;
         try { meta = await _oauth.ResolveMetadataAsync(server, auth, ct); }
-        catch (Exception ex) { return new McpOAuthStartResult(null, ex.Message); }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
+        catch (Exception ex) when (EgressRefusedException.Find(ex) is { } refused) { return Refused(server, refused, "discovery"); }
+        catch (Exception ex) when (RedirectRefusedException.Search(ex).Refusal is { } redirect) { return Redirected(server, redirect, "discovery"); }
+        catch (McpOAuthFailedException ex) { return new McpOAuthStartResult(null, ex.Message); }
+        catch (Exception ex) { return Unexpected(server, ex, "discovery"); }
 
         if (string.IsNullOrEmpty(meta.AuthorizationEndpoint))
             return new McpOAuthStartResult(null, "no authorization_endpoint found; set it manually.");
+
+        // The browser is sent to this endpoint (AuthorizationEndpointPolicy). Both places it can come
+        // from are checked before anything else happens: the one used now (configured, or discovered
+        // from metadata the server chooses) and a configured one, which the merge below keeps.
+        var endpointRefusal = AuthorizationEndpointPolicy.RefusalReason(meta.AuthorizationEndpoint, out var authorizationEndpoint);
+        if (endpointRefusal is null && !string.IsNullOrEmpty(auth.AuthorizationEndpoint))
+            endpointRefusal = AuthorizationEndpointPolicy.RefusalReason(auth.AuthorizationEndpoint, out _);
+        if (endpointRefusal is not null)
+        {
+            _logger.LogWarning("mcp.oauth.start_authorization_endpoint_refused server={Server} reason={Reason}",
+                server.McpServerId, endpointRefusal);
+            return new McpOAuthStartResult(null, AuthorizationEndpointPolicy.RefusedMessage, AuthorizationEndpointPolicy.RefusedCode);
+        }
 
         // Resolve client_id — Dynamic Client Registration if we have none and the AS offers it.
         if (string.IsNullOrEmpty(auth.ClientId))
@@ -83,7 +101,11 @@ public sealed class McpOAuthFlowService : IMcpOAuthFlowService
                 auth.ClientId = cid;
                 if (!string.IsNullOrEmpty(csec)) auth.ClientSecret = csec;
             }
-            catch (Exception ex) { return new McpOAuthStartResult(null, $"dynamic client registration failed: {ex.Message}"); }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
+            catch (Exception ex) when (EgressRefusedException.Find(ex) is { } refused) { return Refused(server, refused, "registration"); }
+            catch (Exception ex) when (RedirectRefusedException.Search(ex).Refusal is { } redirect) { return Redirected(server, redirect, "registration"); }
+            catch (McpOAuthFailedException ex) { return new McpOAuthStartResult(null, RegistrationFailure(ex.Message)); }
+            catch (Exception ex) { return Unexpected(server, ex, "registration"); }
         }
 
         var (verifier, challenge) = _oauth.GeneratePkce();
@@ -102,7 +124,8 @@ public sealed class McpOAuthFlowService : IMcpOAuthFlowService
         var statePayload = JsonSerializer.Serialize(new { s = mcpServerId, n = nonce });
         var state = _stateProtector.Protect(statePayload, StateTtl);
 
-        var url = BuildAuthorizationUrl(meta.AuthorizationEndpoint!, auth, redirectUri, state, challenge, meta);
+        // Built from the checked URI, so the browser reads what was checked.
+        var url = BuildAuthorizationUrl(authorizationEndpoint!.AbsoluteUri, auth, redirectUri, state, challenge, meta);
         return new McpOAuthStartResult(url, null);
     }
 
@@ -167,12 +190,70 @@ public sealed class McpOAuthFlowService : IMcpOAuthFlowService
 
             return FrontendUrl("authorized", server.McpServerId.ToString());
         }
+        catch (Exception ex) when (CallerCancellation.Applies(ct))
+        {
+            // The caller stopped waiting: cancellation, not an error result to retry or store.
+            CallerCancellation.Throw(ex, ct);
+            throw;
+        }
+        catch (Exception ex) when (EgressRefusedException.FindIncludingRedirectSearch(ex) is { } refused)
+        {
+            // The egress policy refused the metadata or token endpoint. Re-authorizing cannot fix
+            // that, so the server is not marked needs_authorization; the outcome is its own code. An
+            // exchange failure that could not be inspected in full is final the same way.
+            _logger.LogWarning("mcp.oauth.callback_egress_refused server={Server} reason={Reason}", server.McpServerId, refused.Reason);
+            return FrontendUrl("error", EgressRefusedException.Code);
+        }
+        catch (Exception ex) when (RedirectRefusedException.Search(ex).Refusal is { } redirect)
+        {
+            // The metadata or token endpoint answered with a redirect. As with an egress refusal,
+            // authorizing again would meet the same redirect: the status is left alone, and the
+            // outcome is the refusal's own code.
+            _logger.LogWarning("mcp.oauth.callback_redirect_refused server={Server} status={Status} reason={Reason}",
+                server.McpServerId, redirect.StatusCode, redirect.Reason);
+            return FrontendUrl("error", RedirectRefusedException.Code);
+        }
         catch (Exception ex)
         {
-            _logger.LogWarning(ex, "mcp.oauth.callback_exchange_failed server={Server}", server.McpServerId);
+            _logger.LogWarning("mcp.oauth.callback_exchange_failed server={Server} error={Error}",
+                server.McpServerId, ex.GetType().Name);
             await MarkNeedsAuthAsync(server, ct);
             return FrontendUrl("error", "exchange_failed");
         }
+    }
+
+    // A refusal by the egress policy during the authorize start: final, fixed text, the egress code.
+    private McpOAuthStartResult Refused(McpServer server, EgressRefusedException refused, string stage)
+    {
+        _logger.LogWarning("mcp.oauth.start_egress_refused server={Server} stage={Stage} reason={Reason}", server.McpServerId, stage, refused.Reason);
+        return new McpOAuthStartResult(null, refused.PublicMessage, EgressRefusedException.Code);
+    }
+
+    // A refused redirect during the authorize start: final, fixed text, the redirect code.
+    private McpOAuthStartResult Redirected(McpServer server, RedirectRefusedException redirect, string stage)
+    {
+        _logger.LogWarning("mcp.oauth.start_redirect_refused server={Server} stage={Stage} status={Status} reason={Reason}",
+            server.McpServerId, stage, redirect.StatusCode, redirect.Reason);
+        return new McpOAuthStartResult(null,
+            $"OAuth {stage}: {redirect.Message} (the server answered HTTP {redirect.StatusCode})", RedirectRefusedException.Code);
+    }
+
+    // A registration failure the OAuth service reported. Its text already starts with the stage when
+    // it built the message itself, so the prefix is added only when it is missing.
+    internal static string RegistrationFailure(string message)
+    {
+        const string Prefix = "dynamic client registration failed";
+        return message.StartsWith(Prefix, StringComparison.Ordinal) ? message : $"{Prefix}: {message}";
+    }
+
+    // Any other failure: its text can carry a URL or remote content, so the admin gets fixed text and
+    // a reference that matches the log line, which has the server id and the exception type only.
+    private McpOAuthStartResult Unexpected(McpServer server, Exception ex, string stage)
+    {
+        var reference = Guid.NewGuid().ToString("N")[..12];
+        _logger.LogWarning("mcp.oauth.start_failed server={Server} stage={Stage} error={Error} reference={Reference}",
+            server.McpServerId, stage, ex.GetType().Name, reference);
+        return new McpOAuthStartResult(null, $"OAuth {stage} failed (reference {reference}); see the server log");
     }
 
     private Task<McpServer?> FindAsync(Guid id, CancellationToken ct) =>

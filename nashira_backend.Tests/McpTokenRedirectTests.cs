@@ -59,8 +59,9 @@ public class McpTokenRedirectTests
                 AccessToken = "example-expired-access-token",
                 ExpiresAt = DateTime.UtcNow.AddMinutes(-5),
                 RefreshToken = isAuthCode ? "example-refresh-token" : null,
-                ClientId = "example-client", ClientSecret = "example-client-secret",
-                // With no token URL the endpoint is discovered, and the discovery request is what redirects.
+                // A configured client secret is only ever sent to a configured token URL, so the discovery variants use
+                // a public client: with no token URL the endpoint is discovered, and the discovery request redirects.
+                ClientId = "example-client", ClientSecret = viaMetadata ? null : "example-client-secret",
                 TokenUrl = viaMetadata ? null : "https://203.0.113.40/token",
             }, Crypto),
         });
@@ -162,9 +163,9 @@ public class McpTokenRedirectTests
                 new RedirectRefusalMappingTests.AllowAllGuard(), rig.Logs.For<McpOAuthService>()),
             rig.Logs.For<McpTokenService>());
 
-        var token = await tokens.GetValidAccessTokenAsync(server, default);
+        // No token, so no call: the failure is typed and final, never a call without a bearer.
+        await Assert.ThrowsAsync<McpAuthUnavailableException>(() => tokens.GetValidAccessTokenAsync(server, default));
 
-        Assert.Null(token);
         Assert.Equal(McpServer.StatusNeedsAuthorization, server.Status);
     }
 

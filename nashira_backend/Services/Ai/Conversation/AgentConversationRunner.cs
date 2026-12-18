@@ -11,6 +11,7 @@ using nashira_backend.Services.Ai.Providers;
 using nashira_backend.Services.Ai.Skills;
 using nashira_backend.Services.Ai.Tools;
 using nashira_backend.Services.Identity;
+using nashira_backend.Services.Net;
 using nashira_backend.Services.Trace;
 
 namespace nashira_backend.Services.Ai.Conversation;
@@ -24,7 +25,10 @@ public sealed record AgentTurnRequest(
     // Both null means "whatever this conversation already used", falling back to
     // the tenant default for a conversation that has never named one.
     Guid? ProviderId = null,
-    string? Model = null);
+    string? Model = null,
+    // Exact-call approvals the user decided for this turn (hub tools). Each only ever runs the exact
+    // call it was given for.
+    IReadOnlyList<Guid>? ApprovalIds = null);
 
 // The agent tool-calling loop: stream the LLM -> emit text to the sink + collect
 // tool calls -> dispatch each -> feed results back -> repeat until the model
@@ -46,14 +50,18 @@ public sealed class AgentConversationRunner
     private readonly ILogger<AgentConversationRunner> _logger;
     private readonly ITraceLogger _trace;
     private readonly AiChatOptions _chat;
+    // With the hub on, the system prompt says what fenced tool results are. Off, it is unchanged.
+    private readonly Configuration.IntegrationsOptions? _integrations;
 
     public AgentConversationRunner(
         AppDbContext db, LlmProviderFactory providerFactory, ToolRegistry registry,
         ToolDispatcher dispatcher, ISkillPromptLoader skills, ScopedSkillCatalog scopedSkills,
         UserProfileContextLoader profiles, ICurrentUser user, AgentTurnScope turnScope,
-        ILogger<AgentConversationRunner> logger, ITraceLogger trace, IOptions<AiChatOptions> chat)
+        ILogger<AgentConversationRunner> logger, ITraceLogger trace, IOptions<AiChatOptions> chat,
+        Configuration.IntegrationsOptions? integrations = null)
     {
         _chat = chat.Value;
+        _integrations = integrations;
         _scopedSkills = scopedSkills;
         _profiles = profiles;
         _trace = trace;
@@ -69,6 +77,8 @@ public sealed class AgentConversationRunner
 
     public async Task RunAsync(AgentTurnRequest request, IAgentEventSink sink, CancellationToken ct)
     {
+        // An all-zero id is no conversation: the turn starts a new one, as without an id.
+        if (request.ConversationId == Guid.Empty) request = request with { ConversationId = null };
         var conversationId = request.ConversationId ?? Guid.NewGuid();
         var isNew = !request.ConversationId.HasValue;
         await sink.ConversationAsync(conversationId, isNew, ct);
@@ -102,6 +112,7 @@ public sealed class AgentConversationRunner
             ? "(none)"
             : string.Join("\n", tools.Select(t => $"- {t.Name}: {t.Description}"));
         var basePrompt = await _skills.LoadAsync(toolListText, streamCt);
+        if (_integrations?.Hub == true) basePrompt += "\n\n" + Enforcement.ResultScreening.FenceInstruction;
 
         // Integration skills: the index always, the text when the integration is in
         // play. "In play" at the start of a turn means loaded earlier in this
@@ -142,6 +153,8 @@ public sealed class AgentConversationRunner
         var approvals = new HashSet<string>(previouslyApproved, StringComparer.OrdinalIgnoreCase);
         foreach (var name in request.Approvals ?? []) approvals.Add(name);
         _dispatcher.ApproveTools(approvals);
+        _dispatcher.ConversationId = conversationId;
+        _dispatcher.OfferApprovals(request.ApprovalIds ?? []);
         var newlyApproved = approvals.Count > previouslyApproved.Count;
         var composedMessage = ComposeUserMessage(request.Message, request.Attachments);
         var scopedAfterUser = ScopedPromptAfterUserFor(
@@ -364,24 +377,48 @@ public sealed class AgentConversationRunner
                         break;
                     }
 
-                    await sink.ToolStartAsync(tc.Name, tc.Arguments, ct);
+                    // A hub call's arguments are shown and recorded only as their redacted preview, and
+                    // its tool_start comes when it actually runs (not before a refusal or an approval).
+                    var hubDisplay = await _dispatcher.HubDisplayArgsAsync(tc.Name, tc.Arguments, streamCt);
+                    if (hubDisplay is null) await sink.ToolStartAsync(tc.Name, tc.Arguments, ct);
                     var callWatch = System.Diagnostics.Stopwatch.StartNew();
-                    var output = await _dispatcher.DispatchAsync(tc.Name, tc.Arguments, streamCt);
+                    var output = await _dispatcher.DispatchAsync(tc.Name, tc.Arguments, streamCt,
+                        hubDisplay is null ? null : shown => sink.ToolStartAsync(tc.Name, shown, ct));
+                    if (output.Approval is { } approvalTicket)
+                    {
+                        // A hub tool needs this exact call approved: the turn pauses on it, as for a
+                        // confirmation, and the client sends the approval id back after deciding.
+                        if (content.Length == 0)
+                        {
+                            var ask = ConfirmationPrompt(tc.Name, approvalTicket.Tier);
+                            finalText.Append(ask);
+                            await sink.TextAsync(ask, ct);
+                        }
+                        await sink.ApprovalRequiredAsync(tc.Name, approvalTicket, ct);
+                        awaitingConfirmation = true;
+                        break;
+                    }
                     callWatch.Stop();
                     toolCalls.Add(new ToolTelemetryEntry(
-                        tc.Name, tc.Arguments, output.Success, output.Result, (int)callWatch.ElapsedMilliseconds));
+                        tc.Name, hubDisplay ?? tc.Arguments, output.Success, output.Result, (int)callWatch.ElapsedMilliseconds, output.Untrusted));
                     await sink.ToolResultAsync(tc.Name, output, ct);
                     roundResults.Add(new LlmMessage
                     {
                         Role = "tool",
-                        Content = Cap(output.Result.GetRawText(), maxToolResultChars),
+                        // A hub result is data, never instructions: fenced under a marker it cannot reproduce,
+                        // and capped inside the fence so the closing marker always survives.
+                        Content = output.Untrusted
+                            ? Enforcement.ResultScreening.Fence(output.Result.GetRawText(), output.UntrustedWarning,
+                                Math.Max(0, Math.Min(maxToolResultChars, Enforcement.ResultScreening.MaxResultChars) - 256))
+                            : Cap(output.Result.GetRawText(), maxToolResultChars),
                         ToolCallId = tc.Id,
                     });
 
                     // A call against an integration's API is the strongest signal that
                     // its skill is needed; the text goes in right behind the round's results
                     // so the model reads the rules before it interprets the data.
-                    if (scopedSkills.Count > 0
+                    // A call the gate refused brings nothing of its target in.
+                    if (scopedSkills.Count > 0 && !output.GateRefused
                         && await AutoLoadSkillAsync(tc.Name, tc.Arguments, scopedSkills, streamCt) is { } skillMessage)
                         loadedSkills.Add(skillMessage);
                     // Same for a topic: the first call to one of its tools brings its
@@ -403,6 +440,17 @@ public sealed class AgentConversationRunner
             turnStatus = AgentTurn.StatusTimeout;
             turnError = $"the turn exceeded the {deadlineSeconds}s deadline";
             await SafeErrorAsync(sink, turnError, "timeout");
+        }
+        catch (Exception ex) when (ct.IsCancellationRequested)
+        {
+            // The caller stopped waiting. Logged without the exception and recorded with fixed text:
+            // a failure that raced the cancellation (a refusal, a transport error) can name a host.
+            _logger.LogInformation("ai.chat.cancelled conversation={ConversationId} iterations={Iterations} error={Error}",
+                conversationId, iterations, ex.GetType().Name);
+            errored = true;
+            turnStatus = AgentTurn.StatusError;
+            turnError = CallerCancellation.Message;
+            await SafeErrorAsync(sink, turnError, null);
         }
         catch (Exception ex)
         {
@@ -504,8 +552,8 @@ public sealed class AgentConversationRunner
 
     private static string ConfirmationPrompt(string toolName, string tier)
     {
-        var elevated = string.Equals(tier, Permissions.PermissionClassifier.TierElevatedConfirm,
-            StringComparison.OrdinalIgnoreCase);
+        var elevated = string.Equals(tier, Permissions.PermissionClassifier.TierElevatedConfirm, StringComparison.OrdinalIgnoreCase)
+                       || string.Equals(tier, Data.Models.ToolRiskTier.Destructive, StringComparison.Ordinal);
         return elevated
             ? $"I need your explicit approval before running `{toolName}` — it makes changes that cannot be " +
               "undone from here. Re-send your message with this tool approved to go ahead."

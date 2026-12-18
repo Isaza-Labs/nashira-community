@@ -15,6 +15,7 @@ using nashira_backend.Services.Worker.Handlers;
 using System.Diagnostics;
 using System.Text.Json;
 using nashira_backend.Services.Audit;
+using nashira_backend.Services.Ai.Enforcement;
 
 namespace nashira_backend.Controllers;
 
@@ -81,6 +82,7 @@ public class IntegrationActionController : ControllerBase
     public async Task<ActionResult<IntegrationActionDetailResponse>> GetById(
         Guid integrationId, Guid id, CancellationToken ct)
     {
+        await EnsureIntegrationAsync(integrationId, ct);
         var row = await Find(integrationId, id, ct);
         return new IntegrationActionDetailResponse
         {
@@ -217,12 +219,15 @@ public class IntegrationActionController : ControllerBase
 
     private async Task EnsureIntegrationAsync(Guid integrationId, CancellationToken ct)
     {
-        if (!await _db.Integrations.AnyAsync(i => i.IntegrationId == integrationId && i.IsActive, ct))
+        // Someone else's owner-only hub integration answers exactly as one that does not exist.
+        if (!await _db.Integrations.Where(i => i.IntegrationId == integrationId && i.IsActive).VisibleTo(_user).AnyAsync(ct))
             throw new NotFoundException("integration not found");
     }
 
     private async Task<ActionEntity> Find(Guid integrationId, Guid id, CancellationToken ct)
     {
+        // Every route: the integration must be one the caller may see.
+        await EnsureIntegrationAsync(integrationId, ct);
         var row = await _db.IntegrationActions.FirstOrDefaultAsync(
             a => a.IntegrationActionId == id && a.IntegrationId == integrationId, ct);
         if (row is null) throw new NotFoundException("integration action not found");

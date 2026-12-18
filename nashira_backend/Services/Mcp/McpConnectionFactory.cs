@@ -3,6 +3,7 @@ using System.Text.Json;
 using Microsoft.EntityFrameworkCore;
 using nashira_backend.Data.Db;
 using nashira_backend.Data.Models;
+using nashira_backend.Services.Ai.Enforcement;
 using nashira_backend.Services.Net;
 using nashira_backend.Services.Security;
 
@@ -11,6 +12,13 @@ namespace nashira_backend.Services.Mcp;
 public interface IMcpConnectionFactory
 {
     Task<McpConnection> CreateAsync(McpServer server, CancellationToken ct);
+
+    /// <summary>
+    /// The connection, with the server's credential and token read only through <paramref name="scope"/> (null:
+    /// the server while it is live); <see cref="ConnectionGoneException"/> when it is no longer there for the
+    /// caller. McpConnectionFactory implements it; the default serves test doubles.
+    /// </summary>
+    Task<McpConnection> CreateAsync(McpServer server, McpCallScope? scope, CancellationToken ct) => CreateAsync(server, ct);
 }
 
 // Turns a stored McpServer row into a ready-to-use connection: validates the URL,
@@ -35,8 +43,26 @@ public sealed class McpConnectionFactory : IMcpConnectionFactory
         _logger = logger;
     }
 
-    public async Task<McpConnection> CreateAsync(McpServer server, CancellationToken ct)
+    public Task<McpConnection> CreateAsync(McpServer server, CancellationToken ct) => CreateAsync(server, null, ct);
+
+    public async Task<McpConnection> CreateAsync(McpServer server, McpCallScope? scope, CancellationToken ct)
     {
+        // The linked credential is read only through its server as it is now: live, one the caller may see (the
+        // scope), and still linked to this credential, decided in the query that reads it. A server gone since it
+        // was loaded is a missing one: nothing about the credential is read, and nothing is sent anywhere (this
+        // runs before the address check and every request).
+        Credential? credential = null;
+        if (server.AuthCredentialId is { } linkedId)
+        {
+            var through = McpCallScope.Live(_db.McpServers.AsNoTracking(), server.McpServerId, scope)
+                .Where(s => s.AuthCredentialId == linkedId)
+                .Select(s => s.AuthCredentialId);
+            credential = await _db.Credentials.AsNoTracking()
+                .FirstOrDefaultAsync(c => c.CredentialId == linkedId && c.IsActive && through.Any(id => id == c.CredentialId), ct);
+            // No credential: either it was deleted (handled below, as before), or the server is gone for the caller.
+            if (credential is null && !await through.AnyAsync(ct)) throw new ConnectionGoneException();
+        }
+
         if (!Uri.TryCreate(server.Url, UriKind.Absolute, out var endpoint)
             || (endpoint.Scheme != Uri.UriSchemeHttp && endpoint.Scheme != Uri.UriSchemeHttps))
             throw new InvalidOperationException(
@@ -45,7 +71,7 @@ public sealed class McpConnectionFactory : IMcpConnectionFactory
         // Throws on a blocked target. Runs on every connection, not just on save:
         // a hostname that resolved publicly at configuration time can be re-pointed
         // at an internal address afterwards.
-        _urlGuard.EnsureSafe(server.Url, allowPrivate: server.AllowPrivateNetwork);
+        await _urlGuard.EnsureAllowedAsync(server.Url, server.AllowPrivateNetwork, ct);
 
         var headers = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         ApplyStaticHeaders(headers, server.HeadersJson);
@@ -54,9 +80,6 @@ public sealed class McpConnectionFactory : IMcpConnectionFactory
 
         if (server.AuthCredentialId is { } credentialId)
         {
-            var credential = await _db.Credentials.AsNoTracking()
-                .FirstOrDefaultAsync(c => c.CredentialId == credentialId && c.IsActive, ct);
-
             // A deleted credential degrades to whatever is stored rather than throwing,
             // so the failure shows up as an upstream 401 in the health probe instead of
             // taking the server out of the catalogue.
@@ -100,15 +123,16 @@ public sealed class McpConnectionFactory : IMcpConnectionFactory
                 // Both grants resolve through the token service: client-credentials
                 // re-grants on expiry, authorization-code refreshes (or flips the
                 // server to needs_authorization when only a browser can fix it).
-                var token = await _tokens.GetValidAccessTokenAsync(server, ct);
-                if (!string.IsNullOrEmpty(token))
-                    headers["Authorization"] = "Bearer " + token;
+                var token = await _tokens.GetValidAccessTokenAsync(server, scope, ct);
+                // An OAuth server is never called without its bearer: no token, no connection (final, fixed text).
+                if (string.IsNullOrEmpty(token)) throw new McpAuthUnavailableException();
+                headers["Authorization"] = "Bearer " + token;
                 break;
         }
 
         var post = string.Equals(server.ConnectionMode, McpServer.ModePost, StringComparison.OrdinalIgnoreCase);
         return new McpConnection(
-            endpoint, headers, server.TlsSkipVerify,
+            endpoint, headers, server.TlsSkipVerify, server.AllowPrivateNetwork,
             post ? McpServer.ModePost : McpServer.ModeAuto,
             post ? server.ProtocolVersion : null);
     }

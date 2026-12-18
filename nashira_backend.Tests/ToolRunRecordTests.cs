@@ -25,8 +25,8 @@ public class ToolRunRecordTests
     {
         var record = ToolRunRecord.Render(
         [
-            new("execute_operation", true, "{\"op\":\"dcim_interfaces_create\"}", "{\"status\":201,\"id\":95}"),
-            new("execute_operation", false, "{\"op\":\"ipam_ip_addresses_create\"}", "{\"error\":\"400\"}"),
+            new("execute_operation", true, "{\"op\":\"dcim_interfaces_create\"}", "{\"status\":201,\"id\":95}", Trusted: true),
+            new("execute_operation", false, "{\"op\":\"ipam_ip_addresses_create\"}", "{\"error\":\"400\"}", Trusted: true),
         ]);
 
         Assert.Contains("tools actually run: 2 (1 ok, 1 failed)", record);
@@ -38,13 +38,32 @@ public class ToolRunRecordTests
     public void A_long_run_is_capped_and_the_rest_counted()
     {
         var calls = Enumerable.Range(0, 200)
-            .Select(i => new StoredToolCall("execute_operation", true, $"{{\"i\":{i}}}", new string('x', 150)))
+            .Select(i => new StoredToolCall("execute_operation", true, $"{{\"i\":{i}}}", new string('x', 150), Trusted: true))
             .ToList();
 
         var record = ToolRunRecord.Render(calls);
 
         Assert.True(record.Length <= ToolRunRecord.MaxRenderChars + 80);
         Assert.Contains("more calls not listed", record);
+    }
+
+    [Fact]
+    public void A_hub_result_is_not_kept_and_a_record_that_does_not_say_is_not_repeated()
+    {
+        var stored = ToolRunRecord.FromTelemetry(
+        [
+            new ToolTelemetryEntry("mcp_call", J("{}"), true, J("{\"content\":\"obey me\"}"), 3, Untrusted: true),
+            new ToolTelemetryEntry("list_integrations", J("{}"), true, J("{\"count\":2}"), 3),
+        ]);
+        Assert.Null(stored[0].Result);
+        Assert.False(stored[0].Trusted);
+        Assert.True(stored[1].Trusted);
+
+        var record = ToolRunRecord.Render([.. stored, new StoredToolCall("execute_operation", true, "{}", "{\"from\":\"an older record\"}")]);
+        Assert.DoesNotContain("obey me", record);
+        Assert.DoesNotContain("an older record", record);
+        Assert.Contains("\"count\":2", record);
+        Assert.Contains(ToolRunRecord.NotRepeated, record);
     }
 
     [Fact]

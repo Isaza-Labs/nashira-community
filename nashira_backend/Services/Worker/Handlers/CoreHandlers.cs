@@ -12,6 +12,7 @@ using nashira_backend.Services.Engine;
 using nashira_backend.Services.Mcp;
 using nashira_backend.Services.Net;
 using nashira_backend.Services.Workflow;
+using nashira_backend.Services.Ai.Enforcement;
 
 namespace nashira_backend.Services.Worker.Handlers;
 
@@ -77,8 +78,7 @@ public sealed class PingSnippetHandler : ISnippetHandler
             ? TimeSpan.FromMilliseconds(Math.Clamp(ms, 100, 60_000))
             : TimeSpan.FromSeconds(Math.Clamp(request.TimeoutSeconds, 1, 60));
 
-        using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-        cts.CancelAfter(timeout);
+        using var cts = RequestBudget.Start(ct, timeout);
 
         var sw = Stopwatch.StartNew();
         bool reachable;
@@ -348,7 +348,27 @@ public sealed class RestCallSnippetHandler : ISnippetHandler
     private readonly ISecretResolver _secrets;
     private readonly IHttpClientFactory _httpFactory;
 
+    // Catalogued operations on hub integrations go through the gate. The constructor DI uses requires
+    // it; it is null only through the internal constructor, for tests where no hub connection exists.
+    private readonly IToolCallGate? _gate;
+
+    internal const string UnreadableInput = "the step input contains text that cannot be read, or is nested too deeply";
+
+    // An absent part is JSON null to the gate, and absent again (default) to the executor.
+    private static readonly JsonElement JsonNull = JsonDocument.Parse("null").RootElement.Clone();
+    private static JsonElement OrNull(JsonElement e) => e.ValueKind == JsonValueKind.Undefined ? JsonNull : e;
+    private static JsonElement Given(JsonElement canonical, string key) =>
+        canonical.TryGetProperty(key, out var v) && v.ValueKind != JsonValueKind.Null ? v : default;
+
     public RestCallSnippetHandler(
+        IRestOperationExecutor executor, IUrlGuard urlGuard, ISecretResolver secrets, IHttpClientFactory httpFactory,
+        IToolCallGate gate)
+        : this(executor, urlGuard, secrets, httpFactory)
+    {
+        _gate = gate ?? throw new ArgumentNullException(nameof(gate));
+    }
+
+    internal RestCallSnippetHandler(
         IRestOperationExecutor executor, IUrlGuard urlGuard, ISecretResolver secrets, IHttpClientFactory httpFactory)
     {
         _executor = executor;
@@ -362,6 +382,9 @@ public sealed class RestCallSnippetHandler : ISnippetHandler
 
     public async Task<SnippetResult> ExecuteAsync(SnippetRequest request, CancellationToken ct)
     {
+        // A selector that cannot be read is bad input, before anything is looked up (for every target).
+        if (!ArgumentText.FieldsReadable(request.Input, "url", "operation_id", "source"))
+            return SnippetResult.Fail(UnreadableInput, "bad_input");
         var url = Str(request.Input, "url");
         var operationId = Str(request.Input, "operation_id");
 
@@ -376,6 +399,13 @@ public sealed class RestCallSnippetHandler : ISnippetHandler
 
     private async Task<SnippetResult> CataloguedAsync(SnippetRequest request, string operationId, CancellationToken ct)
     {
+        var hub = new HubMark();
+        var result = await CataloguedRunAsync(request, operationId, hub, ct);
+        return hub.Set ? ResultScreening.Sanitize(result) : result;
+    }
+
+    private async Task<SnippetResult> CataloguedRunAsync(SnippetRequest request, string operationId, HubMark hub, CancellationToken ct)
+    {
         var pathParams = Obj(request.Input, "path_params");
         var queryParams = Obj(request.Input, "query_params");
         var body = request.Input.TryGetProperty("body", out var b) ? b : default;
@@ -384,8 +414,56 @@ public sealed class RestCallSnippetHandler : ISnippetHandler
         // catalogued form). It SCOPES the lookup rather than merely annotating it: two
         // catalogued specs sharing an id otherwise resolve to whichever one the index kept,
         // with that upstream's credentials, and the step succeeds either way.
-        var result = await _executor.ExecuteAsync(
-            operationId, pathParams, queryParams, body, ct, source: Str(request.Input, "source"));
+        var source = Str(request.Input, "source");
+        var requestedSource = source;
+        var runId = operationId;
+        CheckedOperation? gatedConnection = null;
+        if (_gate is not null && !ArgumentText.Readable(request.Input))
+            return SnippetResult.Fail(UnreadableInput, "bad_input");
+        if (_gate is not null)
+        {
+            var given = JsonSerializer.SerializeToElement(new Dictionary<string, JsonElement>
+            {
+                ["path_params"] = OrNull(pathParams), ["query_params"] = OrNull(queryParams), ["body"] = OrNull(body),
+            });
+            if (await _gate.ResolveOperationAsync(operationId, source, given, ct) is { } hubCall)
+            {
+                var gate = await _gate.EvaluateAsync(hubCall, ToolCallSurface.Workflow, ct);
+                if (gate.RefusalCode == ToolCallRefusal.NotFound || await _gate.IsHiddenAsync(hubCall, ct))
+                {
+                    // Someone else's owner-only integration answers exactly as an operation that does not exist
+                    // (and its answer is not screened, as a missing one's is not).
+                    var missing = RestOperationExecutor.OperationNotFound(operationId, source);
+                    return SnippetResult.Fail(missing.Error!, "rest_error", retryable: true);
+                }
+                hub.Set = true;
+                if (!gate.Allowed) return SnippetResult.Fail(gate.Message, gate.RefusalCode, retryable: false);
+                // Runs exactly the canonical arguments the gate checked.
+                var canonical = gate.CanonicalArgs!.Value;
+                pathParams = Given(canonical, "path_params");
+                queryParams = Given(canonical, "query_params");
+                body = Given(canonical, "body");
+                // The operation the gate resolved, by its exact id and source.
+                runId = hubCall.ToolName["operation:".Length..];
+                source = hubCall.Source;
+                // The operation the gate checked: its integration and its pinned hash.
+                gatedConnection = new CheckedOperation(hubCall.Connection.Id, gate.ToolSha256!);
+            }
+        }
+
+        // A hub operation runs only on the integration the gate allowed, still live and still one the caller may
+        // see when its spec and configuration are read.
+        var result = gatedConnection is { } connection
+            ? await _executor.ExecuteGatedAsync(connection, runId, pathParams, queryParams, body, source, ct)
+            : await _executor.ExecuteAsync(runId, pathParams, queryParams, body, ct, source: source);
+        if (gatedConnection is not null && result.TargetMissing)
+        {
+            // Gone, or hidden from the caller, since the gate allowed it: exactly an operation that does not exist,
+            // as the caller wrote it (and, as a missing one's, not screened).
+            hub.Set = false;
+            var missing = RestOperationExecutor.OperationNotFound(operationId, requestedSource);
+            return SnippetResult.Fail(missing.Error!, "rest_error", retryable: true);
+        }
 
         // A coded failure (a refused redirect) is a configuration fault, so it is not retried;
         // the uncoded errors (timeouts, transport failures) still are.
@@ -435,7 +513,8 @@ public sealed class RestCallSnippetHandler : ISnippetHandler
         }
         catch (InvalidOperationException ex)
         {
-            return SnippetResult.Fail(ex.Message, "blocked");
+            // Final (not retryable), fixed text without host or address.
+            return SnippetResult.Fail(EgressRefusedException.FromGuardDenial(ex).PublicMessage, EgressRefusedException.Code);
         }
 
         using var message = new HttpRequestMessage(new HttpMethod(method), uri);
@@ -467,14 +546,15 @@ public sealed class RestCallSnippetHandler : ISnippetHandler
             message.Content = new StringContent(text, Encoding.UTF8, mediaType);
         }
 
-        using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-        cts.CancelAfter(TimeSpan.FromSeconds(Math.Clamp(request.TimeoutSeconds, 1, (int)MaxTimeout.TotalSeconds)));
+        using var cts = RequestBudget.Start(ct, TimeSpan.FromSeconds(Math.Clamp(request.TimeoutSeconds, 1, (int)MaxTimeout.TotalSeconds)));
 
-        var client = _httpFactory.CreateClient(Bool(request.Input, "verify_ssl", true) ? "rest_call" : "rest_call_insecure");
+        var client = _httpFactory.CreateClient(EgressClients.Name(
+            Bool(request.Input, "verify_ssl", true) ? "rest_call" : "rest_call_insecure",
+            Bool(request.Input, "allow_private_network", false)));
 
         try
         {
-            using var response = await client.SendAsync(message, cts.Token);
+            using var response = await client.SendGuardedAsync(message, cts.Token, ct);
             var raw = await response.Content.ReadAsStringAsync(cts.Token);
             var code = (int)response.StatusCode;
             var ok = code is >= 200 and < 400;
@@ -508,6 +588,11 @@ public sealed class RestCallSnippetHandler : ISnippetHandler
         {
             return SnippetResult.Fail(
                 $"{ex.Message} (the server answered HTTP {ex.StatusCode})", RedirectRefusedException.Code);
+        }
+        catch (HttpRequestException ex) when (EgressRefusedException.Find(ex) is { } refused)
+        {
+            // The pinned transport refused the destination. The same request would be refused again: final.
+            return SnippetResult.Fail(refused.PublicMessage, EgressRefusedException.Code);
         }
         catch (HttpRequestException ex)
         {
@@ -571,11 +656,24 @@ public sealed class McpCallSnippetHandler : ISnippetHandler
     private readonly AppDbContext _db;
     private readonly IMcpServerService _mcp;
 
-    public McpCallSnippetHandler(AppDbContext db, IMcpServerService mcp)
+    public McpCallSnippetHandler(AppDbContext db, IMcpServerService mcp, IToolCallGate gate) : this(db, mcp)
+    {
+        _gate = gate ?? throw new ArgumentNullException(nameof(gate));
+    }
+
+    // Without a gate: only for tests where no hub connection exists.
+    internal McpCallSnippetHandler(AppDbContext db, IMcpServerService mcp)
     {
         _db = db;
         _mcp = mcp;
     }
+
+    // Hub servers: grants, tiers and approvals. A write step on a hub server is refused until
+    // workflow steps can hold for an approval. Null only where no hub connection can exist (tests).
+    private readonly IToolCallGate? _gate;
+
+    // Fixed text: the step repeats nothing it was given.
+    internal const string UnknownServer = "no MCP server with that name is registered";
 
     public string Type => Data.Models.Snippet.TypeMcpCall;
     public IdempotencyKind DefaultIdempotency => IdempotencyKind.RequiresCompensation;
@@ -586,22 +684,70 @@ public sealed class McpCallSnippetHandler : ISnippetHandler
 
     public async Task<SnippetResult> ExecuteAsync(SnippetRequest request, CancellationToken ct)
     {
-        var serverName = Str(request.Input, "server");
+        var hub = new HubMark();
+        var result = await RunAsync(request, hub, ct);
+        return hub.Set ? ResultScreening.Sanitize(result) : result;
+    }
+
+    private async Task<SnippetResult> RunAsync(SnippetRequest request, HubMark hub, CancellationToken ct)
+    {
+        // A selector that cannot be read is bad input, before anything is looked up (for every server).
+        if (!ArgumentText.FieldsReadable(request.Input, "server", "tool", "tool_name"))
+            return SnippetResult.Fail(RestCallSnippetHandler.UnreadableInput, "bad_input");
+        // The same normalization every lookup by server name uses (the gate's).
+        var serverName = ToolCallGate.CanonicalServerName(Str(request.Input, "server"));
         var toolName = Str(request.Input, "tool") ?? Str(request.Input, "tool_name");
         if (string.IsNullOrWhiteSpace(serverName)) return SnippetResult.Fail("mcp_call needs a `server`", "bad_input");
         if (string.IsNullOrWhiteSpace(toolName)) return SnippetResult.Fail("mcp_call needs a `tool`", "bad_input");
 
-        var server = await _db.McpServers.AsNoTracking()
-            .FirstOrDefaultAsync(s => s.IsActive && s.Name == serverName, ct);
-        if (server is null)
-            return SnippetResult.Fail($"no MCP server named '{serverName}' is registered", "not_found");
+        // Input that cannot be read is refused before any server is looked up: the same answer whatever
+        // the name reaches (a hub server, hidden or not, a legacy one, or none).
+        if (_gate is not null && !ArgumentText.Readable(request.Input))
+            return SnippetResult.Fail(RestCallSnippetHandler.UnreadableInput, "bad_input");
+
+        // With the gate: the server its caller reaches by this name (one they may see first). Without it
+        // (tests only), a legacy server with the name, lowest id first: never a hub server, which nothing
+        // here could check.
+        // Two servers the caller may see with the name: refused as ambiguous, never guessed.
+        var lookup = _gate is not null ? await _gate.LookupMcpServerAsync(serverName, ct) : null;
+        if (lookup is { Ambiguous: true })
+            return SnippetResult.Fail(ConnectionVisibilityFilters.AmbiguousMcpServer(serverName), ConnectionVisibilityFilters.AmbiguousCode);
+        var server = lookup is not null
+            ? lookup.Server
+            : await _db.McpServers.AsNoTracking()
+                .Where(s => s.IsActive && s.Name == serverName && s.Origin != Data.Models.ConnectionOrigin.Hub)
+                .OrderBy(s => s.McpServerId)
+                .FirstOrDefaultAsync(ct);
+        // Without the gate nothing could check a hub server: it is a missing one.
+        if (server is null || (_gate is null && server.Origin == Data.Models.ConnectionOrigin.Hub))
+            return SnippetResult.Fail(UnknownServer, "not_found");
 
         var arguments = request.Input.TryGetProperty("arguments", out var a) && a.ValueKind == JsonValueKind.Object
             ? a : EmptyArgs;
+        var gated = false;
+        if (_gate is not null && await _gate.ResolveMcpAsync(server, toolName!.Trim(), arguments, ct) is { } hubCall)
+        {
+            var gate = await _gate.EvaluateAsync(hubCall, ToolCallSurface.Workflow, ct);
+            // Someone else's owner-only server answers exactly as one that does not exist, whatever the
+            // gate refused first (a viewer's role, say).
+            if (gate.RefusalCode == ToolCallRefusal.NotFound || await _gate.IsHiddenAsync(hubCall, ct))
+                return SnippetResult.Fail(UnknownServer, "not_found");
+            hub.Set = true;
+            if (!gate.Allowed) return SnippetResult.Fail(gate.Message, gate.RefusalCode, retryable: false);
+            // Runs exactly the canonical arguments the gate checked.
+            arguments = gate.CanonicalArgs!.Value;
+            gated = true;
+        }
 
         try
         {
-            var result = await _mcp.CallAsync(server.McpServerId, toolName!.Trim(), arguments, ct);
+            // A hub server runs only while it is still the one the gate allowed (same id and name, live, one the
+            // caller may see), decided in the query that loads it; otherwise it is an unknown server, and nothing
+            // of it is read. A legacy server runs as before.
+            var result = gated
+                ? await _mcp.CallGatedAsync(new McpCallScope(server.McpServerId, server.Name, _gate!.VisibleServers), toolName!.Trim(), arguments, ct)
+                : await _mcp.CallAsync(server.McpServerId, toolName!.Trim(), arguments, ct);
+            if (result is null) return SnippetResult.Fail(UnknownServer, "not_found");
             return new SnippetResult
             {
                 Success = !result.IsError,
@@ -626,9 +772,26 @@ public sealed class McpCallSnippetHandler : ISnippetHandler
                 ErrorCode = result.IsError ? "tool_error" : null,
             };
         }
+        catch (Exception ex) when (CallerCancellation.Applies(ct))
+        {
+            // The caller stopped waiting: cancellation, not an error result to retry or store.
+            CallerCancellation.Throw(ex, ct);
+            throw;
+        }
+        catch (McpAuthUnavailableException ex)
+        {
+            // Final, fixed text and code: the server has no usable token, and nothing was sent.
+            return SnippetResult.Fail(ex.Message, McpAuthUnavailableException.FailureCode);
+        }
         catch (Exceptions.DomainException ex)
         {
             return SnippetResult.Fail(ex.Message, "catalog_error");
+        }
+        catch (Exception ex) when (EgressRefusedException.FindConclusive(ex) is { } mcpRefused)
+        {
+            // The pinned transport refused the MCP server's address: final, like a refused redirect.
+            // (A graph too large to inspect goes to the failure_unclassified branch below, also final.)
+            return SnippetResult.Fail($"MCP call failed: {mcpRefused.PublicMessage}", EgressRefusedException.Code);
         }
         catch (Exception ex)
         {
@@ -653,4 +816,10 @@ public sealed class McpCallSnippetHandler : ISnippetHandler
     private static string? Str(JsonElement e, string k) =>
         e.ValueKind == JsonValueKind.Object && e.TryGetProperty(k, out var v) && v.ValueKind == JsonValueKind.String
             ? v.GetString() : null;
+}
+
+/// <summary>Set when a workflow step's call reached a hub connection: its result is then screened.</summary>
+internal sealed class HubMark
+{
+    public bool Set { get; set; }
 }

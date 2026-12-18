@@ -5,6 +5,8 @@
 // assistant message per event — required for Svelte 5 `$state`.
 
 import { streamChat, type ChatStreamEvent } from '$lib/api/ai-stream';
+import { decideApproval } from '$lib/api/approvals.api';
+import { errorMessage } from '$lib/api/client';
 import type { StoredMessage } from '$lib/api/conversations.api';
 
 export type Role = 'user' | 'assistant';
@@ -23,12 +25,31 @@ export interface ChatAttachment {
 	contentBase64: string;
 }
 
+// A call on a hub connection that needs approval: it is approved as this exact
+// call (these arguments, this connection, this conversation), never by tool name.
+export interface ExactCallApproval {
+	approvalId: string;
+	connection: string;
+	tool: string;
+	tier: string;
+	// What the server itself claims about the tool, shown next to Nashira's tier.
+	hintTier: string | null;
+	// The server's redacted, canonical preview: the raw arguments never reach the client.
+	argsPreview: string;
+	expiresAt: string;
+	// For a destructive call: the text the user types (the tool name) to approve.
+	confirmText: string | null;
+}
+
 // A tool the agent wants to run that needs the user's approval (governance C).
 export interface PendingConfirmation {
 	toolName: string;
 	tier: string;
 	args?: unknown;
 	resolved: boolean;
+	exactCall?: ExactCallApproval;
+	deciding?: boolean;
+	decisionError?: string;
 }
 
 export interface ChatMessage {
@@ -41,6 +62,8 @@ export interface ChatMessage {
 	streaming: boolean;
 	error?: string;
 }
+
+type SendOptions = { attachments?: ChatAttachment[]; approvals?: string[]; approvalIds?: string[] };
 
 export class ChatSession {
 	conversationId = $state<string | null>(null);
@@ -59,6 +82,9 @@ export class ChatSession {
 
 	private nextId = 1;
 	private controller: AbortController | null = null;
+	// Turns that resume an approval decided while this thread was still streaming another turn. They run, in
+	// order, as soon as that turn ends (or is stopped): an approval is never shown as decided with nothing run.
+	private queued: { text: string; opts: SendOptions }[] = [];
 
 	// Replace the transcript with the server's stored history. Never while a turn
 	// is streaming: the live transcript is strictly newer than what the server has
@@ -103,7 +129,7 @@ export class ChatSession {
 		this.messages = this.messages.map((m) => (m.streaming ? { ...m, streaming: false } : m));
 	}
 
-	async send(text: string, opts: { attachments?: ChatAttachment[]; approvals?: string[] } = {}) {
+	async send(text: string, opts: SendOptions = {}) {
 		const trimmed = text.trim();
 		const attachments = opts.attachments ?? [];
 		// `sending` is per-conversation: it stops a second turn racing THIS thread's
@@ -144,6 +170,7 @@ export class ChatSession {
 						content_base64: a.contentBase64
 					})),
 					approvals: opts.approvals,
+					approval_ids: opts.approvalIds,
 						// Only when this thread has actually chosen. Sending nulls
 						// would be indistinguishable from a pick and would stop the
 						// server falling back to the conversation's own value.
@@ -166,7 +193,16 @@ export class ChatSession {
 			if (this.controller === controller) this.controller = null;
 			this.patch(aid, (m) => (m.streaming ? { ...m, streaming: false } : m));
 			this.sending = false;
+			const next = this.queued.shift();
+			if (next) void this.send(next.text, next.opts);
 		}
+	}
+
+	// Runs a resumed turn now, or right after the turn this thread is streaming ends: send() itself refuses a
+	// second turn while one streams, and a resume dropped there would leave an approval decided with nothing run.
+	private resume(text: string, opts: SendOptions) {
+		if (this.sending) this.queued = [...this.queued, { text, opts }];
+		else void this.send(text, opts);
 	}
 
 	// Approve a pending tool and re-run the turn with it authorized.
@@ -174,7 +210,43 @@ export class ChatSession {
 		this.patch(messageId, (m) =>
 			m.confirmation ? { ...m, confirmation: { ...m.confirmation, resolved: true } } : m
 		);
-		void this.send('Yes, please proceed.', { approvals: [toolName] });
+		this.resume('Yes, please proceed.', { approvals: [toolName] });
+	}
+
+	// Decide an exact-call approval. Approving runs the turn again offering only
+	// this approval id; denying ends it there. Nothing is approved by name.
+	async decideExactCall(messageId: number, approve: boolean, confirmText?: string) {
+		const conf = this.messages.find((m) => m.id === messageId)?.confirmation;
+		const call = conf?.exactCall;
+		if (!conf || !call || conf.resolved || conf.deciding) return;
+		this.patch(messageId, (m) =>
+			m.confirmation
+				? { ...m, confirmation: { ...m.confirmation, deciding: true, decisionError: undefined } }
+				: m
+		);
+		try {
+			await decideApproval(
+				call.approvalId,
+				approve ? 'approve' : 'deny',
+				approve && call.confirmText ? confirmText : undefined
+			);
+		} catch (err) {
+			this.patch(messageId, (m) =>
+				m.confirmation
+					? {
+							...m,
+							confirmation: { ...m.confirmation, deciding: false, decisionError: errorMessage(err) }
+						}
+					: m
+			);
+			return;
+		}
+		this.patch(messageId, (m) =>
+			m.confirmation
+				? { ...m, confirmation: { ...m.confirmation, deciding: false, resolved: true } }
+				: m
+		);
+		if (approve) this.resume('Yes, run that exact call.', { approvalIds: [call.approvalId] });
 	}
 
 	// Dismiss a pending confirmation without running the tool.
@@ -214,7 +286,24 @@ export class ChatSession {
 				this.patch(aid, (m) => ({
 					...m,
 					streaming: false,
-					confirmation: { toolName: evt.name, tier: evt.tier, args: evt.args, resolved: false }
+					confirmation:
+						evt.exact_call && evt.approval_id
+							? {
+									toolName: evt.name,
+									tier: evt.tier,
+									resolved: false,
+									exactCall: {
+										approvalId: evt.approval_id,
+										connection: evt.connection ?? '',
+										tool: evt.tool ?? evt.name,
+										tier: evt.tier,
+										hintTier: evt.hint_tier ?? null,
+										argsPreview: evt.args_preview ?? '',
+										expiresAt: evt.expires_at ?? '',
+										confirmText: evt.confirm_text ?? null
+									}
+								}
+							: { toolName: evt.name, tier: evt.tier, args: evt.args, resolved: false }
 				}));
 				break;
 			case 'done':

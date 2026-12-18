@@ -17,9 +17,9 @@ namespace nashira_backend.Tests;
 // for any ordinary failure, which is what makes the "final" cases meaningful.
 public class ToolDispatcherRedirectFinalityTests
 {
-    private static async Task<(ToolCallOutput Output, Handler Handler, Store Store)> RunAsync(object toolResult)
+    private static async Task<(ToolCallOutput Output, Handler Handler, Store Store)> RunAsync(object toolResult, Exception? thrown = null)
     {
-        var handler = new Handler(JsonSerializer.SerializeToElement(toolResult));
+        var handler = new Handler(JsonSerializer.SerializeToElement(toolResult), thrown);
         var store = new Store();
         var registry = new ToolRegistry(NullLogger<ToolRegistry>.Instance);
         registry.Register(handler);
@@ -83,7 +83,37 @@ public class ToolDispatcherRedirectFinalityTests
         Assert.Equal(2, handler.Calls);
     }
 
-    private sealed class Handler(JsonElement result) : IToolHandler
+    // An egress refusal is final the same way, whether the tool
+    // reports it (error_code egress_refused) or lets the transport exception escape.
+    [Fact]
+    public async Task An_egress_refusal_reported_by_the_tool_is_final()
+    {
+        var (output, handler, store) = await RunAsync(new
+        {
+            status_code = 0, success = false, error = Services.Net.EgressRefusedException.FinalMessage,
+            error_code = Services.Net.EgressRefusedException.Code,
+        });
+
+        Assert.False(output.Success);
+        Assert.Equal(Services.Net.EgressRefusedException.Code, output.Result.GetProperty("error_code").GetString());
+        Assert.Equal(1, handler.Calls);
+        Assert.Equal(0, store.Lookups);
+    }
+
+    [Fact]
+    public async Task An_egress_refusal_that_escapes_the_tool_is_final_and_hides_the_host()
+    {
+        var (output, handler, store) = await RunAsync(new { }, thrown: new HttpRequestException(
+            "The destination is not allowed (secret-host.example.test:443)", new Services.Net.EgressRefusedException("loopback")));
+
+        Assert.False(output.Success);
+        Assert.Equal(Services.Net.EgressRefusedException.Code, output.Result.GetProperty("error_code").GetString());
+        Assert.DoesNotContain("secret-host", output.Result.GetRawText());
+        Assert.Equal(1, handler.Calls);
+        Assert.Equal(0, store.Lookups);
+    }
+
+    private sealed class Handler(JsonElement result, Exception? error = null) : IToolHandler
     {
         public int Calls;
         public string Name => "execute_operation";
@@ -92,6 +122,7 @@ public class ToolDispatcherRedirectFinalityTests
         public Task<JsonElement> ExecuteAsync(JsonElement args, CancellationToken ct)
         {
             Calls++;
+            if (error is not null) throw error;
             return Task.FromResult(result);
         }
     }

@@ -21,6 +21,11 @@ public static class ToolFailure
         SecretResolver.AccessDeniedCode,
         RedirectRefusedException.Code,
         RedirectSearch.IncompleteCode,
+        EgressRefusedException.Code,
+        // An OAuth MCP server with no usable token: only an administrator can fix it, and the call was not sent.
+        Mcp.McpAuthUnavailableException.FailureCode,
+        // An ambiguous reference: another spelling cannot pick one of the connections, so it is not retried.
+        Enforcement.ConnectionVisibilityFilters.AmbiguousCode,
     };
 
     public static bool IsFinalCode(string? code) => code is not null && FinalCodes.Contains(code);

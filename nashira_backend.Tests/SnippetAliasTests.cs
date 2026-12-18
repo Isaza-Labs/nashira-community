@@ -278,7 +278,7 @@ public class SnippetAliasTests
         var notHttp = await handler.ExecuteAsync(Request("""{"url":"file:///etc/passwd"}"""), default);
 
         Assert.False(blocked.Success);
-        Assert.Equal("blocked", blocked.ErrorCode);
+        Assert.Equal("egress_refused", blocked.ErrorCode);
         Assert.False(notAbsolute.Success);
         Assert.Equal("bad_input", notAbsolute.ErrorCode);
         Assert.False(notHttp.Success);
@@ -380,8 +380,8 @@ public class SnippetAliasTests
             {"integration":"netbox","action":"get_device","path_params":{"id":"42"},"query_params":{"brief":"true"}}
             """), default);
 
-        Assert.Equal("blocked", canonical.ErrorCode);
-        Assert.Equal("blocked", alias.ErrorCode);
+        Assert.Equal("egress_refused", canonical.ErrorCode);
+        Assert.Equal("egress_refused", alias.ErrorCode);
         Assert.Equal("https://netbox.example.test/api/dcim/devices/42/?brief=true", canonicalUrl);
         Assert.Equal(canonicalUrl, guard.Last);
         db.Dispose();
@@ -415,14 +415,14 @@ public class SnippetAliasTests
         var bySlug = await handler.ExecuteAsync(Request("""
             {"integration":"netbox","action":"get_device","params":{"id":"42"}}
             """), default);
-        Assert.Equal("blocked", bySlug.ErrorCode);
+        Assert.Equal("egress_refused", bySlug.ErrorCode);
         Assert.Equal("https://netbox.example.test/api/dcim/devices/42/", guard.Last);
 
         guard.Last = null;
         var byName = await handler.ExecuteAsync(Request("""
             {"integration":"NetBox Production","action":"get_device","params":{"id":"42"}}
             """), default);
-        Assert.Equal("blocked", byName.ErrorCode);
+        Assert.Equal("egress_refused", byName.ErrorCode);
         Assert.Equal("https://netbox.example.test/api/dcim/devices/42/", guard.Last);
 
         // Neither is case-significant to an author typing the key by hand.
@@ -430,7 +430,7 @@ public class SnippetAliasTests
         var casing = await handler.ExecuteAsync(Request("""
             {"integration":"NETBOX","action":"get_device","params":{"id":"42"}}
             """), default);
-        Assert.Equal("blocked", casing.ErrorCode);
+        Assert.Equal("egress_refused", casing.ErrorCode);
 
         guard.Last = null;
         var unknown = await handler.ExecuteAsync(Request("""
@@ -463,7 +463,7 @@ public class SnippetAliasTests
             {"integration":"netbox","action":"get_device","params":{"id":"42"}}
             """), default);
 
-        Assert.Equal("blocked", result.ErrorCode);
+        Assert.Equal("egress_refused", result.ErrorCode);
         Assert.StartsWith("https://netbox.example.test/", guard.Last);
         db.Dispose();
     }
@@ -622,6 +622,53 @@ public class SnippetAliasTests
         Assert.Equal("show version", row.GetProperty("command").GetString());
         Assert.True(row.GetProperty("ok").GetBoolean());
         Assert.Equal(JsonValueKind.Null, single.Output.GetProperty("exit_code").ValueKind);
+        db.Dispose();
+    }
+
+    // The prompt options are in the step's key catalogue, so a node may set them — and
+    // until this test existed the handler read none of them, so the runner never saw
+    // them. `configure terminal` is the case that shows it: the prompt becomes
+    // `host(config)#`, the runner waits for `host#`, and the step times out on a
+    // command the device accepted.
+    [Fact]
+    public async Task Ssh_passes_the_prompt_options_a_node_sets_through_to_the_runner()
+    {
+        var (handler, runner, _, db) = await NewSsh();
+
+        await handler.ExecuteAsync(Request("""
+            {"device":"core-sw",
+             "commands":["configure terminal","interface GigabitEthernet1/0/12","shutdown","no shutdown","end"],
+             "read_until_pattern":"[>#]\\s*$","use_timing":true,
+             "setup_commands":["terminal length 0"," "],
+             "preserve_ansi":true,"direct_exec":false,"changes":true}
+            """), default);
+
+        var sent = runner.Last!;
+        Assert.Equal(@"[>#]\s*$", sent.ReadUntilPattern);
+        Assert.True(sent.UseTiming);
+        Assert.Equal(["terminal length 0"], sent.SetupCommands);   // the blank entry is dropped
+        Assert.True(sent.PreserveAnsi);
+        Assert.False(sent.DirectExec);
+        Assert.Equal(5, sent.Commands.Count);
+        db.Dispose();
+    }
+
+    // A node that sets none of them must reach the runner exactly as it did before:
+    // no pattern, prompt-matched reads, no setup, and `direct_exec` left for the runner
+    // to decide from the device type (null, not false).
+    [Fact]
+    public async Task Ssh_leaves_the_prompt_options_unset_when_the_node_does_not_name_them()
+    {
+        var (handler, runner, _, db) = await NewSsh();
+
+        await handler.ExecuteAsync(Request("""{"device":"core-sw","command":"show version"}"""), default);
+
+        var sent = runner.Last!;
+        Assert.Null(sent.ReadUntilPattern);
+        Assert.False(sent.UseTiming);
+        Assert.Null(sent.SetupCommands);
+        Assert.False(sent.PreserveAnsi);
+        Assert.Null(sent.DirectExec);
         db.Dispose();
     }
 

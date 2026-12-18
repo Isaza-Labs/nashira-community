@@ -7,6 +7,7 @@ using nashira_backend.Services.Ai.Secrets;
 using nashira_backend.Services.Integration;
 using nashira_backend.Services.Net;
 using nashira_backend.Services.Workflow;
+using nashira_backend.Services.Ai.Enforcement;
 
 namespace nashira_backend.Services.Worker.Handlers;
 
@@ -25,6 +26,7 @@ namespace nashira_backend.Services.Worker.Handlers;
 public sealed class IntegrationActionSnippetHandler : ISnippetHandler
 {
     private static readonly TimeSpan MaxTimeout = TimeSpan.FromSeconds(120);
+    internal const int MaxTextChars = 8000;
 
     private readonly AppDbContext _db;
     private readonly IIntegrationAuthApplier _auth;
@@ -32,8 +34,19 @@ public sealed class IntegrationActionSnippetHandler : ISnippetHandler
     private readonly IUrlGuard _urlGuard;
     private readonly IHttpClientFactory _httpFactory;
     private readonly ILogger<IntegrationActionSnippetHandler> _logger;
+    // Hub integrations: grants, tiers and approvals. Null only where no hub connection can exist (tests).
+    private readonly IToolCallGate? _gate;
 
     public IntegrationActionSnippetHandler(
+        AppDbContext db, IIntegrationAuthApplier auth, ISecretResolver secrets, IUrlGuard urlGuard,
+        IHttpClientFactory httpFactory, ILogger<IntegrationActionSnippetHandler> logger, IToolCallGate gate)
+        : this(db, auth, secrets, urlGuard, httpFactory, logger)
+    {
+        _gate = gate ?? throw new ArgumentNullException(nameof(gate));
+    }
+
+    // Without a gate: only for tests where no hub connection exists.
+    internal IntegrationActionSnippetHandler(
         AppDbContext db, IIntegrationAuthApplier auth, ISecretResolver secrets, IUrlGuard urlGuard,
         IHttpClientFactory httpFactory, ILogger<IntegrationActionSnippetHandler> logger)
     {
@@ -50,6 +63,16 @@ public sealed class IntegrationActionSnippetHandler : ISnippetHandler
 
     public async Task<SnippetResult> ExecuteAsync(SnippetRequest request, CancellationToken ct)
     {
+        var hub = new HubMark();
+        var result = await RunAsync(request, hub, ct);
+        return hub.Set ? ResultScreening.Sanitize(result) : result;
+    }
+
+    private async Task<SnippetResult> RunAsync(SnippetRequest request, HubMark hub, CancellationToken ct)
+    {
+        // A selector that cannot be read is bad input, before anything is looked up (for every integration).
+        if (!ArgumentText.FieldsReadable(request.Input, "integration", "action", "operation_id"))
+            return SnippetResult.Fail(RestCallSnippetHandler.UnreadableInput, "bad_input");
         var integrationRef = Str(request.Input, "integration")?.Trim();
         var actionRef = Str(request.Input, "action") ?? Str(request.Input, "operation_id");
         if (string.IsNullOrWhiteSpace(integrationRef))
@@ -63,15 +86,65 @@ public sealed class IntegrationActionSnippetHandler : ISnippetHandler
         // — so it is tried first; matching the name only afterwards means a rename
         // that happens to collide with another integration's slug cannot silently
         // redirect a workflow to the wrong system.
-        var integration = await ResolveIntegrationAsync(integrationRef!, ct);
+        // Input that cannot be read is refused before any integration is looked up: the same answer
+        // whatever the reference reaches (a hub integration, hidden or not, a legacy one, or none).
+        if (_gate is not null && !ArgumentText.Readable(request.Input))
+            return SnippetResult.Fail(RestCallSnippetHandler.UnreadableInput, "bad_input");
+
+        var (integration, ambiguous) = await ResolveIntegrationAsync(integrationRef!, ct);
+        if (ambiguous)
+            return SnippetResult.Fail(ConnectionVisibilityFilters.AmbiguousIntegration(integrationRef!), ConnectionVisibilityFilters.AmbiguousCode);
         if (integration is null)
             return SnippetResult.Fail($"no integration with the slug or name '{integrationRef}'", "not_found");
+
+        // Someone else's owner-only integration: the gate records the refusal and the step answers as for a
+        // missing one, before anything about its actions is read.
+        if (_gate is not null && integration.Origin == Data.Models.ConnectionOrigin.Hub && await HiddenAsync(integration, ct))
+        {
+            if (await _gate.ResolveActionAsync(integration, actionRef!, null, ActionArgs(request.Input), ct) is { } hiddenCall)
+                await _gate.EvaluateAsync(hiddenCall, ToolCallSurface.Workflow, ct);
+            return SnippetResult.Fail($"no integration with the slug or name '{integrationRef}'", "not_found");
+        }
+
+        // Hub integrations: every gate, in order, before anything else about the integration or its
+        // actions is looked at or said, and before any secret is resolved.
+        // The action is looked up once (its name first, then its operation id) and that row is the one
+        // the gate checks and the step runs.
+        var action = await _db.IntegrationActions.AsNoTracking()
+                         .Where(a => a.IntegrationId == integration.IntegrationId && a.IsActive && a.Name == actionRef)
+                         .OrderBy(a => a.IntegrationActionId).FirstOrDefaultAsync(ct)
+                     ?? await _db.IntegrationActions.AsNoTracking()
+                         .Where(a => a.IntegrationId == integration.IntegrationId && a.IsActive && a.OperationId == actionRef)
+                         .OrderBy(a => a.Name).ThenBy(a => a.IntegrationActionId).FirstOrDefaultAsync(ct);
+        JsonElement? canonicalArgs = null;
+        if (_gate is not null)
+        {
+            if (await _gate.ResolveActionAsync(integration, action?.Name ?? actionRef!, action?.OperationId, ActionArgs(request.Input), ct) is { } hubCall)
+            {
+                var gate = await _gate.EvaluateAsync(hubCall, ToolCallSurface.Workflow, ct);
+                // Someone else's owner-only integration answers exactly as one that does not exist, whatever
+                // the gate refused first (a viewer's role, say).
+                if (gate.RefusalCode == ToolCallRefusal.NotFound || await _gate.IsHiddenAsync(hubCall, ct))
+                    return SnippetResult.Fail($"no integration with the slug or name '{integrationRef}'", "not_found");
+                hub.Set = true;
+                if (!gate.Allowed) return SnippetResult.Fail(gate.Message, gate.RefusalCode, retryable: false);
+                // The action this step runs is the row it loaded above, before the gate read its own. It must be the
+                // definition the gate checked (the same pinned hash, on the same integration): one edited in between
+                // (another method, path or description under the same name) is not what the grant and any approval
+                // were issued for. Refused, final, before any secret or credential is read and before anything is sent.
+                if (action is null || action.IntegrationId != hubCall.Connection.Id || gate.ToolSha256 is null
+                    || ToolCallGate.ActionToolSha256(action) != gate.ToolSha256)
+                {
+                    _logger.LogWarning("integration.action.changed integration={Integration}", integration.IntegrationId);
+                    return SnippetResult.Fail(ToolCallRefusal.Message(ToolCallRefusal.ManifestMismatch), ToolCallRefusal.ManifestMismatch, retryable: false);
+                }
+                canonicalArgs = gate.CanonicalArgs;
+            }
+        }
+
         if (!integration.Enabled)
             return SnippetResult.Fail($"integration '{integration.Name}' is disabled", "disabled");
 
-        var action = await _db.IntegrationActions.AsNoTracking().FirstOrDefaultAsync(
-            a => a.IntegrationId == integration.IntegrationId && a.IsActive
-                 && (a.OperationId == actionRef || a.Name == actionRef), ct);
         if (action is null)
             return SnippetResult.Fail(
                 $"'{integration.Name}' has no active action '{actionRef}' — sync its catalog first", "not_found");
@@ -86,10 +159,12 @@ public sealed class IntegrationActionSnippetHandler : ISnippetHandler
         // `params` / `query` are the contract's keys (workflow.v1 snippets/SPEC.md);
         // `path_params` / `query_params` are Nashira's, kept as aliases. Canonical
         // wins when both are present.
-        var pathParams = Obj(request.Input, "params") is { ValueKind: JsonValueKind.Object } p
-            ? p : Obj(request.Input, "path_params");
-        var queryParams = Obj(request.Input, "query") is { ValueKind: JsonValueKind.Object } q
-            ? q : Obj(request.Input, "query_params");
+        // A hub call runs exactly the canonical arguments the gate checked.
+        var input = canonicalArgs is { } c ? c : request.Input;
+        var pathParams = canonicalArgs is not null ? Obj(input, "path_params")
+            : Obj(request.Input, "params") is { ValueKind: JsonValueKind.Object } p ? p : Obj(request.Input, "path_params");
+        var queryParams = canonicalArgs is not null ? Obj(input, "query_params")
+            : Obj(request.Input, "query") is { ValueKind: JsonValueKind.Object } q ? q : Obj(request.Input, "query_params");
 
         var (path, unresolved) = Substitute(action.Path, pathParams);
         if (unresolved.Count > 0)
@@ -104,13 +179,16 @@ public sealed class IntegrationActionSnippetHandler : ISnippetHandler
         }
         catch (InvalidOperationException ex)
         {
-            return SnippetResult.Fail(ex.Message, "blocked");
+            // Final (not retryable), fixed text; the reason category is logged with the integration id.
+            var refused = EgressRefusedException.FromGuardDenial(ex);
+            _logger.LogWarning("integration.action.url_refused integration={Integration} reason={Reason}", integration.IntegrationId, refused.Reason);
+            return SnippetResult.Fail(refused.PublicMessage, EgressRefusedException.Code);
         }
 
         using var message = new HttpRequestMessage(new HttpMethod(action.Method), url);
         message.Headers.TryAddWithoutValidation("Accept", "application/json");
 
-        if (request.Input.TryGetProperty("body", out var body)
+        if (input.TryGetProperty("body", out var body)
             && body.ValueKind is JsonValueKind.Object or JsonValueKind.Array)
         {
             // Resolve refs in the body too: a payload may legitimately carry a
@@ -122,6 +200,18 @@ public sealed class IntegrationActionSnippetHandler : ISnippetHandler
         try
         {
             await _auth.ApplyAsync(message, integration, ct);
+        }
+        catch (Exception ex) when (CallerCancellation.Applies(ct))
+        {
+            // The caller stopped waiting: cancellation, not an error result to retry or store.
+            CallerCancellation.Throw(ex, ct);
+            throw;
+        }
+        catch (ConnectionGoneException)
+        {
+            // Gone, or hidden from the caller, before its credential was read: nothing was read or sent, and
+            // the step answers as for an integration that does not exist.
+            return SnippetResult.Fail($"no integration with the slug or name '{integrationRef}'", "not_found");
         }
         catch (ForbiddenException)
         {
@@ -137,23 +227,34 @@ public sealed class IntegrationActionSnippetHandler : ISnippetHandler
                 $"authentication did not complete: the OAuth token endpoint answered HTTP {ex.StatusCode} " +
                 "with a redirect; configure the final token URL", RedirectRefusedException.Code);
         }
+        catch (Exception ex) when (EgressRefusedException.Find(ex) is { } authRefused)
+        {
+            // The token endpoint's address was refused by the egress policy: final, the API was not called.
+            return SnippetResult.Fail(
+                $"authentication did not complete: {authRefused.PublicMessage}", EgressRefusedException.Code);
+        }
         catch (Exception ex)
         {
             // A broken grant is a credentials problem, and saying so beats letting
             // the upstream answer 401 to an anonymous request.
-            return SnippetResult.Fail($"authentication failed: {ex.Message}", "auth_failed", retryable: true);
+            // Fixed text: the exception can carry the token endpoint's host or its answer.
+            return SnippetResult.Fail($"authentication failed: {Net.TransportFailure.Describe(ex)}", "auth_failed", retryable: true);
         }
 
-        using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-        cts.CancelAfter(TimeSpan.FromSeconds(Math.Clamp(request.TimeoutSeconds, 1, (int)MaxTimeout.TotalSeconds)));
+        using var cts = RequestBudget.Start(ct, TimeSpan.FromSeconds(Math.Clamp(request.TimeoutSeconds, 1, (int)MaxTimeout.TotalSeconds)));
 
-        var client = _httpFactory.CreateClient(
-            integration.VerifySsl ? IntegrationHttpClients.Secure : IntegrationHttpClients.Insecure);
+        var client = _httpFactory.CreateClient(EgressClients.Name(
+            integration.VerifySsl ? IntegrationHttpClients.Secure : IntegrationHttpClients.Insecure,
+            integration.AllowPrivateNetwork));
 
         try
         {
-            using var response = await client.SendAsync(message, cts.Token);
-            var raw = await response.Content.ReadAsStringAsync(cts.Token);
+            // The body is read only up to the result cap (one byte more, to know it was cut), as the REST executor reads
+            // it: never buffered whole. A cut body is never parsed: what of it may be shown is decided by the shared
+            // cut-back (TruncatedText), and the rest is withheld; it is then screened as every result is.
+            using var response = await client.SendGuardedAsync(message, HttpCompletionOption.ResponseHeadersRead, cts.Token, ct);
+            var (raw, truncated) = await Ai.RestExecutor.RestOperationExecutor.ReadBoundedAsync(response.Content, ResultScreening.MaxResultChars, cts.Token);
+            var kept = truncated && TruncatedText.Textual(response.Content.Headers.ContentType?.MediaType) ? TruncatedText.SafePrefix(raw) : null;
             var code = (int)response.StatusCode;
             var ok = code is >= 200 and < 400;
 
@@ -171,7 +272,9 @@ public sealed class IntegrationActionSnippetHandler : ISnippetHandler
                     method = action.Method,
                     status_code = code,
                     success = ok,
-                    body = TryParse(raw),
+                    body = truncated
+                        ? JsonSerializer.SerializeToElement(new { raw = (kept ?? string.Empty) + Ai.RestExecutor.RestOperationExecutor.TruncatedMarker })
+                        : TryParse(raw),
                     headers = ResponseHeaders(response),
                 }),
                 Error = ok ? string.Empty : $"HTTP {code}",
@@ -187,6 +290,13 @@ public sealed class IntegrationActionSnippetHandler : ISnippetHandler
                     : StepChange.Unchanged,
             };
         }
+        catch (Exception ex) when (CallerCancellation.Applies(ct))
+        {
+            // The caller stopped waiting: cancellation, whatever shape the failure took (the body is read as it arrives,
+            // so a broken read can surface as an I/O error after the caller cancelled), never a retryable result.
+            CallerCancellation.Throw(ex, ct);
+            throw;
+        }
         catch (OperationCanceledException) when (!ct.IsCancellationRequested)
         {
             return SnippetResult.Fail($"timed out after {request.TimeoutSeconds}s", "timeout", retryable: true);
@@ -196,9 +306,19 @@ public sealed class IntegrationActionSnippetHandler : ISnippetHandler
             return SnippetResult.Fail(
                 $"{ex.Message} (the server answered HTTP {ex.StatusCode})", RedirectRefusedException.Code);
         }
+        catch (HttpRequestException ex) when (EgressRefusedException.Find(ex) is { } refused)
+        {
+            // The pinned transport refused the destination. The same request would be refused again: final.
+            return SnippetResult.Fail(refused.PublicMessage, EgressRefusedException.Code);
+        }
         catch (HttpRequestException ex)
         {
-            return SnippetResult.Fail($"http error: {ex.Message}", "http_error", retryable: true);
+            return SnippetResult.Fail($"http error: {Net.TransportFailure.Describe(ex)}", "http_error", retryable: true);
+        }
+        catch (IOException)
+        {
+            // The connection broke while the body was read (it is read as it arrives): fixed text, retryable as above.
+            return SnippetResult.Fail("http error: the response body could not be read", "http_error", retryable: true);
         }
     }
 
@@ -236,13 +356,46 @@ public sealed class IntegrationActionSnippetHandler : ISnippetHandler
 
     // Slug first, then exact name — both case-insensitively, because neither is
     // case-significant to an author writing `"integration": "NetBox"`.
-    private async Task<Data.Models.Integration?> ResolveIntegrationAsync(string reference, CancellationToken ct)
+    // Slug first, then name. Only integrations the caller may see count: two at the same step are
+    // ambiguous, never guessed; one is the answer. With none, someone else's owner-only integration (lowest
+    // id) is returned so the gate records its refusal and the step answers as for a missing one; it never
+    // makes a reference ambiguous.
+    private async Task<(Data.Models.Integration? Integration, bool Ambiguous)> ResolveIntegrationAsync(string reference, CancellationToken ct)
     {
-        var live = _db.Integrations.AsNoTracking().Where(i => i.IsActive);
-        var lowered = reference.ToLowerInvariant();
-        return await live.FirstOrDefaultAsync(i => i.Slug.ToLower() == lowered, ct)
-               ?? await live.FirstOrDefaultAsync(i => i.Name.ToLower() == lowered, ct);
+        // Decided from the ownership columns: no integration's configuration or credentials are read until
+        // one is the answer, and a hidden integration's never are.
+        // One invariant comparison, in memory, over the live integrations' ids, names and slugs.
+        var heads = await ConnectionVisibilityFilters.IntegrationHeads(_db.Integrations.Where(i => i.IsActive)).ToListAsync(ct);
+        var bySlug = heads.Where(i => string.Equals(i.Slug, reference, StringComparison.OrdinalIgnoreCase)).ToList();
+        var byName = heads.Where(i => string.Equals(i.Name, reference, StringComparison.OrdinalIgnoreCase)).ToList();
+        foreach (var matches in new[] { bySlug, byName })
+        {
+            var visible = new List<ConnectionVisibilityFilters.IntegrationHead>();
+            foreach (var row in matches)
+                if (!await HiddenAsync(row.ToIntegration(), ct)) visible.Add(row);
+            if (visible.Count > 1) return (null, true);
+            if (visible.Count == 1)
+            {
+                // Loaded only if it is live and the caller may see it at the moment it is read: the query that loads
+                // it carries the caller's visibility filter (the gate's, for the caller the gate judges), not a
+                // comparison with the head, which the gate's own fresh read may already have disagreed with. A row
+                // deactivated, deleted or hidden from the caller by then is not loaded, and the reference is answered
+                // as an unknown one. (No gate: tests where no hub connection exists, as before.)
+                var id = visible[0].IntegrationId;
+                var query = _db.Integrations.AsNoTracking().Where(i => i.IntegrationId == id && i.IsActive);
+                if (_gate is not null) query = _gate.VisibleIntegrations(query);
+                return (await query.FirstOrDefaultAsync(ct), false);
+            }
+        }
+        // Hidden only: the row the gate refuses, built from its ownership columns alone.
+        return (bySlug.Concat(byName).OrderBy(i => i.IntegrationId).Select(h => h.ToIntegration()).FirstOrDefault(), false);
     }
+
+    // Asked of the gate, which knows the caller (no gate: tests where no hub connection exists).
+    private async Task<bool> HiddenAsync(Data.Models.Integration i, CancellationToken ct) =>
+        _gate is not null && i.Origin == Data.Models.ConnectionOrigin.Hub
+        && await _gate.IsHiddenAsync(new HubToolCall(new ConnectionRef(Data.Models.ConnectionKind.Api, i.IntegrationId, i.Name, i.OwnerUserId,
+            i.Visibility, i.TrustState, i.Origin, i.Enabled), string.Empty, default, string.Empty, default), ct);
 
     private static string Query(JsonElement queryParams)
     {
@@ -277,14 +430,29 @@ public sealed class IntegrationActionSnippetHandler : ISnippetHandler
         catch (JsonException)
         {
             // Not JSON (an HTML error page, a plain-text body). Keep it addressable
-            // instead of discarding the only diagnostic the upstream gave.
-            return JsonSerializer.SerializeToElement(new { text = raw.Length > 8000 ? raw[..8000] : raw });
+            // instead of discarding the only diagnostic the upstream gave. Capped through the shared cut-back, never a
+            // raw slice: a cut through a secret leaves nothing of it for the screening that follows to miss.
+            var (text, cut) = TruncatedText.Capped(raw, MaxTextChars);
+            return JsonSerializer.SerializeToElement(new { text = cut ? text + Ai.RestExecutor.RestOperationExecutor.TruncatedMarker : text });
         }
     }
 
     private static string? Str(JsonElement e, string k) =>
         e.ValueKind == JsonValueKind.Object && e.TryGetProperty(k, out var v) && v.ValueKind == JsonValueKind.String
             ? v.GetString() : null;
+
+    // The step's own arguments as the gate hashes them: the canonical keys, whichever spelling the
+    // step used (the same precedence as the request below).
+    private static JsonElement ActionArgs(JsonElement input)
+    {
+        var parts = new Dictionary<string, JsonElement>(StringComparer.Ordinal);
+        var pathParams = Obj(input, "params") is { ValueKind: JsonValueKind.Object } p ? p : Obj(input, "path_params");
+        var queryParams = Obj(input, "query") is { ValueKind: JsonValueKind.Object } q ? q : Obj(input, "query_params");
+        if (pathParams.ValueKind == JsonValueKind.Object) parts["path_params"] = pathParams;
+        if (queryParams.ValueKind == JsonValueKind.Object) parts["query_params"] = queryParams;
+        if (input.ValueKind == JsonValueKind.Object && input.TryGetProperty("body", out var body)) parts["body"] = body;
+        return JsonSerializer.SerializeToElement(parts);
+    }
 
     private static JsonElement Obj(JsonElement e, string k) =>
         e.ValueKind == JsonValueKind.Object && e.TryGetProperty(k, out var v) && v.ValueKind == JsonValueKind.Object

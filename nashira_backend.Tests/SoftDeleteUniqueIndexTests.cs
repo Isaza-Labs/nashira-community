@@ -30,7 +30,6 @@ public class SoftDeleteUniqueIndexTests
     [InlineData(typeof(AllowedPythonModule), new[] { "Module" })]
     [InlineData(typeof(Policy), new[] { "Name" })]
     [InlineData(typeof(Snippet), new[] { "Name" })]
-    [InlineData(typeof(McpServer), new[] { "Name" })]
     public void Uniqueness_applies_only_to_live_rows(Type entity, string[] properties)
     {
         using var db = NewDb();
@@ -38,6 +37,23 @@ public class SoftDeleteUniqueIndexTests
 
         Assert.True(index.IsUnique);
         Assert.Equal("\"IsActive\"", index.GetFilter());
+    }
+
+    // Connection names are still unique among live rows only, now per audience: one index for the rows
+    // everyone can see, one per owner for owner-only hub rows.
+    [Theory]
+    [InlineData(typeof(McpServer))]
+    [InlineData(typeof(Integration))]
+    public void Connection_names_are_unique_among_live_rows_per_audience(Type entity)
+    {
+        using var db = NewDb();
+        var everyone = FindIndex(db, entity, ["Name"]);
+        var owner = FindIndex(db, entity, ["OwnerUserId", "Name"]);
+
+        Assert.True(everyone.IsUnique);
+        Assert.True(owner.IsUnique);
+        Assert.Equal("\"IsActive\" AND NOT (\"Origin\" = 'hub' AND \"Visibility\" = 'owner_only')", everyone.GetFilter());
+        Assert.Equal("\"IsActive\" AND \"Origin\" = 'hub' AND \"Visibility\" = 'owner_only'", owner.GetFilter());
     }
 
     // users keep reserving their username after deletion (audit identity), and a

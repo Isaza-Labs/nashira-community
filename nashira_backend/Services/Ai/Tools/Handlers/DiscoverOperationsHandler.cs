@@ -1,6 +1,7 @@
 using System.Text.Json;
 using Microsoft.EntityFrameworkCore;
 using nashira_backend.Data.Db;
+using nashira_backend.Services.Ai.Enforcement;
 using nashira_backend.Services.Ai.Specs;
 using nashira_backend.Services.Identity;
 
@@ -54,7 +55,10 @@ public sealed class DiscoverOperationsHandler : IToolHandler
         var limit = args.TryGetProperty("limit", out var l) && l.TryGetInt32(out var lv) ? lv : 25;
         var includeDetails = args.TryGetProperty("include_details", out var idEl) && idEl.ValueKind == JsonValueKind.True;
 
-        var matches = _index.Search(keyword, api, method)
+        var found = _index.Search(keyword, api, method);
+        // A hub spec the caller may not see lists nothing.
+        var hidden = await Specs.OperationResolution.HiddenApisAsync(_db, _user, found.Select(o => o.Api).Distinct().ToList(), ct);
+        var matches = found.Where(o => !hidden.Contains(o.Api))
             .Take(Math.Clamp(limit, 1, 100))
             .ToList();
 
@@ -82,8 +86,11 @@ public sealed class DiscoverOperationsHandler : IToolHandler
         }
 
         var apis = matches.Select(o => o.Api).Distinct().ToList();
+        // The content only of specs the caller may still reach when it is read (the same rule as the check above, in the
+        // query that reads it): a spec re-linked to a hidden integration in between gives no details.
         var yamls = await _db.AiApiSpecs.AsNoTracking()
             .Where(s => s.IsActive && apis.Contains(s.Api))
+            .VisibleTo(_db.Integrations, _user)
             .ToDictionaryAsync(s => s.Api, s => s.Content, ct);
 
         var expanded = matches.Select(o =>

@@ -53,6 +53,7 @@ export const operations: DocSection[] = [
 					{ name: 'conversation_id', type: 'uuid | null', desc: 'Continue an existing thread. Omitted, a new conversation starts.' },
 					{ name: 'attachments', type: 'array | null', desc: 'Files for this turn, as `{ filename, content_base64 }`. They are kept with the conversation, and the agent reads them with its `parse_file` tool, in this turn or a later one.' },
 					{ name: 'approvals', type: 'string[] | null', desc: 'Tool names you confirm, so a paused call can run. Approvals accumulate for the conversation.' },
+					{ name: 'approval_ids', type: 'string[] | null', desc: 'Exact-call approvals you decided (`POST /api/approvals/{id}/decide`), offered for this turn, at most 32. Each runs only the one call it was given for, once; a tool name in `approvals` never runs a call on a hub connection.' },
 					{ name: 'provider_id / model', type: 'uuid / string | null', desc: 'Which provider and model answer, from `GET /api/ai/models`. Omitted, the conversation keeps its last choice; a new one uses the default provider.' }
 				]
 			},
@@ -64,7 +65,7 @@ export const operations: DocSection[] = [
 					{ value: 'model', desc: 'The provider and model answering this turn.' },
 					{ value: 'token', desc: 'A piece of the answer text.' },
 					{ value: 'tool_start / tool_result', desc: 'A tool call and its outcome, shown inline.' },
-					{ value: 'confirmation_required', desc: 'A call is waiting for your approval — the tool name, its arguments and its tier.' },
+					{ value: 'confirmation_required', desc: 'A call is waiting for your approval — the tool name, its arguments and its tier. For a call on a hub connection (`exact_call`): the `approval_id`, the connection and tool, Nashira\'s tier and the server\'s hint, a redacted `args_preview` instead of the arguments, `expires_at`, and for a destructive call the `confirm_text` to type.' },
 					{ value: 'done', desc: 'End of the turn, with token counts.' },
 					{ value: 'error', desc: 'The turn failed, with a message and a code.' }
 				]

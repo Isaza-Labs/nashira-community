@@ -4,12 +4,11 @@ using System.Net.Sockets;
 namespace nashira_backend.Services.Net;
 
 // Blocks requests to localhost, private ranges, link-local and the cloud
-// metadata endpoint. RFC-1918 ranges and carrier-grade NAT (100.64.0.0/10) pass
-// when allowPrivate=true (on-prem integrations); IPv6 local ranges (unique-local,
-// link-local, site-local), loopback, IPv4-compatible addresses and the 6to4
-// (2002::/16) and Teredo (2001::/32) tunnelling forms never do. IPv4-mapped
-// (::ffff:a.b.c.d) and NAT64 well-known-prefix (64:ff9b::a.b.c.d) addresses are
-// judged by the IPv4 address they embed.
+// metadata endpoint. The address rules are EgressAddressPolicy's (see there for the
+// full list); RFC-1918 ranges and carrier-grade NAT pass only when allowPrivate=true.
+// This check runs before a request is built; the pinned connector in
+// GuardedHttpClients runs the same rules again on the address it actually connects to,
+// so a DNS answer that changes between the two (rebinding) is refused, not followed.
 // Dev bypass: Security:AllowInternalUrls.
 // Lifted from flow-weaver.
 public sealed class UrlGuard : IUrlGuard
@@ -25,12 +24,36 @@ public sealed class UrlGuard : IUrlGuard
 
     internal UrlGuard(IConfiguration configuration, ILogger<UrlGuard> logger, Func<string, IPAddress[]> resolve)
     {
-        _allowInternal = configuration.GetValue<bool>("Security:AllowInternalUrls");
+        _allowInternal = configuration.GetValue<bool>(EgressStartupCheck.AllowInternalUrlsKey);
         _logger = logger;
         _resolve = resolve;
     }
 
     public void EnsureSafe(string url, bool allowPrivate = false) => Validate(url, allowPrivate, log: true);
+
+    // The lookup inside Validate is synchronous and takes no token. It runs on the thread pool and the
+    // caller stops waiting when `ct` fires; the abandoned lookup finishes (or times out) on its own,
+    // and its outcome is observed so it is never an unobserved task exception.
+    public async Task EnsureSafeAsync(string url, bool allowPrivate, CancellationToken ct)
+    {
+        ct.ThrowIfCancellationRequested();
+        if (_allowInternal) return;
+        var work = Task.Run(() => Validate(url, allowPrivate, log: true), CancellationToken.None);
+        _ = work.ContinueWith(static t => _ = t.Exception, CancellationToken.None,
+            TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
+        await work.WaitAsync(ct);
+    }
+
+    // The same thread-pool pattern for the quiet redirect-target check.
+    public async Task<bool> IsAllowedQuietlyAsync(string url, bool allowPrivate, CancellationToken ct)
+    {
+        ct.ThrowIfCancellationRequested();
+        if (_allowInternal) return true;
+        var work = Task.Run(() => IsAllowedQuietly(url, allowPrivate), CancellationToken.None);
+        _ = work.ContinueWith(static t => _ = t.Exception, CancellationToken.None,
+            TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
+        return await work.WaitAsync(ct);
+    }
 
     // The address a remote server asked to be redirected to is data the remote server chose: its host,
     // path and query can carry anything. It gets the same checks, in the same order, but is judged
@@ -49,106 +72,56 @@ public sealed class UrlGuard : IUrlGuard
         }
     }
 
+    // Every denial is an InvalidOperationException (what callers catch) whose text is fixed, with a reason category, and never the URL, the host or the resolved
+    // address. That text can reach stored errors, tool results and the model, and a denial that
+    // names what an internal name resolves to would make this check a DNS oracle. Logs carry the
+    // reason category only; callers log their own ids.
     private void Validate(string url, bool allowPrivate, bool log)
     {
         if (_allowInternal) return;
 
         if (!Uri.TryCreate(url, UriKind.Absolute, out var uri)
             || (uri.Scheme != Uri.UriSchemeHttp && uri.Scheme != Uri.UriSchemeHttps))
-            throw new InvalidOperationException($"Invalid URL: {url}");
+            throw Deny(EgressRefusedException.InvalidUrlReason, log);
 
         var host = uri.IdnHost;
 
         if (host.Equals("localhost", StringComparison.OrdinalIgnoreCase)
             || host is "127.0.0.1" or "0.0.0.0" or "::1" or "169.254.169.254")
-        {
-            if (log) _logger.LogWarning("net.url_guard.blocked host={Host} reason=blocked_hostname", host);
-            throw new InvalidOperationException($"SSRF blocked: requests to {host} are not allowed");
-        }
+            throw Deny(EgressRefusedException.BlockedHostnameReason, log);
 
         IPAddress[] addresses;
         try { addresses = IPAddress.TryParse(host, out var literal) ? [literal] : _resolve(host); }
-        catch (SocketException ex)
+        catch (Exception)
         {
-            if (log) _logger.LogWarning("net.url_guard.blocked host={Host} reason=dns_resolution_failed", host);
-            throw new InvalidOperationException($"SSRF blocked: cannot resolve host {host}", ex);
+            // A lookup error of any kind refuses (fail closed); its text names the host, so it is not kept.
+            throw Deny(EgressRefusedException.DnsResolutionFailedReason, log);
         }
 
-        if (addresses.Length == 0)
-            throw new InvalidOperationException($"SSRF blocked: cannot resolve host {host}");
+        if (addresses is null || addresses.Length == 0)
+            throw Deny(EgressRefusedException.DnsNoAnswerReason, log);
 
-        // Check every DNS answer as well as literals. Normalize IPv4-mapped IPv6
-        // before applying IPv4 rules so mapping cannot bypass metadata/private checks.
-        // NAT64 addresses are normalized the same way: on an IPv6-only network with
-        // DNS64 every IPv4-only public host resolves into 64:ff9b::/96, so the prefix
-        // itself cannot be refused, but the IPv4 address it carries is what the NAT64
-        // gateway will connect to and gets exactly the IPv4 rules.
+        // Check every DNS answer as well as literals: one refused answer refuses the URL, since
+        // the transport may connect to any of them. The rules live in EgressAddressPolicy, which
+        // the pinned connector applies again at the socket. Addresses that carry an IPv4 address
+        // (mapped, translated, NAT64) are judged by the IPv4 address they carry.
         foreach (var address in addresses)
         {
-            var ip = address.IsIPv4MappedToIPv6 ? address.MapToIPv4()
-                : IsNat64WellKnownPrefix(address) ? new IPAddress(address.GetAddressBytes().AsSpan(12, 4))
-                : address;
-            if (IPAddress.IsLoopback(ip))
-                throw new InvalidOperationException($"SSRF blocked: {host} resolves to loopback {ip}");
-
-            if (ip.AddressFamily == AddressFamily.InterNetwork)
-            {
-                var b = ip.GetAddressBytes();
-                var isPrivate =
-                    b[0] == 10
-                    || (b[0] == 172 && b[1] is >= 16 and <= 31)
-                    || (b[0] == 192 && b[1] == 168)
-                    // 100.64.0.0/10, carrier-grade NAT (RFC 6598): shared address space
-                    // inside a provider's network, not a public destination.
-                    || (b[0] == 100 && b[1] is >= 64 and <= 127);
-
-                if (isPrivate && !allowPrivate)
-                {
-                    if (log) _logger.LogWarning("net.url_guard.blocked host={Host} reason=private_address", host);
-                    throw new InvalidOperationException($"SSRF blocked: {host} resolves to private address {ip}");
-                }
-
-                // Never bypassed by allowPrivate.
-                if (b[0] == 169 && b[1] == 254)
-                    throw new InvalidOperationException($"SSRF blocked: {host} resolves to link-local address {ip}");
-                if (b[0] == 0)
-                    throw new InvalidOperationException($"SSRF blocked: {host} resolves to reserved address {ip}");
-            }
-            else if (ip.AddressFamily == AddressFamily.InterNetworkV6)
-            {
-                var bytes = ip.GetAddressBytes();
-                if ((bytes[0] & 0xfe) == 0xfc)
-                    throw new InvalidOperationException($"SSRF blocked: {host} resolves to IPv6 unique-local address {ip}");
-                if (ip.IsIPv6LinkLocal)
-                    throw new InvalidOperationException($"SSRF blocked: {host} resolves to IPv6 link-local address {ip}");
-                // fec0::/10, deprecated but still routed on some networks. Never bypassed by allowPrivate.
-                if (ip.IsIPv6SiteLocal)
-                    throw new InvalidOperationException($"SSRF blocked: {host} resolves to IPv6 site-local address {ip}");
-                // IPv4-compatible (::a.b.c.d, the whole ::/96 block) is deprecated and reserved; it can spell any
-                // IPv4 target, so it is refused rather than mapped. Covers :: and ::1 as well.
-                if (bytes.AsSpan(0, 12).IndexOfAnyExcept((byte)0) < 0)
-                    throw new InvalidOperationException($"SSRF blocked: {host} resolves to IPv4-compatible IPv6 address {ip}");
-                if (ip.Equals(IPAddress.IPv6Any))
-                    throw new InvalidOperationException($"SSRF blocked: {host} resolves to IPv6 unspecified address {ip}");
-                // 6to4 (2002::/16) and Teredo (2001::/32) are deprecated tunnelling forms; both carry an
-                // IPv4 address that a relay connects to, so like IPv4-compatible they can spell any IPv4
-                // target. Refused rather than mapped, whatever allowPrivate says.
-                if (bytes[0] == 0x20 && bytes[1] == 0x02)
-                    throw new InvalidOperationException($"SSRF blocked: {host} resolves to 6to4 IPv6 address {ip}");
-                if (bytes[0] == 0x20 && bytes[1] == 0x01 && bytes[2] == 0 && bytes[3] == 0)
-                    throw new InvalidOperationException($"SSRF blocked: {host} resolves to Teredo IPv6 address {ip}");
-            }
+            var reason = EgressAddressPolicy.DenyReason(address, allowPrivate, out _);
+            if (reason is not null) throw Deny(reason, log);
         }
 
-        if (log) _logger.LogDebug("net.url_guard.ok host={Host}", host);
+        if (log) _logger.LogDebug("net.url_guard.ok");
     }
 
-    // 64:ff9b::/96 (RFC 6052), the NAT64 well-known prefix: the last four bytes are an IPv4 address.
-    private static bool IsNat64WellKnownPrefix(IPAddress address)
+    // The refusal (EgressRefusedException) is the inner exception, so callers recover it with
+    // EgressRefusedException.FromGuardDenial / Find.
+    private InvalidOperationException Deny(string reason, bool log)
     {
-        if (address.AddressFamily != AddressFamily.InterNetworkV6) return false;
-        var bytes = address.GetAddressBytes();
-        return bytes[0] == 0x00 && bytes[1] == 0x64 && bytes[2] == 0xff && bytes[3] == 0x9b
-            && bytes.AsSpan(4, 8).IndexOfAnyExcept((byte)0) < 0;
+        if (log) _logger.LogWarning("net.url_guard.blocked reason={Reason}", Category(reason));
+        return EgressRefusedException.GuardDenial(reason);
     }
+
+    // The log form of a reason: "private address" -> private_address.
+    internal static string Category(string reason) => reason.Replace(' ', '_').Replace('-', '_').ToLowerInvariant();
 }

@@ -10,6 +10,8 @@ using nashira_backend.Services.Audit;
 using nashira_backend.Services.Common;
 using nashira_backend.Services.Identity;
 using nashira_backend.Services.Mcp;
+using nashira_backend.Services.Ai.Enforcement;
+using nashira_backend.Services.Net;
 using nashira_backend.Services.Security;
 using McpServerEntity = nashira_backend.Data.Models.McpServer;
 using Microsoft.AspNetCore.RateLimiting;
@@ -49,7 +51,8 @@ public class McpServerController : ControllerBase
         int limit = 50, int offset = 0, CancellationToken ct = default)
     {
         (limit, offset) = Pagination.Clamp(limit, offset);
-        var q = _db.McpServers.AsNoTracking().Where(s => s.IsActive);
+        // Someone else's owner-only hub server is not listed (legacy servers are listed as before).
+        var q = _db.McpServers.AsNoTracking().Where(s => s.IsActive).VisibleTo(_user);
         var total = await q.CountAsync(ct);
         var rows = await q.OrderBy(s => s.Name).Skip(offset).Take(limit).ToListAsync(ct);
         var credentials = await CredentialRefsAsync(
@@ -92,7 +95,9 @@ public class McpServerController : ControllerBase
             credential = await RequireCredentialAsync(credentialId, ct);
 
         var name = dto.Name.Trim();
-        if (await _db.McpServers.AnyAsync(s => s.Name == name && s.IsActive, ct))
+        // Only a server the caller can see is a conflict: a name someone else holds privately is free (names
+        // are unique per audience), so the answer never shows that such a server exists.
+        if (await _db.McpServers.Where(s => s.Name == name && s.IsActive).VisibleTo(_user).AnyAsync(ct))
             throw new ConflictException("an MCP server with this name already exists", "mcp_server_name_taken");
 
         var now = DateTime.UtcNow;
@@ -120,7 +125,7 @@ public class McpServerController : ControllerBase
             UpdatedAt = now,
         };
         _db.McpServers.Add(row);
-        await _db.SaveChangesAsync(ct);
+        await SaveTranslatingNameCollisionAsync(row.Name, ct);
 
         await _audit.LogAsync("mcp_server", row.McpServerId, "create", after: Snapshot(row), ct: ct);
 
@@ -140,7 +145,9 @@ public class McpServerController : ControllerBase
         if (dto.Name is not null && dto.Name.Trim().Length > 0)
         {
             var name = dto.Name.Trim();
-            if (await _db.McpServers.AnyAsync(s => s.Name == name && s.IsActive && s.McpServerId != id, ct))
+            // Keeping its own name is never a conflict (the caller may see another server with that name).
+            if (!string.Equals(name, row.Name, StringComparison.Ordinal)
+                && await _db.McpServers.Where(s => s.Name == name && s.IsActive && s.McpServerId != id).VisibleTo(_user).AnyAsync(ct))
                 throw new ConflictException("an MCP server with this name already exists", "mcp_server_name_taken");
             row.Name = name;
         }
@@ -196,7 +203,7 @@ public class McpServerController : ControllerBase
         if (dto.Enabled is not null) row.Enabled = dto.Enabled.Value;
         row.UpdatedAt = DateTime.UtcNow;
 
-        await _db.SaveChangesAsync(ct);
+        await SaveTranslatingNameCollisionAsync(row.Name, ct);
 
         // trust_tool_hints is the one to be able to point at afterwards: it decides
         // whether a remote server gets to tell us its tools are read-only, which in
@@ -250,10 +257,12 @@ public class McpServerController : ControllerBase
     public async Task<ActionResult<McpOAuthStartResponse>> OAuthStart(
         Guid id, [FromServices] IMcpOAuthFlowService oauth, CancellationToken ct)
     {
+        // Someone else's owner-only hub server is a missing one, before any flow starts.
+        await Find(id, ct);
         var redirectUri = McpOAuthRedirect.CallbackUri(Request, id);
         var result = await oauth.StartAsync(id, redirectUri, ct);
         if (result.Error is not null)
-            throw new ValidationException(result.Error);
+            throw new ValidationException(result.Error, result.ErrorCode ?? "validation_error");
         return new McpOAuthStartResponse { AuthorizationUrl = result.AuthorizationUrl! };
     }
 
@@ -262,6 +271,8 @@ public class McpServerController : ControllerBase
     [Authorize(Policy = "Admin")]
     public async Task<ActionResult<McpSyncResponse>> Sync(Guid id, CancellationToken ct)
     {
+        // Before any request goes out.
+        await Find(id, ct);
         var r = await _service.SyncToolsAsync(id, ct);
         return new McpSyncResponse
         {
@@ -279,10 +290,12 @@ public class McpServerController : ControllerBase
     [SkipAudit] // diagnostic, not a configuration mutation
     public async Task<ActionResult<McpHealthResponse>> Check(Guid id, CancellationToken ct)
     {
+        // Before any request goes out or any status changes.
+        await Find(id, ct);
         var r = await _service.CheckAsync(id, ct);
         return new McpHealthResponse
         {
-            Status = r.Status, ElapsedMs = r.ElapsedMs, Error = r.Error, ToolCount = r.ToolCount,
+            Status = r.Status, ElapsedMs = r.ElapsedMs, Error = r.Error, ToolCount = r.ToolCount, ErrorCode = r.ErrorCode,
         };
     }
 
@@ -313,6 +326,7 @@ public class McpServerController : ControllerBase
     public async Task<ActionResult<McpToolResponse>> UpdateTool(
         Guid id, Guid toolId, [FromBody] UpdateMcpTool dto, CancellationToken ct)
     {
+        await Find(id, ct);
         var row = await _db.McpTools.FirstOrDefaultAsync(
             t => t.McpToolId == toolId && t.McpServerId == id && t.IsActive, ct);
         if (row is null) throw new NotFoundException("mcp tool not found");
@@ -325,21 +339,107 @@ public class McpServerController : ControllerBase
 
     // Manual invocation, for verifying a server works before a workflow depends on
     // it. Operator: it executes against a live external system.
+    //
+    // CallAsync leaves transport failures and refusals to its callers (the AI and workflow
+    // callers classify them themselves), so this endpoint classifies them too. A refusal by
+    // the egress policy, a refused redirect and a failure whose exception graph could not be
+    // searched in full are final 400s with fixed text and their code; the transport exception
+    // around them names host:port, so neither it nor its message is logged or returned. Left
+    // unhandled they would reach the last-resort handler, which logs the whole exception.
     [HttpPost("{id:guid}/call")]
     [EnableRateLimiting(RateLimitingConfiguration.WriteNormal)]
     [Authorize(Policy = "Operator")]
     public async Task<ActionResult<McpCallResponse>> Call(
-        Guid id, [FromBody] McpCallRequest req, CancellationToken ct)
+        Guid id, [FromBody] McpCallRequest req,
+        [FromServices] ILogger<McpServerController> logger, [FromServices] IToolCallGate gate, CancellationToken ct)
     {
         if (string.IsNullOrWhiteSpace(req.Tool)) throw new ValidationException("tool is required");
         var args = req.Arguments ?? EmptyArgs;
         if (args.ValueKind != JsonValueKind.Object)
             throw new ValidationException("arguments must be a JSON object");
+        if (!ArgumentText.Readable(args))
+            throw new ValidationException("arguments contain text that cannot be read, or are nested too deeply");
 
-        var result = await _service.CallAsync(id, req.Tool.Trim(), args, ct);
+        // A hub server's tools go through the gate first, before anything reads a secret. Only read
+        // tools can be called here: this endpoint has no exact-call approval, so a write or
+        // destructive tool of a hub server is refused (until the hub's own try-a-tool exists).
+        // Its id, name and ownership columns only: the gate needs nothing else, and the call goes by id.
+        var server = await ConnectionVisibilityFilters.McpServerHeadAsync(_db, id, ct);
+        HubToolCall? gated = null;
+        if (server is not null && await gate.ResolveMcpAsync(server, req.Tool.Trim(), args, ct) is { } hubCall)
+        {
+            // Someone else's owner-only server is a missing one, before the role or anything else is
+            // looked at (the gate records the refusal).
+            if (server.HiddenFrom(_user))
+            {
+                await gate.EvaluateAsync(hubCall, ToolCallSurface.Manual, ct);
+                throw new NotFoundException("mcp server not found");
+            }
+            var decision = await gate.EvaluateAsync(hubCall, ToolCallSurface.Manual, ct);
+            if (!decision.Allowed)
+                throw decision.RefusalCode switch
+                {
+                    // Someone else's owner-only server answers exactly as one that does not exist.
+                    ToolCallRefusal.NotFound => new NotFoundException("mcp server not found"),
+                    ToolCallRefusal.RoleDenied or ToolCallRefusal.ResourceDenied or ToolCallRefusal.NotGranted
+                        or ToolCallRefusal.ManualWriteRefused => new ForbiddenException(decision.Message, decision.RefusalCode!),
+                    _ => new ValidationException(decision.Message, decision.RefusalCode!),
+                };
+            // Runs exactly the canonical arguments the gate checked.
+            args = decision.CanonicalArgs!.Value;
+            gated = hubCall;
+        }
+
+        McpCallResult result;
+        try
+        {
+            // A hub server runs only while it is still the one the gate allowed (same id and name, live, one the
+            // caller may see), decided in the query that loads it; otherwise it is a missing server, as an
+            // unknown id is (nothing of it is read). A legacy server runs as before.
+            result = gated is null
+                ? await _service.CallAsync(id, req.Tool.Trim(), args, ct)
+                : await _service.CallGatedAsync(new McpCallScope(id, server!.Name, _user), req.Tool.Trim(), args, ct)
+                  ?? throw new NotFoundException("mcp server not found");
+        }
+        catch (Exception ex) when (CallerCancellation.Applies(ct))
+        {
+            // The caller stopped waiting: cancellation, not a refusal.
+            CallerCancellation.Throw(ex, ct);
+            throw;
+        }
+        catch (Exception ex) when (EgressRefusedException.FindIncludingRedirectSearch(ex) is { } refused)
+        {
+            // Includes a failure whose graph could not be searched in full (inspection_incomplete).
+            logger.LogWarning("mcp.call.egress_refused server={Server} reason={Reason}", id, refused.Reason);
+            throw new ValidationException(refused.PublicMessage, EgressRefusedException.Code);
+        }
+        catch (Exception ex) when (RedirectRefusedException.Search(ex).Refusal is { } redirect)
+        {
+            // Includes a redirect whose target check ran out of time (target_not_checked).
+            logger.LogWarning("mcp.call.redirect_refused server={Server} status={Status} reason={Reason}",
+                id, redirect.StatusCode, redirect.Reason);
+            throw new ValidationException(McpServerService.RedirectText(redirect), RedirectRefusedException.Code);
+        }
+
+        if (gated is null)
+            return new McpCallResponse
+            {
+                Content = result.Content, Structured = result.Structured, IsError = result.IsError,
+            };
+
+        // A hub server's result is screened, text and structured, before anyone sees it: the same screening as
+        // the chat and workflow results (and withheld where those would withhold it).
+        var screened = await gate.ScreenResultAsync(gated,
+            JsonSerializer.SerializeToElement(new { content = result.Content, structured = result.Structured }), ct);
+        if (screened.Outcome == ScreenOutcome.Withheld)
+            return new McpCallResponse { Content = screened.Result.GetRawText(), Structured = null, IsError = true };
+        var structured = screened.Result.TryGetProperty("structured", out var s) && s.ValueKind is not (JsonValueKind.Null or JsonValueKind.Undefined)
+            ? s.Clone() : (JsonElement?)null;
         return new McpCallResponse
         {
-            Content = result.Content, Structured = result.Structured, IsError = result.IsError,
+            Content = screened.Result.TryGetProperty("content", out var c) && c.ValueKind == JsonValueKind.String ? c.GetString()! : string.Empty,
+            Structured = structured,
+            IsError = result.IsError,
         };
     }
 
@@ -455,10 +555,35 @@ public class McpServerController : ControllerBase
         }
     }
 
+    // A save that loses a race on the per-audience name index answers 409 with the caller's own name, as
+    // integrations do. Only 23505 on an index of this table is translated: anything else is another fault.
+    // The other row is always one the caller may see (a hidden one is in another index), so its existence
+    // was already known; nothing about it is said.
+    private async Task SaveTranslatingNameCollisionAsync(string name, CancellationToken ct)
+    {
+        try
+        {
+            await _db.SaveChangesAsync(ct);
+        }
+        catch (DbUpdateException ex)
+            when (ex.InnerException is Npgsql.PostgresException { SqlState: "23505" } pg
+                  && pg.ConstraintName?.StartsWith("IX_mcp_servers_", StringComparison.Ordinal) == true)
+        {
+            throw new ConflictException($"an MCP server named '{name}' already exists", "mcp_server_name_taken");
+        }
+    }
+
+    // Every route by id: someone else's owner-only hub server is a missing one, before anything is read,
+    // changed or called.
     private async Task<McpServerEntity> Find(Guid id, CancellationToken ct)
     {
+        // Whose first (ownership columns only); the row, configuration included, is loaded only once the
+        // caller may reach it.
+        if (!await _db.McpServers.AnyAsync(s => s.McpServerId == id && s.IsActive, ct)
+            || await _db.McpServerHiddenFromAsync(id, _user, ct))
+            throw new NotFoundException("mcp server not found");
         var row = await _db.McpServers.FirstOrDefaultAsync(s => s.McpServerId == id && s.IsActive, ct);
-        if (row is null) throw new NotFoundException("mcp server not found");
+        if (row is null || row.HiddenFrom(_user)) throw new NotFoundException("mcp server not found");
         return row;
     }
 

@@ -135,6 +135,7 @@
 							message={m}
 							onapprove={(mid, tool) => session.approve(mid, tool)}
 							oncancel={(mid) => session.dismissConfirmation(mid)}
+							ondecide={(mid, approve, text) => session.decideExactCall(mid, approve, text)}
 						/>
 					{/each}
 				</div>

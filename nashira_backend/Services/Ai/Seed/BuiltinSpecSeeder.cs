@@ -115,6 +115,9 @@ public static class BuiltinSpecSeeder
                     CreatedAt = now,
                     UpdatedAt = now,
                     ShippedContentHash = HashOf(content),
+                    // Built-in specs describe this backend for everyone: shared, explicitly, so the
+                    // Integrations:Hub owner_only default can never apply to them.
+                    Visibility = ConnectionVisibility.Shared,
                 });
                 existing.Add(api);
                 seeded++;

@@ -1,4 +1,5 @@
 using System.Text.Json;
+using nashira_backend.Services.Ai.Enforcement;
 using Microsoft.EntityFrameworkCore;
 using nashira_backend.Data.Db;
 using nashira_backend.Services.Ai.Specs;
@@ -35,13 +36,22 @@ public sealed class DeleteSpecHandler : IToolHandler
 
     public async Task<JsonElement> ExecuteAsync(JsonElement args, CancellationToken ct)
     {
+        // Which spec, and whose, first: the row is loaded only once the caller may reach it. An API is its
+        // exact name: two names that differ only by case are two APIs.
+        var live = _db.AiApiSpecs.AsNoTracking().Where(s => s.IsActive);
+        var key = Str(args, "spec_id")?.Trim() is { Length: > 0 } sid && Guid.TryParse(sid, out var id)
+            ? await live.Where(s => s.AiApiSpecId == id).Select(s => new { s.AiApiSpecId, s.IntegrationId }).FirstOrDefaultAsync(ct)
+            : Str(args, "api")?.Trim() is { Length: > 0 } api
+                ? await live.Where(s => s.Api == api).Select(s => new { s.AiApiSpecId, s.IntegrationId }).FirstOrDefaultAsync(ct)
+                : null;
+        // Someone else's owner-only hub spec, or one whose integration is gone, is a missing one.
         SpecEntity? row = null;
-        if (Str(args, "spec_id")?.Trim() is { Length: > 0 } sid && Guid.TryParse(sid, out var id))
-            row = await _db.AiApiSpecs.FirstOrDefaultAsync(
-                s => s.AiApiSpecId == id && s.IsActive, ct);
-        else if (Str(args, "api")?.Trim().ToLowerInvariant() is { Length: > 0 } api)
-            row = await _db.AiApiSpecs.FirstOrDefaultAsync(
-                s => s.Api == api && s.IsActive, ct);
+        if (key is not null && !await _db.SpecHiddenFromAsync(key.IntegrationId, _user, ct))
+            // The load carries the same rule, so a spec hidden after the check is not removed.
+            // Unlike the admin routes (ConnectionVisibilityFilters.NotHiddenFrom), the spec tools take no exception for
+            // an inactive or deleted integration: its spec is a missing one here, for administrators too.
+            row = await _db.AiApiSpecs.Where(s => s.AiApiSpecId == key.AiApiSpecId && s.IsActive)
+                .VisibleTo(_db.Integrations, _user).FirstOrDefaultAsync(ct);
 
         if (row is null) return Err("api spec not found (pass a valid spec_id or api)");
 
