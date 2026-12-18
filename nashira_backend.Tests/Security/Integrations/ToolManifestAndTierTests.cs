@@ -69,6 +69,14 @@ public class ToolManifestAndTierTests
     [InlineData("list_items", "Lists items and updates the cache.", ToolRiskTier.Write)]
     [InlineData("frobnicate", null, ToolRiskTier.Write)]
     [InlineData("", null, ToolRiskTier.Write)]
+    // B7 (auditoría hybrid-p1): un verbo de escritura que antes faltaba, en cualquier posición del
+    // nombre, saca la tool de Read. Los casos de solo-lectura legítimos siguen en Read.
+    [InlineData("lookup_and_refund", "Looks up an order and refunds it.", ToolRiskTier.Write)]
+    [InlineData("get_invoice_and_charge", null, ToolRiskTier.Write)]
+    [InlineData("search_then_share", null, ToolRiskTier.Write)]
+    [InlineData("list_users_and_invite", null, ToolRiskTier.Write)]
+    [InlineData("get_ticket", "Gets a ticket and forwards it to the owner.", ToolRiskTier.Write)]
+    [InlineData("get_balance", null, ToolRiskTier.Read)]
     public void An_mcp_tool_is_read_only_when_its_name_says_so_and_nothing_says_otherwise(string name, string? description, string tier)
     {
         Assert.Equal(tier, TierHeuristic.ForMcpTool(name, description, destructiveHint: false));

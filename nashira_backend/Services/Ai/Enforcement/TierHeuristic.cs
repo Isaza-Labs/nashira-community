@@ -23,6 +23,8 @@ public static partial class TierHeuristic
         "shutdown", "reboot", "format", "kill", "erase", "uninstall", "deprovision", "decommission",
         // The same acts as nouns ("deletion of the database").
         "deletion", "removal", "destruction", "erasure", "termination", "truncation", "teardown", "wipeout",
+        // B7 (auditoría hybrid-p1): acciones destructivas que faltaban.
+        "expire", "quarantine",
     };
 
     private static readonly HashSet<string> WriteWords = new(StringComparer.Ordinal)
@@ -35,6 +37,15 @@ public static partial class TierHeuristic
         "clear", "save", "flush", "replace", "upsert", "cancel", "toggle", "prune", "archive", "rotate",
         "mutate", "restore", "migrate", "lock", "unlock", "ban", "block", "unblock", "suspend", "resume",
         "deactivate", "activate", "register", "unregister", "increment", "decrement",
+        // B7 (auditoría hybrid-p1): verbos de dinero, mensajería y cuentas que faltaban. Sin ellos un
+        // nombre como `lookup_and_refund` quedaba en Read porque el verbo peligroso no estaba listado.
+        // dinero y facturación
+        "charge", "refund", "capture", "void", "chargeback", "payout", "withdraw", "deposit",
+        "wire", "remit", "bill", "invoice", "subscribe", "unsubscribe",
+        // mensajería y difusión
+        "invite", "share", "forward", "reply", "broadcast", "comment", "dm", "dispatch",
+        // cuentas, accesos y orquestación
+        "escalate", "impersonate", "promote", "demote", "provision", "deprovision", "enqueue", "schedule",
     };
 
     // Verbs only: a read-sounding noun (status, info, health) as the leading word is not enough.
