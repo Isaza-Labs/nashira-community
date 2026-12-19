@@ -569,11 +569,14 @@ public class HiddenAdminRoutesTests
 
     // ── 2e. which case-variant permission row survives ─────────────────────
 
+    // A request is stored under the visible target's own spelling when it is not spelled exactly as one
+    // (PermissionCatalog.StoredKey): "mcp:splunk" for the server "Splunk" is written as "mcp:Splunk", so that row
+    // is the one spelled as requested, and survives.
     [Theory]
-    [InlineData("http", "mcp:splunk", "mcp:splunk", false)]
+    [InlineData("http", "mcp:splunk", "mcp:Splunk", false)]
     [InlineData("http", "mcp:SPLUNK", "mcp:Splunk", false)]
     [InlineData("http", "mcp:SPLUNK", "mcp:Splunk", true)]
-    [InlineData("chat", "mcp:splunk", "mcp:splunk", false)]
+    [InlineData("chat", "mcp:splunk", "mcp:Splunk", false)]
     [InlineData("chat", "mcp:SPLUNK", "mcp:Splunk", false)]
     [InlineData("chat", "mcp:SPLUNK", "mcp:Splunk", true)]
     public async Task The_row_spelled_as_requested_survives_else_the_lowest_id(string surface, string requested, string kept, bool higherIdFirst)

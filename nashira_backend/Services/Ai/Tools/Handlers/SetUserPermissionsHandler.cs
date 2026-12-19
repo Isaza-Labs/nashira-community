@@ -63,28 +63,31 @@ public sealed class SetUserPermissionsHandler : IToolHandler
         {
             if (item.ValueKind != JsonValueKind.Object)
                 return Err("each entry of permissions must be an object with a tool_domain");
-            // Case preserved: an MCP key carries the server's name as it was registered.
-            var domain = (Str(item, "tool_domain") ?? string.Empty).Trim();
-            if (domain.Length == 0 || !known.Any(r => Permissions.PermissionCatalog.SameTarget(r.Key, domain)))
-                return Err($"unknown tool_domain '{domain}' — call list_permission_domains for valid keys");
+            // Case preserved: an MCP key carries the server's name as it was registered. A spelling that is not
+            // exactly a visible target's is stored as that target's own (PermissionCatalog.StoredKey), as the HTTP
+            // endpoint does.
+            var requested = (Str(item, "tool_domain") ?? string.Empty).Trim();
+            var domain = requested.Length == 0 ? null : Permissions.PermissionCatalog.StoredKey(known, requested);
+            if (domain is null)
+                return Err($"unknown tool_domain '{requested}' — call list_permission_domains for valid keys");
             items.Add((item, domain));
         }
 
         var existing = await _db.UserToolPermissions
             .Where(p => p.UserId == id)
             .ToListAsync(ct);
+        // Rows on targets the caller cannot see are neither changed nor shown (they stay in force for the user).
+        var hidden = await _catalog.HiddenTargetTestAsync(ct);
 
         var now = DateTime.UtcNow;
         foreach (var (item, domain) in items)
         {
 
             // The guard's rule for which row this is: an API is its exact name.
-            // Every row that names it (older rows may differ only by case), as the HTTP endpoint does.
+            // Every row that names it (older rows may differ only by case), as the HTTP endpoint does,
+            // except a row on a target the caller cannot see, which is never changed.
             // The row kept is the one spelled exactly as requested, else the lowest id.
-            var rows = existing.Where(p => Permissions.PermissionCatalog.SameTarget(p.ToolDomain, domain))
-                .OrderBy(p => string.Equals(p.ToolDomain, domain, StringComparison.Ordinal) ? 0 : 1)
-                .ThenBy(p => p.UserToolPermissionId)
-                .ToList();
+            var rows = Permissions.PermissionCatalog.RowsForWrite(existing, domain, hidden);
             var row = rows.FirstOrDefault();
 
             // Same three states as the HTTP endpoint: inherit removes the restriction,
@@ -116,8 +119,6 @@ public sealed class SetUserPermissionsHandler : IToolHandler
         }
 
         await _db.SaveChangesAsync(ct);
-        // Rows on targets the caller cannot see are not shown (they stay in force for the user).
-        var hidden = await _catalog.HiddenTargetTestAsync(ct);
         var result = existing.Where(p => !hidden(p.ToolDomain)).Select(p => new
         {
             tool_domain = p.ToolDomain, can_read = p.CanRead, can_write = p.CanWrite, can_execute = p.CanExecute,

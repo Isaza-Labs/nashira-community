@@ -61,14 +61,31 @@ public sealed class IntegrationActionSnippetHandler : ISnippetHandler
     public string Type => Data.Models.Snippet.TypeIntegrationAction;
     public IdempotencyKind DefaultIdempotency => IdempotencyKind.RequiresCompensation;
 
-    public async Task<SnippetResult> ExecuteAsync(SnippetRequest request, CancellationToken ct)
+    // A workflow step: the integration and the action are named in the step's input (slug or name, action name or
+    // operation id) and resolved under the caller's visibility.
+    public Task<SnippetResult> ExecuteAsync(SnippetRequest request, CancellationToken ct) => ExecuteCoreAsync(request, null, ct);
+
+    /// <summary>
+    /// The action test bench: runs exactly the integration and action the admin picked, by id, through every check a
+    /// step meets (visibility, the hub gate and its pinned hash, the egress guard, the integration's auth). Only the
+    /// selection differs: nothing is looked up by name, so another action whose name equals this one's operation id,
+    /// or another visible integration with the same slug, cannot be the one that runs. The ids are parameters of this
+    /// method, never read from <see cref="SnippetRequest.Input"/>: a workflow step reaches the handler only through
+    /// <see cref="ExecuteAsync"/>, so nothing a step (or a model writing one) supplies can select this path.
+    /// </summary>
+    internal Task<SnippetResult> ExecuteExactAsync(SnippetRequest request, Guid integrationId, Guid actionId, CancellationToken ct) =>
+        ExecuteCoreAsync(request, new ExactTarget(integrationId, actionId), ct);
+
+    private sealed record ExactTarget(Guid IntegrationId, Guid ActionId);
+
+    private async Task<SnippetResult> ExecuteCoreAsync(SnippetRequest request, ExactTarget? exact, CancellationToken ct)
     {
         var hub = new HubMark();
-        var result = await RunAsync(request, hub, ct);
+        var result = await RunAsync(request, exact, hub, ct);
         return hub.Set ? ResultScreening.Sanitize(result) : result;
     }
 
-    private async Task<SnippetResult> RunAsync(SnippetRequest request, HubMark hub, CancellationToken ct)
+    private async Task<SnippetResult> RunAsync(SnippetRequest request, ExactTarget? exact, HubMark hub, CancellationToken ct)
     {
         // A selector that cannot be read is bad input, before anything is looked up (for every integration).
         if (!ArgumentText.FieldsReadable(request.Input, "integration", "action", "operation_id"))
@@ -91,7 +108,9 @@ public sealed class IntegrationActionSnippetHandler : ISnippetHandler
         if (_gate is not null && !ArgumentText.Readable(request.Input))
             return SnippetResult.Fail(RestCallSnippetHandler.UnreadableInput, "bad_input");
 
-        var (integration, ambiguous) = await ResolveIntegrationAsync(integrationRef!, ct);
+        var (integration, ambiguous) = exact is not null
+            ? (await ResolveExactIntegrationAsync(exact.IntegrationId, ct), false)
+            : await ResolveIntegrationAsync(integrationRef!, ct);
         if (ambiguous)
             return SnippetResult.Fail(ConnectionVisibilityFilters.AmbiguousIntegration(integrationRef!), ConnectionVisibilityFilters.AmbiguousCode);
         if (integration is null)
@@ -108,9 +127,12 @@ public sealed class IntegrationActionSnippetHandler : ISnippetHandler
 
         // Hub integrations: every gate, in order, before anything else about the integration or its
         // actions is looked at or said, and before any secret is resolved.
-        // The action is looked up once (its name first, then its operation id) and that row is the one
-        // the gate checks and the step runs.
-        var action = await _db.IntegrationActions.AsNoTracking()
+        // The action is looked up once (its name first, then its operation id; the test bench: its id, on this
+        // integration) and that row is the one the gate checks and the step runs.
+        var action = exact is not null
+            ? await _db.IntegrationActions.AsNoTracking()
+                .FirstOrDefaultAsync(a => a.IntegrationActionId == exact.ActionId && a.IntegrationId == integration.IntegrationId && a.IsActive, ct)
+            : await _db.IntegrationActions.AsNoTracking()
                          .Where(a => a.IntegrationId == integration.IntegrationId && a.IsActive && a.Name == actionRef)
                          .OrderBy(a => a.IntegrationActionId).FirstOrDefaultAsync(ct)
                      ?? await _db.IntegrationActions.AsNoTracking()
@@ -389,6 +411,22 @@ public sealed class IntegrationActionSnippetHandler : ISnippetHandler
         }
         // Hidden only: the row the gate refuses, built from its ownership columns alone.
         return (bySlug.Concat(byName).OrderBy(i => i.IntegrationId).Select(h => h.ToIntegration()).FirstOrDefault(), false);
+    }
+
+    // The test bench's integration, by id, decided exactly as a resolution by slug decides a single match: from the
+    // ownership columns first; someone else's owner-only integration is returned as its head alone, so the gate refuses
+    // it (in the log only: no trail row names a connection hidden from the caller) and the bench answers as for a
+    // missing one; a visible one is loaded through the caller's visibility filter at the moment it is read. A deleted
+    // (inactive) one is no answer.
+    private async Task<Data.Models.Integration?> ResolveExactIntegrationAsync(Guid integrationId, CancellationToken ct)
+    {
+        var head = await ConnectionVisibilityFilters.IntegrationHeads(_db.Integrations.Where(i => i.IntegrationId == integrationId && i.IsActive))
+            .FirstOrDefaultAsync(ct);
+        if (head is null) return null;
+        if (await HiddenAsync(head.ToIntegration(), ct)) return head.ToIntegration();
+        var query = _db.Integrations.AsNoTracking().Where(i => i.IntegrationId == integrationId && i.IsActive);
+        if (_gate is not null) query = _gate.VisibleIntegrations(query);
+        return await query.FirstOrDefaultAsync(ct);
     }
 
     // Asked of the gate, which knows the caller (no gate: tests where no hub connection exists).

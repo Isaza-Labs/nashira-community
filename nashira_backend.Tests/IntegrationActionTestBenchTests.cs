@@ -18,6 +18,8 @@ using nashira_backend.Services.Audit;
 using nashira_backend.Services.Identity;
 using nashira_backend.Services.Integration;
 using nashira_backend.Services.Net;
+using nashira_backend.Services.Security;
+using nashira_backend.Services.Worker;
 using nashira_backend.Services.Worker.Handlers;
 using ActionEntity = nashira_backend.Data.Models.IntegrationAction;
 using IntegrationEntity = nashira_backend.Data.Models.Integration;
@@ -110,7 +112,8 @@ public class IntegrationActionTestBenchTests
             Perm(gone.UserId, "integration:netbox", read: true));
         await db.SaveChangesAsync();
 
-        var controller = new PermissionsController(db, new Admin(), new PermissionCatalog(db, new Admin()), new RecordingAudit());
+        var admin = new Admin();
+        var controller = new PermissionsController(db, admin, new PermissionCatalog(db, admin), new RecordingAudit());
         var result = await controller.GetForTarget($"integration:{integration.Slug}", default);
 
         var rows = Assert.IsAssignableFrom<IEnumerable<TargetPermissionItem>>(
@@ -121,12 +124,178 @@ public class IntegrationActionTestBenchTests
     }
 
     [Fact]
+    public async Task Permissions_read_from_the_target_side_keep_an_api_name_exact()
+    {
+        // Two APIs whose names differ only by case are two targets (PermissionCatalog.SameTarget):
+        // the rows of one are not the other's.
+        await using var db = Db();
+        var ana = new User { UserId = Guid.NewGuid(), Username = "ana", Email = "ana@example.test" };
+        db.Users.Add(ana);
+        db.AiApiSpecs.AddRange(
+            new AiApiSpec { AiApiSpecId = Guid.NewGuid(), Api = "Billing", Content = "openapi: 3.0.0", IsActive = true },
+            new AiApiSpec { AiApiSpecId = Guid.NewGuid(), Api = "billing", Content = "openapi: 3.0.0", IsActive = true });
+        db.UserToolPermissions.AddRange(
+            Perm(ana.UserId, "api:Billing", read: true),
+            Perm(ana.UserId, "api:billing", read: false));
+        await db.SaveChangesAsync();
+
+        var admin = new Admin();
+        var controller = new PermissionsController(db, admin, new PermissionCatalog(db, admin), new RecordingAudit());
+        var result = await controller.GetForTarget("api:Billing", default);
+
+        var rows = Assert.IsAssignableFrom<IEnumerable<TargetPermissionItem>>(
+            Assert.IsType<OkObjectResult>(result.Result).Value);
+        var only = Assert.Single(rows);
+        Assert.Equal("api:Billing", only.ToolDomain);
+        Assert.True(only.CanRead);
+    }
+
+    [Fact]
     public async Task Permissions_for_an_unknown_target_are_not_found()
     {
         await using var db = Db();
-        var controller = new PermissionsController(db, new Admin(), new PermissionCatalog(db, new Admin()), new RecordingAudit());
+        var admin = new Admin();
+        var controller = new PermissionsController(db, admin, new PermissionCatalog(db, admin), new RecordingAudit());
 
         await Assert.ThrowsAsync<NotFoundException>(() => controller.GetForTarget("integration:nope", default));
+    }
+
+    // The bench runs the action picked by id. Another action of the same integration whose NAME equals this one's
+    // operation id was the one a resolution by reference found first (names before operation ids): testing this
+    // action fired that one, a DELETE, while the audit row named this one.
+    [Fact]
+    public async Task A_test_runs_the_action_picked_by_id_when_another_actions_name_is_its_operation_id()
+    {
+        await using var db = Db();
+        var (integration, action) = await Seed(db);
+        var decoy = new ActionEntity
+        {
+            IntegrationActionId = Guid.NewGuid(), IntegrationId = integration.IntegrationId,
+            OperationId = "netbox:delete_device", Name = action.OperationId!, Method = "DELETE",
+            Path = "/dcim/devices/{id}/purge/", ReadOnly = false, Enabled = true, IsActive = true,
+        };
+        db.IntegrationActions.Add(decoy);
+        await db.SaveChangesAsync();
+        var http = new RecordingHttp(HttpStatusCode.OK, """{"id":7}""");
+        var audit = new RecordingAudit();
+
+        var result = await Controller(db, http, audit).Test(integration.IntegrationId, action.IntegrationActionId,
+            new TestIntegrationActionRequest { Params = JsonSerializer.SerializeToElement(new { id = "7" }) }, default);
+
+        Assert.True(result.Value!.Success);
+        Assert.Equal("https://netbox.example.test/api/dcim/devices/7/", http.LastUrl);
+        Assert.Equal("GET", http.LastMethod);
+        Assert.Equal(action.Name, result.Value.Output!.Value.GetProperty("action").GetString());
+        var row = Assert.Single(audit.Rows);
+        Assert.Equal(action.IntegrationActionId, row.Id);
+        var after = JsonSerializer.SerializeToElement(row.After);
+        Assert.Equal(action.Name, after.GetProperty("action").GetString());
+        Assert.Equal("GET", after.GetProperty("method").GetString());
+
+        // And the decoy, picked by its own id, is the one that runs then.
+        var other = await Controller(db, http, audit).Test(integration.IntegrationId, decoy.IntegrationActionId,
+            new TestIntegrationActionRequest { Params = JsonSerializer.SerializeToElement(new { id = "7" }) }, default);
+        Assert.True(other.Value!.Success);
+        Assert.Equal("DELETE", http.LastMethod);
+        Assert.Equal("https://netbox.example.test/api/dcim/devices/7/purge/", http.LastUrl);
+    }
+
+    // A denial the handler raises (a credential used outside its allowed hosts) is the workflow's structured failure
+    // with its code, not an exception out of the bench, and the test is on the record like any other.
+    [Fact]
+    public async Task A_denied_credential_comes_back_as_a_failed_test_with_its_code_and_is_audited()
+    {
+        await using var db = Db();
+        var (integration, action) = await Seed(db);
+        var http = new RecordingHttp(HttpStatusCode.OK, "{}");
+        var audit = new RecordingAudit();
+        var controller = Controller(db, http, audit,
+            auth: new DenyingAuth(new ForbiddenException("credential not allowed for this host", CredentialScope.OutOfScopeCode)));
+
+        var result = await controller.Test(integration.IntegrationId, action.IntegrationActionId,
+            new TestIntegrationActionRequest { Params = JsonSerializer.SerializeToElement(new { id = "1" }) }, default);
+
+        Assert.False(result.Value!.Success);
+        Assert.Equal(CredentialScope.OutOfScopeCode, result.Value.ErrorCode);
+        Assert.Null(http.LastUrl);
+        var row = Assert.Single(audit.Rows);
+        Assert.Equal(("integration_action", action.IntegrationActionId, "test"), (row.Entity, row.Id, row.Action));
+        var after = JsonSerializer.SerializeToElement(row.After);
+        Assert.False(after.GetProperty("success").GetBoolean());
+        Assert.Equal(CredentialScope.OutOfScopeCode, after.GetProperty("error_code").GetString());
+    }
+
+    // A non-hub action that resolved a stored secret (here in its body) has its output withheld, as a workflow step's
+    // is: no response body, headers or status line reach the bench's answer or its audit row.
+    [Fact]
+    public async Task A_test_that_resolved_a_secret_has_its_output_withheld()
+    {
+        await using var db = Db();
+        var (integration, action) = await Seed(db);
+        var http = new RecordingHttp(HttpStatusCode.OK, """{"echo":"upstream-said-this"}""");
+        var audit = new RecordingAudit();
+        var controller = Controller(db, http, audit, secrets: new MarkingResolver());
+
+        var result = await controller.Test(integration.IntegrationId, action.IntegrationActionId,
+            new TestIntegrationActionRequest
+            {
+                Params = JsonSerializer.SerializeToElement(new { id = "1" }),
+                Body = JsonSerializer.SerializeToElement(new { token = "${secret:vault/netbox#token}" }),
+            }, default);
+
+        Assert.NotNull(http.LastUrl); // the call was made
+        var body = result.Value!;
+        Assert.True(body.Success);
+        Assert.Equal(JsonValueKind.String, body.Output!.Value.ValueKind);
+        Assert.Equal(StepOutputPrivacy.Redacted, body.Output.Value.GetString());
+        Assert.DoesNotContain("upstream-said-this", JsonSerializer.Serialize(body));
+        var row = Assert.Single(audit.Rows);
+        var after = JsonSerializer.SerializeToElement(row.After);
+        Assert.Equal(JsonValueKind.Null, after.GetProperty("status_code").ValueKind);
+        Assert.DoesNotContain("upstream-said-this", after.GetRawText());
+
+        // Without a resolved secret the same call is shown as before.
+        var plain = await Controller(db, http, new RecordingAudit()).Test(integration.IntegrationId, action.IntegrationActionId,
+            new TestIntegrationActionRequest { Params = JsonSerializer.SerializeToElement(new { id = "1" }) }, default);
+        Assert.Equal("upstream-said-this", plain.Value!.Output!.Value.GetProperty("body").GetProperty("echo").GetString());
+    }
+
+    // Two rows for one user that name the same target (one differs only by case) and disagree: the target-side read
+    // answers once for the user, with every capability both rows grant (the guard requires all of them), whichever
+    // row the database returns first.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Conflicting_rows_for_one_user_read_from_the_target_side_are_conjoined(bool reversed)
+    {
+        await using var db = Db();
+        var (integration, _) = await Seed(db);
+        var ana = new User { UserId = Guid.NewGuid(), Username = "ana", Email = "ana@example.test" };
+        db.Users.Add(ana);
+        var first = new UserToolPermission
+        {
+            UserToolPermissionId = Guid.NewGuid(), UserId = ana.UserId, ToolDomain = "integration:netbox",
+            CanRead = true, CanWrite = true, CanExecute = false,
+        };
+        var second = new UserToolPermission
+        {
+            UserToolPermissionId = Guid.NewGuid(), UserId = ana.UserId, ToolDomain = "Integration:NETBOX",
+            CanRead = true, CanWrite = false, CanExecute = true,
+        };
+        if (reversed) db.UserToolPermissions.AddRange(second, first);
+        else db.UserToolPermissions.AddRange(first, second);
+        await db.SaveChangesAsync();
+
+        var admin = new Admin();
+        var controller = new PermissionsController(db, admin, new PermissionCatalog(db, admin), new RecordingAudit());
+        var result = await controller.GetForTarget($"integration:{integration.Slug}", default);
+
+        var rows = Assert.IsAssignableFrom<IEnumerable<TargetPermissionItem>>(
+            Assert.IsType<OkObjectResult>(result.Result).Value);
+        var only = Assert.Single(rows);
+        Assert.Equal(ana.UserId, only.UserId);
+        Assert.Equal((true, false, false), (only.CanRead, only.CanWrite, only.CanExecute));
+        Assert.Equal("integration:netbox", only.ToolDomain);
     }
 
     private static AppDbContext Db() => new(new DbContextOptionsBuilder<AppDbContext>()
@@ -157,10 +326,11 @@ public class IntegrationActionTestBenchTests
         UserToolPermissionId = Guid.NewGuid(), UserId = userId, ToolDomain = domain, CanRead = read,
     };
 
-    private static IntegrationActionController Controller(AppDbContext db, RecordingHttp http, RecordingAudit audit)
+    private static IntegrationActionController Controller(AppDbContext db, RecordingHttp http, RecordingAudit audit,
+        IIntegrationAuthApplier? auth = null, ISecretResolver? secrets = null)
     {
         var handler = new IntegrationActionSnippetHandler(
-            db, new NoAuth(), new EchoResolver(), new AllowAllGuard(), http,
+            db, auth ?? new NoAuth(), secrets ?? new EchoResolver(), new AllowAllGuard(), http,
             NullLogger<IntegrationActionSnippetHandler>.Instance);
         var services = new ServiceCollection().AddSingleton(handler).BuildServiceProvider();
         return new IntegrationActionController(db, new Admin(), audit)
@@ -175,6 +345,7 @@ public class IntegrationActionTestBenchTests
     private sealed class RecordingHttp(HttpStatusCode status, string body) : IHttpClientFactory
     {
         public string? LastUrl { get; private set; }
+        public string? LastMethod { get; private set; }
 
         public HttpClient CreateClient(string name) => new(new Stub(this, status, body));
 
@@ -183,6 +354,7 @@ public class IntegrationActionTestBenchTests
             protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
             {
                 owner.LastUrl = request.RequestUri!.ToString();
+                owner.LastMethod = request.Method.Method;
                 return Task.FromResult(new HttpResponseMessage(status)
                 {
                     Content = new StringContent(body, Encoding.UTF8, "application/json"),
@@ -207,6 +379,27 @@ public class IntegrationActionTestBenchTests
     {
         public Task ApplyAsync(HttpRequestMessage request, IntegrationEntity integration, CancellationToken ct) =>
             Task.CompletedTask;
+    }
+
+    private sealed class DenyingAuth(Exception denial) : IIntegrationAuthApplier
+    {
+        public Task ApplyAsync(HttpRequestMessage request, IntegrationEntity integration, CancellationToken ct) =>
+            Task.FromException(denial);
+    }
+
+    // Resolves every ${secret:...} reference the way the real resolver does as far as the step is concerned: it
+    // marks the step as having resolved secret material.
+    private sealed class MarkingResolver : ISecretResolver
+    {
+        public Task<string?> ResolveAsync(string source, string idOrName, string field, CancellationToken ct) =>
+            Task.FromResult<string?>(null);
+        public Task<string> SubstituteAsync(string template, CancellationToken ct) => SubstituteAsync(template, false, ct);
+        public Task<string> SubstituteAsync(string template, bool allowSessionRefs, CancellationToken ct)
+        {
+            if (!template.Contains("${secret:", StringComparison.Ordinal)) return Task.FromResult(template);
+            SecretResolutionScope.MarkResolved();
+            return Task.FromResult(System.Text.RegularExpressions.Regex.Replace(template, @"\$\{secret:[^}]*\}", "resolved-value"));
+        }
     }
 
     private sealed class EchoResolver : ISecretResolver

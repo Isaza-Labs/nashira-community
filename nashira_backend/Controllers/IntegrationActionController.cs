@@ -34,12 +34,15 @@ public class IntegrationActionController : ControllerBase
     private readonly AppDbContext _db;
     private readonly ICurrentUser _user;
     private readonly IAuditLogger _audit;
+    private readonly ILogger _logger;
 
-    public IntegrationActionController(AppDbContext db, ICurrentUser user, IAuditLogger audit)
+    public IntegrationActionController(AppDbContext db, ICurrentUser user, IAuditLogger audit,
+        ILogger<IntegrationActionController>? logger = null)
     {
         _db = db;
         _user = user;
         _audit = audit;
+        _logger = logger ?? (ILogger)Microsoft.Extensions.Logging.Abstractions.NullLogger.Instance;
     }
 
     [HttpGet]
@@ -132,6 +135,14 @@ public class IntegrationActionController : ControllerBase
     // its own HTTP code would be a second implementation that passes where a workflow
     // fails. Nothing is persisted: no run, no step. The call itself is real, so a POST
     // or DELETE here changes the upstream system; the UI says so before it fires.
+    //
+    // It runs exactly the integration and action in the route, by id (the handler's
+    // ExecuteExactAsync), not by slug and name: another action whose name equals this
+    // one's operation id, or another visible integration with the same slug, is never
+    // the one that runs, and the audit row names the action that did. And it is called
+    // through the workflow's own wrapper (SnippetCall): output is withheld once a secret
+    // was resolved, and a denial comes back as a failed result with its code, audited
+    // like any other test.
     [SkipAudit] // self-audits: the generic row would store the upstream's response body
     [HttpPost("{id:guid}/test")]
     [EnableRateLimiting(RateLimitingConfiguration.WriteNormal)]
@@ -143,8 +154,11 @@ public class IntegrationActionController : ControllerBase
         if (!action.IsActive)
             throw new ValidationException("this action is retired — its spec no longer describes it");
 
+        // Reloaded under the caller's visibility too, not only checked by Find above: one hidden from the
+        // caller in between answers as missing, the same as at Find.
         var integration = await _db.Integrations.AsNoTracking()
-            .FirstOrDefaultAsync(i => i.IntegrationId == integrationId && i.IsActive, ct)
+            .Where(i => i.IntegrationId == integrationId && i.IsActive).VisibleTo(_user)
+            .FirstOrDefaultAsync(ct)
             ?? throw new NotFoundException("integration not found");
 
         // Registered only where the workflow engine runs (SnippetHandlerCatalog); a
@@ -157,17 +171,14 @@ public class IntegrationActionController : ControllerBase
         dto ??= new TestIntegrationActionRequest();
         var input = JsonSerializer.SerializeToElement(new Dictionary<string, object?>
         {
+            // What the step's messages name. The integration and the action that run are the ids passed below.
             ["integration"] = integration.Slug,
-            // The handler resolves by operation id OR name; the operation id is the
-            // stable one, so it is preferred whenever the spec gave one.
-            ["action"] = string.IsNullOrWhiteSpace(action.OperationId) ? action.Name : action.OperationId,
+            ["action"] = action.Name,
             ["params"] = ObjectOrNull(dto.Params, "params"),
             ["query"] = ObjectOrNull(dto.Query, "query"),
             ["body"] = dto.Body is { ValueKind: JsonValueKind.Object or JsonValueKind.Array } b ? b : null,
         });
-
-        var watch = Stopwatch.StartNew();
-        var result = await handler.ExecuteAsync(new SnippetRequest
+        var request = new SnippetRequest
         {
             NodeId = "action-test",
             WorkflowId = Guid.Empty,
@@ -176,12 +187,21 @@ public class IntegrationActionController : ControllerBase
             Input = input,
             TimeoutSeconds = 30,
             TriggeredBy = _user.UserId,
-        }, ct);
+        };
+
+        var watch = Stopwatch.StartNew();
+        var result = await SnippetCall.RunAsync(request,
+            (r, c) => handler.ExecuteExactAsync(r, integration.IntegrationId, action.IntegrationActionId, c),
+            redactOutput: false, _logger, ct);
         watch.Stop();
+        // The caller stopped waiting: cancellation, as before the shared wrapper (which turns any exception into a
+        // failed step), not a failed test.
+        ct.ThrowIfCancellationRequested();
 
         // A test is a real call — a DELETE here deleted something — so it is on the
         // record. What was called and how it went; not the response body, which is the
-        // upstream's data and has no business in a hash-chained audit table.
+        // upstream's data and has no business in a hash-chained audit table. A withheld
+        // result has no status code to read, and none is recorded.
         int? statusCode = result.Output.ValueKind == JsonValueKind.Object
             && result.Output.TryGetProperty("status_code", out var sc) && sc.TryGetInt32(out var code)
                 ? code : null;

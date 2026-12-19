@@ -578,6 +578,8 @@ public class HiddenConnectionReadsTests
         await Assert.ThrowsAsync<NotFoundException>(() => actions.Update(world.Integration.IntegrationId, action.IntegrationActionId,
             new nashira_backend.Data.DTos.Integration.UpdateIntegrationAction { Name = "renamed", Enabled = false }, default));
         await Assert.ThrowsAsync<NotFoundException>(() => actions.GetById(world.Integration.IntegrationId, action.IntegrationActionId, default));
+        // The test bench fires nothing at a hidden integration: it answers as for a random id.
+        await NotFoundBoth(id => actions.Test(id, action.IntegrationActionId, null, default), world.Integration.IntegrationId);
         var actionRow = await world.Db.IntegrationActions.AsNoTracking().SingleAsync(a => a.IntegrationActionId == action.IntegrationActionId);
         Assert.Equal("get_secret_report", actionRow.Name);
         Assert.True(actionRow.Enabled);

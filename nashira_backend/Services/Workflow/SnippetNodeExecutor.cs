@@ -370,7 +370,6 @@ public sealed class SnippetNodeExecutor : INodeExecutor
     {
         if (!StepOutputPrivacy.TryRead(input, out var redactOutput))
             return SnippetResult.Fail("redact_output must be a boolean", "invalid_redact_output");
-        using var secrets = new SecretResolutionScope();
         // The one place the canonical-vs-alias question is answered
         // (snippets/SPEC.md rule 1, bundle/SPEC.md §4). Handlers still read both keys —
         // they are called directly by tests and by nothing else — but a node that
@@ -397,34 +396,9 @@ public sealed class SnippetNodeExecutor : INodeExecutor
             TriggeredBy = _scope.TriggeredBy,
         };
 
-        try
-        {
-            var result = await handler.ExecuteAsync(request, ct);
-            return redactOutput || secrets.HasResolvedMaterial ? StepOutputPrivacy.Withhold(result) : result;
-        }
-        catch (ForbiddenException ex)
-        {
-            // Permission failures stop the step and are not retryable. Preserve
-            // the resolver's code rather than reporting an unexpected handler bug.
-            var result = SnippetResult.Fail(ex.Message, ex.Code);
-            return redactOutput || secrets.HasResolvedMaterial ? StepOutputPrivacy.Withhold(result) : result;
-        }
-        catch (Exception ex)
-        {
-            // A handler that throws is a bug in the handler, not a workflow failure
-            // the author can act on — but the run still has to end, so it becomes a
-            // failed step with the message attached.
-            if (secrets.HasResolvedMaterial || redactOutput)
-            {
-                // The type only: the message and stack may carry what the step was told to withhold.
-                _logger.LogWarning(
-                    "workflow.node.handler_threw node={Node} type={Type} exception={ExceptionType} detail=withheld",
-                    node.Id, snippet.Type, ex.GetType().Name);
-                return StepOutputPrivacy.Withhold(SnippetResult.Fail("handler failed", "exception"));
-            }
-            _logger.LogError(ex, "workflow.node.handler_threw node={Node} type={Type}", node.Id, snippet.Type);
-            return SnippetResult.Fail(ex.Message, "exception");
-        }
+        // Secret tracking, output withholding and the mapping of a denial or a handler bug to a failed step: the
+        // wrapper the action test bench shares (SnippetCall), so the two cannot drift apart.
+        return await SnippetCall.RunAsync(request, handler.ExecuteAsync, redactOutput, _logger, ct);
     }
 
     private NodeOutcome Record(

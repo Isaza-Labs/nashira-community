@@ -91,22 +91,38 @@ public class PermissionsController : ControllerBase
         if (!await _catalog.ExistsAsync(k, ct))
             throw new NotFoundException($"unknown permission target '{key}'");
 
-        // Case-insensitive, like the guard: the stored key was typed in another screen.
+        // Narrowed case-insensitively in the database, then matched by the guard's own rule
+        // (PermissionCatalog.SameTarget): an API is its exact name, so "api:Foo" is not "api:foo",
+        // which may be another API, one the caller cannot see. Rows on a target the caller cannot
+        // see are left out, as in GET users/{id}.
         var lowered = k.ToLowerInvariant();
-        var rows = await _db.UserToolPermissions.AsNoTracking()
+        var candidates = await _db.UserToolPermissions.AsNoTracking()
             .Where(p => p.ToolDomain.ToLower() == lowered)
             .Join(_db.Users.AsNoTracking().Where(u => u.IsActive),
                 p => p.UserId, u => u.UserId, (p, _) => p)
             .ToListAsync(ct);
+        var hidden = await _catalog.HiddenTargetTestAsync(ct);
+        var rows = candidates.Where(p => PermissionCatalog.SameTarget(p.ToolDomain, k) && !hidden(p.ToolDomain));
 
-        return new OkObjectResult(rows.Select(p => new TargetPermissionItem
-        {
-            UserId = p.UserId,
-            ToolDomain = p.ToolDomain,
-            CanRead = p.CanRead,
-            CanWrite = p.CanWrite,
-            CanExecute = p.CanExecute,
-        }).ToList());
+        // One answer per user, as the guard decides it: when several rows name the target (older rows may differ
+        // only by case), every one of them must grant a capability for the user to have it (ToolResourceGuard
+        // requires All), so the capabilities are conjoined. Showing one of the rows instead would let the order
+        // the database returned them in decide what the screen says. The spelling shown is the one asked for
+        // when a row has it, else the lowest by ordinal.
+        return new OkObjectResult(rows
+            .GroupBy(p => p.UserId)
+            .OrderBy(g => g.Key)
+            .Select(g => new TargetPermissionItem
+            {
+                UserId = g.Key,
+                ToolDomain = g.Select(p => p.ToolDomain)
+                    .OrderBy(d => string.Equals(d, k, StringComparison.Ordinal) ? 0 : 1)
+                    .ThenBy(d => d, StringComparer.Ordinal)
+                    .First(),
+                CanRead = g.All(p => p.CanRead),
+                CanWrite = g.All(p => p.CanWrite),
+                CanExecute = g.All(p => p.CanExecute),
+            }).ToList());
     }
 
     [SkipAudit] // self-audits below, with a real before/after
@@ -137,30 +153,33 @@ public class PermissionsController : ControllerBase
         // changes: one refused item (unknown, or a target the caller cannot see, which reads as unknown)
         // leaves every row as it was.
         var known = await _catalog.ListAsync(ct);
+        var domains = new List<string>(request.Permissions.Count);
         foreach (var item in request.Permissions)
         {
             if (item is null) throw new ValidationException("each entry of permissions must be an object with a tool_domain");
             var candidate = (item.ToolDomain ?? string.Empty).Trim();
-            if (candidate.Length == 0 || !known.Any(r => PermissionCatalog.SameTarget(r.Key, candidate)))
-                throw new ValidationException(
-                    $"unknown permission target '{item.ToolDomain}' — see GET /api/permissions/domains");
+            // Case is preserved: an MCP server's key carries its name, and "Splunk" is
+            // not "splunk" on the screen. A spelling that is not exactly a visible target's
+            // is stored as that target's own (PermissionCatalog.StoredKey), never as a
+            // spelling that names a target the caller cannot see.
+            domains.Add((candidate.Length == 0 ? null : PermissionCatalog.StoredKey(known, candidate))
+                ?? throw new ValidationException(
+                    $"unknown permission target '{item.ToolDomain}' — see GET /api/permissions/domains"));
         }
 
         var now = DateTime.UtcNow;
-        foreach (var item in request.Permissions)
+        for (var i = 0; i < request.Permissions.Count; i++)
         {
-            // Case is preserved: an MCP server's key carries its name, and "Splunk" is
-            // not "splunk" on the screen. Which row this is follows the guard's rule
-            // (PermissionCatalog.SameTarget): an API is its exact name.
-            var domain = (item.ToolDomain ?? string.Empty).Trim();
+            var item = request.Permissions[i]!;
+            // Which row this is follows the guard's rule (PermissionCatalog.SameTarget): an API is its exact name.
+            var domain = domains[i];
 
             // Every row that names the target (older rows may differ only by case): inherit removes them all;
             // a setting keeps the first and removes the rest, so no leftover row keeps deciding.
             // The row kept is the one spelled exactly as requested, else the lowest id.
-            var rows = existing.Where(p => PermissionCatalog.SameTarget(p.ToolDomain, domain))
-                .OrderBy(p => string.Equals(p.ToolDomain, domain, StringComparison.Ordinal) ? 0 : 1)
-                .ThenBy(p => p.UserToolPermissionId)
-                .ToList();
+            // A row on a target the caller cannot see is never among them, even when its key differs from this one
+            // only by case: it is someone else's target's, and stays as it is.
+            var rows = PermissionCatalog.RowsForWrite(existing, domain, hidden);
             var row = rows.FirstOrDefault();
             foreach (var extra in item.Inherit == true ? rows : rows.Skip(1))
             {

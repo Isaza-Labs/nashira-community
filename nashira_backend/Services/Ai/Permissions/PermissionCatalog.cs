@@ -19,9 +19,10 @@ public interface IPermissionCatalog
     Task<bool> ExistsAsync(string key, CancellationToken ct);
 
     /// <summary>
-    /// A test for stored rows: true when the key names only targets the caller cannot see (someone else's
-    /// owner-only connection or a spec bound to one). Such rows are left out of what the caller reads; they
-    /// stay in force, since the guard decides for the acting user, not for the admin reading them.
+    /// A test for stored rows: true when the key names a target the caller cannot see (someone else's owner-only
+    /// connection or a spec bound to one) and is not spelled exactly as a target the caller can see. Such rows are
+    /// left out of what the caller reads and are never changed by the caller's writes; they stay in force, since
+    /// the guard decides for the acting user, not for the admin reading them.
     /// </summary>
     Task<Func<string, bool>> HiddenTargetTestAsync(CancellationToken ct);
 }
@@ -70,14 +71,64 @@ public sealed class PermissionCatalog : IPermissionCatalog
     public async Task<Func<string, bool>> HiddenTargetTestAsync(CancellationToken ct)
     {
         // Deleted targets count too: a stored row on someone else's deleted owner-only connection (or a spec
-        // of one) names it as much as before the delete. A key is hidden only when it names nothing the
-        // caller can see, deleted or not.
+        // of one) names it as much as before the delete.
         var all = await ListAllAsync(includeDeleted: true, ct);
         var visible = all.Where(r => !r.Hidden).Select(r => r.Resource.Key).ToList();
         var hidden = all.Where(r => r.Hidden).Select(r => r.Resource.Key).ToList();
-        // A key that also names a target the caller can see (names are unique per audience) is shown.
-        return key => hidden.Any(h => SameTarget(h, key)) && !visible.Any(v => SameTarget(v, key));
+        // A key that names a hidden target is shown only when it is spelled exactly as a target the caller can
+        // see (names are unique per audience, so the same exact name may be someone's private server and a shared
+        // one). Matching a visible target only without regard to case is not enough: MCP names keep their case and
+        // are unique per audience by exact spelling, so someone's owner-only "Splunk" and a shared "splunk" are two
+        // servers, and a row stored as "mcp:Splunk" is the hidden one's. A key that is a case variant of both, and
+        // exactly neither, is hidden too: it cannot be told apart, so it is neither shown nor changed (fail closed).
+        return key => hidden.Any(h => SameTarget(h, key)) && !visible.Any(v => SameSpelling(v, key));
     }
+
+    /// <summary>
+    /// Whether two keys are spelled the same: the kind prefix without regard to case, the rest exactly. Stricter
+    /// than <see cref="SameTarget"/>, which is the guard's rule for which rows apply to a target.
+    /// </summary>
+    public static bool SameSpelling(string a, string b)
+    {
+        static (string Prefix, string Name) Split(string key)
+        {
+            foreach (var prefix in new[] { IntegrationPrefix, McpPrefix, ApiPrefix })
+                if (key.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
+                    return (prefix, key[prefix.Length..]);
+            return (string.Empty, key);
+        }
+        var (pa, ra) = Split(a);
+        var (pb, rb) = Split(b);
+        return pa == pb && string.Equals(ra, rb, StringComparison.Ordinal);
+    }
+
+    /// <summary>
+    /// The key a write stores for a requested target: the requested spelling when it is exactly a target the caller
+    /// can see, else that visible target's own spelling. A row is never stored under a spelling the caller cannot
+    /// see (say "mcp:Splunk" typed for a shared "splunk" while someone's private "Splunk" exists): such a row would
+    /// be hidden from the caller as soon as it is written, and the answer would tell them it is someone else's.
+    /// Null when the key names nothing in <paramref name="visible"/>.
+    /// </summary>
+    public static string? StoredKey(IEnumerable<PermissionResource> visible, string requested)
+    {
+        var matches = visible.Where(r => SameTarget(r.Key, requested)).Select(r => r.Key).ToList();
+        if (matches.Count == 0) return null;
+        return matches.FirstOrDefault(k => SameSpelling(k, requested)) is not null
+            ? requested
+            : matches.OrderBy(k => k, StringComparer.Ordinal).First();
+    }
+
+    /// <summary>
+    /// The rows of one user's set that a write on <paramref name="domain"/> replaces or removes: every row that names
+    /// the target by the guard's rule (older rows may differ only by case), except a row on a target hidden from the
+    /// caller, which a write never touches. The row spelled exactly as <paramref name="domain"/> comes first, then by id.
+    /// </summary>
+    public static List<Data.Models.UserToolPermission> RowsForWrite(
+        IEnumerable<Data.Models.UserToolPermission> existing, string domain, Func<string, bool> hidden) =>
+        existing.Where(p => SameTarget(p.ToolDomain, domain) && !hidden(p.ToolDomain))
+            .OrderBy(p => string.Equals(p.ToolDomain, domain, StringComparison.Ordinal) ? 0 : 1)
+            .ThenBy(p => p.UserToolPermissionId)
+            .ToList();
 
     // Every live target (or every target, deleted ones included), each marked hidden when the caller may not
     // see it.
