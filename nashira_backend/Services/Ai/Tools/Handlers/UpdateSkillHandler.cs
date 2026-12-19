@@ -54,7 +54,14 @@ public sealed class UpdateSkillHandler : IToolHandler
         var row = await ResolveAsync(args, ct);
         if (row is null) return Err("skill not found (pass a valid skill_id or name)");
 
-        if (Str(args, "new_name")?.Trim() is { Length: > 0 } nn) row.Name = nn;
+        if (Str(args, "new_name")?.Trim() is { Length: > 0 } nn && nn != row.Name)
+        {
+            // Names are unique among live skills: a rename onto a taken name gets create_skill's answer, before anything
+            // changes, rather than failing when it is saved.
+            if (await _db.AiPromptSkills.AnyAsync(s => s.IsActive && s.Name == nn && s.AiPromptSkillId != row.AiPromptSkillId, ct))
+                return Err(CreateSkillHandler.NameTaken);
+            row.Name = nn;
+        }
         if (args.TryGetProperty("content", out var cv) && cv.ValueKind == JsonValueKind.String)
         {
             var content = cv.GetString() ?? string.Empty;

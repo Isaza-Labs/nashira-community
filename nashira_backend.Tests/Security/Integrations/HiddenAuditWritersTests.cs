@@ -8,6 +8,7 @@ using Microsoft.AspNetCore.Mvc.Filters;
 using Microsoft.AspNetCore.Mvc.Infrastructure;
 using Microsoft.AspNetCore.Routing;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging.Abstractions;
 using nashira_backend.Controllers;
@@ -20,12 +21,15 @@ using nashira_backend.Exceptions;
 using nashira_backend.Services.Ai.Enforcement;
 using nashira_backend.Services.Ai.Loader;
 using nashira_backend.Services.Ai.Permissions;
+using nashira_backend.Services.Ai.RestExecutor;
 using nashira_backend.Services.Ai.SelfCorrection;
 using nashira_backend.Services.Ai.Skills;
+using nashira_backend.Services.Ai.Specs;
 using nashira_backend.Services.Ai.Tools;
 using nashira_backend.Services.Ai.Tools.Handlers;
 using nashira_backend.Services.Audit;
 using nashira_backend.Services.Identity;
+using nashira_backend.Services.Mcp;
 using nashira_backend.Services.Trace;
 using IntegrationEntity = nashira_backend.Data.Models.Integration;
 using Kit = nashira_backend.Tests.Security.Integrations.EnforcementTestKit;
@@ -33,11 +37,12 @@ using Mapping = nashira_backend.Tests.RedirectRefusalMappingTests;
 
 namespace nashira_backend.Tests.Security.Integrations;
 
-// The rows other writers put on the audit trail about someone else's owner-only hub connection, read through the audit
-// API (list and detail) and the chat audit tools (list_audit_events, get_audit_event): a skill import, a chat tool's
-// record of its arguments (refused calls included), and an exact-call approval id that authorized nothing. Each is keyed
-// by the hidden record it is about, so another administrator reads nothing of it; the owner reads all of it; rows about
-// shared, legacy and unbound records stay on everyone's trail.
+// The rows other writers put on the audit trail about someone's owner-only hub connection, read through the audit API
+// (list and detail) and the chat audit tools (list_audit_events, get_audit_event): a skill import, a chat tool's record
+// of its arguments (refused calls included), and an exact-call approval id that authorized nothing. Each is keyed by the
+// hidden record it is about, so another administrator reads nothing of it; the owner reads all of it; rows about shared,
+// legacy and unbound records stay on everyone's trail. A chat call naming a record hidden from its caller is recorded as
+// one naming nothing, so no reader can tell the two apart.
 public class HiddenAuditWritersTests
 {
     // ── doubles ────────────────────────────────────────────────────────────
@@ -96,14 +101,53 @@ public class HiddenAuditWritersTests
             Task.FromResult(JsonSerializer.SerializeToElement(new { ok = true }));
     }
 
-    private sealed class McpCall() : Answering("mcp_call");
     private sealed class CreateCredential() : Answering("create_credential");
+
+    // Nothing in these tests reaches an MCP server or sends a request.
+    private sealed class NoMcp : IMcpServerService
+    {
+        public Task<McpSyncResult> SyncToolsAsync(Guid serverId, CancellationToken ct) => throw new NotSupportedException();
+        public Task<IntegrationHealthLike> CheckAsync(Guid serverId, CancellationToken ct) => throw new NotSupportedException();
+        public Task<McpCallResult> CallAsync(Guid serverId, string toolName, JsonElement arguments, CancellationToken ct) =>
+            throw new NotSupportedException();
+    }
+
+    private sealed class NoHttp : IHttpClientFactory
+    {
+        public HttpClient CreateClient(string name) => throw new NotSupportedException();
+    }
+
+    // The operations of the live specs, as the index holds them.
+    private sealed class LiveSpecIndex(AppDbContext db) : IApiSpecIndex
+    {
+        public Task EnsureLoadedAsync(CancellationToken ct = default) => Task.CompletedTask;
+        public Task ReloadAsync(CancellationToken ct = default) => Task.CompletedTask;
+        public IReadOnlyList<ApiOperation> All() => db.AiApiSpecs.AsNoTracking().Where(s => s.IsActive).ToList()
+            .SelectMany(s => YamlSpecIndex.ParseOperations(s.Api, s.Content)).ToList();
+        public IReadOnlyList<ApiOperation> Search(string keyword, string? api = null, string? method = null) => All();
+        public ApiOperation? GetByOperationId(string operationId) => All().FirstOrDefault(o => o.OperationId == operationId);
+    }
+
+    private static string Spec(string operationId) => $"""
+        openapi: 3.0.0
+        info:
+          title: t
+          version: '1'
+        paths:
+          /run:
+            post:
+              operationId: {operationId}
+              responses:
+                '200':
+                  description: ok
+        """;
 
     // ── world ──────────────────────────────────────────────────────────────
 
     private sealed record World(AppDbContext Db, Kit.User Owner, Kit.User Other, Kit.User Second,
         IntegrationEntity Mine, McpServer MineServer, AiApiSpec MineSpec, AiPromptSkill MineSkill,
-        IntegrationEntity Shared, IntegrationEntity Legacy, McpServer SharedServer, Guid Target);
+        IntegrationEntity Shared, IntegrationEntity Legacy, McpServer SharedServer, Guid Target,
+        McpServer GoneServer, IntegrationEntity GoneIntegration);
 
     private static IntegrationEntity Integration(string slug, string origin, string visibility, Guid? owner) => new()
     {
@@ -133,8 +177,23 @@ public class HiddenAuditWritersTests
         var sharedServer = Server("shared-srv", ConnectionVisibility.Shared, Guid.NewGuid());
         var mineSpec = new AiApiSpec
         {
-            AiApiSpecId = Guid.NewGuid(), Api = "zq-private-api", Content = "openapi: 3.0.0", IntegrationId = mine.IntegrationId,
+            AiApiSpecId = Guid.NewGuid(), Api = "zq-private-api", Content = Spec("zq-private-op"), IntegrationId = mine.IntegrationId,
             AuthType = "none", IsActive = true,
+        };
+        // Deleted: the owner's server, an integration (its spec still live) and a spec of the live integration.
+        var goneServer = Server("zq-gone-srv", ConnectionVisibility.OwnerOnly, owner.UserId);
+        goneServer.IsActive = false;
+        var gone = Integration("zq-gone-billing", ConnectionOrigin.Hub, ConnectionVisibility.OwnerOnly, owner.UserId);
+        gone.IsActive = false;
+        var goneSpec = new AiApiSpec
+        {
+            AiApiSpecId = Guid.NewGuid(), Api = "zq-gone-api", Content = Spec("zq-gone-op"), IntegrationId = gone.IntegrationId,
+            AuthType = "none", IsActive = true,
+        };
+        var deletedSpec = new AiApiSpec
+        {
+            AiApiSpecId = Guid.NewGuid(), Api = "zq-deleted-api", Content = Spec("zq-deleted-op"), IntegrationId = mine.IntegrationId,
+            AuthType = "none", IsActive = false,
         };
         var mineSkill = new AiPromptSkill
         {
@@ -146,14 +205,15 @@ public class HiddenAuditWritersTests
             AiPromptSkillId = Guid.NewGuid(), Name = "global-guide", Content = "# Global", Priority = 100, IsActive = true,
         };
         var target = new User { UserId = Guid.NewGuid(), Username = "target-user", Email = "target@example.test", IsActive = true };
-        db.Integrations.AddRange(mine, secondMine, shared, legacy);
-        db.McpServers.AddRange(mineServer, sharedServer);
-        db.AiApiSpecs.Add(mineSpec);
+        db.Integrations.AddRange(mine, secondMine, shared, legacy, gone);
+        db.McpServers.AddRange(mineServer, sharedServer, goneServer);
+        db.AiApiSpecs.AddRange(mineSpec, goneSpec, deletedSpec);
         db.AiPromptSkills.AddRange(mineSkill, globalSkill);
         db.Users.Add(target);
         await db.SaveChangesAsync();
         db.ChangeTracker.Clear();
-        return new World(db, owner, other, second, mine, mineServer, mineSpec, mineSkill, shared, legacy, sharedServer, target.UserId);
+        return new World(db, owner, other, second, mine, mineServer, mineSpec, mineSkill, shared, legacy, sharedServer, target.UserId,
+            goneServer, gone);
     }
 
     // Everything a reader gets from the trail: the HTTP list (whose total, limit and offset agree with it), the chat list
@@ -303,15 +363,74 @@ public class HiddenAuditWritersTests
         Assert.Contains(id.ToString(), seen);
     }
 
+    // A file whose name a skill already holds is skipped, whoever holds it (one answer, no id): nothing changed, so no row.
+    [Fact]
+    public async Task Skipped_import_files_leave_no_row()
+    {
+        var w = await WorldAsync();
+        await using var _ = w.Db;
+        var before = await LastSequenceAsync(w.Db);
+
+        var response = await ImportAsync(w, w.Other, new ImportSkillsRequest
+        {
+            Files =
+            [
+                new ImportSkillFile { Name = "zq-private-guide.md", Content = "# zq-probe" },
+                new ImportSkillFile { Name = "global-guide.md", Content = "# Not overwritten" },
+            ],
+        });
+
+        Assert.Equal((0, 0, 2, 0), (response.Created, response.Updated, response.Skipped, response.Failed));
+        Assert.All(response.Results, r => Assert.Null(r.AiPromptSkillId));
+        Assert.Empty(await RowsAfterAsync(w.Db, before));
+    }
+
+    private sealed class CountingLoader : ISkillPromptLoader
+    {
+        public int Invalidated;
+        public Task<string> LoadAsync(string toolList, CancellationToken ct) => Task.FromResult(string.Empty);
+        public Task<IReadOnlyList<BuiltinSkill>> ListBuiltinsAsync(CancellationToken ct) => Task.FromResult<IReadOnlyList<BuiltinSkill>>([]);
+        public Task<bool> SaveBuiltinAsync(string name, string content, CancellationToken ct) => Task.FromResult(true);
+        public void Invalidate() => Interlocked.Increment(ref Invalidated);
+    }
+
+    // The caller stops waiting while a saved skill's row is written.
+    private sealed class CancelledAudit : IAuditLogger
+    {
+        public Task LogAsync(string entityType, Guid? entityId, string action, object? before = null, object? after = null,
+            CancellationToken ct = default) => throw new OperationCanceledException();
+    }
+
+    // A skill saved before the import was cancelled is in the prompt: the cache is invalidated before the row is written.
+    [Fact]
+    public async Task An_import_cancelled_while_auditing_a_saved_skill_still_refreshes_the_prompt()
+    {
+        var w = await WorldAsync();
+        await using var _ = w.Db;
+        var loader = new CountingLoader();
+        var controller = new AiPromptSkillController(w.Db, w.Owner, new TemplateSecurityValidator(), new HiddenAdminRoutesTests.NoRecorder(),
+            loader, new CancelledAudit());
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => controller.Import(new ImportSkillsRequest
+        {
+            Files = [new ImportSkillFile { Name = "saved-first.md", Content = "# Saved" }],
+        }, default));
+
+        Assert.True(await w.Db.AiPromptSkills.AsNoTracking().AnyAsync(s => s.Name == "saved-first" && s.IsActive));
+        Assert.Equal(1, loader.Invalidated);
+    }
+
     // ── chat tools ─────────────────────────────────────────────────────────
 
-    private static ToolDispatcher Dispatcher(World w, ICurrentUser user, ILearningsStore? learnings = null)
+    private static ToolDispatcher Dispatcher(World w, ICurrentUser user, ILearningsStore? learnings = null, bool lookups = true)
     {
         var classifier = new PermissionClassifier(NullLogger<PermissionClassifier>.Instance);
         var validator = new TemplateSecurityValidator();
         var recorder = new HiddenAdminRoutesTests.NoRecorder();
         var loader = new HiddenAdminRoutesTests.NoLoader();
-        var index = new Mapping.OneOperationIndex();
+        var index = new LiveSpecIndex(w.Db);
+        var executor = new RestOperationExecutor(w.Db, index, new Mapping.PassthroughSecrets(), new Mapping.AllowAllGuard(), user,
+            new NoHttp(), new Mapping.NoAuth(), new ConfigurationBuilder().Build(), NullLogger<RestOperationExecutor>.Instance);
         IToolHandler[] handlers =
         [
             new CreateSkillHandler(w.Db, user, validator, recorder, loader),
@@ -321,7 +440,8 @@ public class HiddenAuditWritersTests
             new UpdateSpecHandler(w.Db, user, index, validator, recorder),
             new DeleteSpecHandler(w.Db, user, index),
             new SetUserPermissionsHandler(w.Db, user, new PermissionCatalog(w.Db, user)),
-            new McpCall(),
+            new McpCallHandler(w.Db, user, new NoMcp(), NullLogger<McpCallHandler>.Instance),
+            new ExecuteOperationHandler(executor),
             new CreateCredential(),
         ];
         var registry = new ToolRegistry(NullLogger<ToolRegistry>.Instance);
@@ -331,7 +451,12 @@ public class HiddenAuditWritersTests
             registry.Register(handler);
             services.AddSingleton(handler.GetType(), handler);
         }
-        services.AddSingleton(w.Db);
+        // Without them, what a row is about cannot be looked up.
+        if (lookups)
+        {
+            services.AddSingleton(w.Db);
+            services.AddSingleton<IApiSpecIndex>(index);
+        }
         var gate = new ToolCallGate(w.Db, user, classifier, new OpenGuard(), Kit.Audit(w.Db, user), index,
             NullLogger<ToolCallGate>.Instance, new CallApprovalService(w.Db, user, Kit.Audit(w.Db, user), TimeProvider.System));
         return new ToolDispatcher(registry, services.BuildServiceProvider(), user, classifier, new OpenGuard(), new NoAutonomy(),
@@ -339,92 +464,302 @@ public class HiddenAuditWritersTests
             NullLogger<ToolDispatcher>.Instance, new NoTrace(), gate);
     }
 
-    // Runs one chat call and returns the "agent.tool" rows it wrote (a corrected retry writes its own).
-    private static async Task<List<AuditEvent>> CallAsync(World w, ICurrentUser user, string tool, object args,
-        ILearningsStore? learnings = null)
+    // Runs one chat call and returns its answer and the "agent.tool" rows it wrote (a corrected retry writes its own).
+    private static async Task<(ToolCallOutput Answer, List<AuditEvent> Rows)> RunAsync(World w, ICurrentUser user, string tool, object args,
+        ILearningsStore? learnings = null, bool lookups = true)
     {
         var before = await LastSequenceAsync(w.Db);
-        await Dispatcher(w, user, learnings).DispatchAsync(tool, JsonSerializer.SerializeToElement(args), default);
+        var answer = await Dispatcher(w, user, learnings, lookups).DispatchAsync(tool, JsonSerializer.SerializeToElement(args), default);
         w.Db.ChangeTracker.Clear();
-        var rows = (await RowsAfterAsync(w.Db, before)).Where(r => r.EntityType == "agent.tool").ToList();
+        return (answer, (await RowsAfterAsync(w.Db, before)).Where(r => r.EntityType == "agent.tool").ToList());
+    }
+
+    private static async Task<List<AuditEvent>> CallAsync(World w, ICurrentUser user, string tool, object args,
+        ILearningsStore? learnings = null, bool lookups = true)
+    {
+        var (_, rows) = await RunAsync(w, user, tool, args, learnings, lookups);
         Assert.NotEmpty(rows);
         return rows;
     }
 
-    private sealed record ToolCase(Kit.User Caller, string Tool, object Args, Guid? Key, bool Ok);
+    private sealed record ToolCase(string Tool, object Args, Guid Key, bool Ok);
 
-    private static ToolCase Case(World w, string name) => name switch
+    private static object Permissions(World w, params string[] keys) => new
     {
-        // The owner's own calls on their private records.
-        "owner updates their skill by id" => new(w.Owner, "update_skill",
+        user_id = w.Target.ToString(),
+        permissions = keys.Select(k => (object)new { tool_domain = k, can_read = true }).ToArray(),
+    };
+
+    // The owner's own calls naming their own private records, refused ones included.
+    private static ToolCase OwnerCase(World w, string name) => name switch
+    {
+        "updates their skill by id" => new("update_skill",
             new { skill_id = w.MineSkill.AiPromptSkillId.ToString(), content = "# zq-new-content" }, w.MineSkill.AiPromptSkillId, true),
-        "owner updates their skill by name" => new(w.Owner, "update_skill",
+        "updates their skill by name" => new("update_skill",
             new { name = "zq-private-guide", new_name = "zq-renamed-guide", priority = 5 }, w.MineSkill.AiPromptSkillId, true),
-        "owner deletes their skill" => new(w.Owner, "delete_skill", new { name = "zq-private-guide" }, w.MineSkill.AiPromptSkillId, true),
-        "owner changes their hub spec (refused)" => new(w.Owner, "update_spec",
-            new { spec_id = w.MineSpec.AiApiSpecId.ToString(), base_url = "https://zq-new-host.example.test" }, w.MineSpec.AiApiSpecId, false),
-        "owner restricts a user on their connections" => new(w.Owner, "set_user_permissions", new
-        {
-            user_id = w.Target.ToString(),
-            permissions = new object[]
-            {
-                new { tool_domain = "integration:zq-private-billing", can_read = true },
-                new { tool_domain = "mcp:zq-private-srv", can_read = false },
-                new { tool_domain = "api:zq-private-api", can_read = true },
-            },
-        }, w.Mine.IntegrationId, true),
-        // Another admin naming the owner's records: refused, answered as missing, and still recorded.
-        "another admin updates the hidden skill (refused)" => new(w.Other, "update_skill",
-            new { skill_id = w.MineSkill.AiPromptSkillId.ToString(), content = "# zq-probe" }, w.MineSkill.AiPromptSkillId, false),
-        "another admin creates a skill with the hidden name (refused)" => new(w.Other, "create_skill",
+        "deletes their skill" => new("delete_skill", new { name = "zq-private-guide" }, w.MineSkill.AiPromptSkillId, true),
+        "creates a skill with their skill's name (refused)" => new("create_skill",
             new { name = "zq-private-guide", content = "# zq-probe" }, w.MineSkill.AiPromptSkillId, false),
-        "another admin deletes the hidden spec by name (refused)" => new(w.Other, "delete_spec",
-            new { api = "zq-private-api" }, w.MineSpec.AiApiSpecId, false),
-        "another admin creates a spec with the hidden name (refused)" => new(w.Other, "create_spec",
-            new { api = "ZQ-PRIVATE-API", content = "openapi: 3.0.0" }, w.MineSpec.AiApiSpecId, false),
-        "another admin restricts a user on the hidden server (refused)" => new(w.Other, "set_user_permissions", new
-        {
-            user_id = w.Target.ToString(), permissions = new object[] { new { tool_domain = "mcp:zq-private-srv", can_read = true } },
-        }, w.MineServer.McpServerId, false),
-        "another admin calls the hidden server" => new(w.Other, "mcp_call",
-            new { server = "zq-private-srv", tool = "zq-wipe", arguments = new { } }, w.MineServer.McpServerId, false),
+        "changes their hub spec (refused)" => new("update_spec",
+            new { spec_id = w.MineSpec.AiApiSpecId.ToString(), base_url = "https://zq-new-host.example.test" }, w.MineSpec.AiApiSpecId, false),
+        "restricts a user on their connections" => new("set_user_permissions",
+            Permissions(w, "integration:zq-private-billing", "mcp:zq-private-srv", "api:zq-private-api"), w.Mine.IntegrationId, true),
+        // Another owner's key first: the row is still keyed by the caller's own, the only one the caller can see.
+        "restricts a user naming another owner's integration first (refused)" => new("set_user_permissions",
+            Permissions(w, "integration:zq-second-billing", "integration:zq-private-billing"), w.Mine.IntegrationId, false),
+        "calls their server with no tool (refused)" => new("mcp_call", new { server = "zq-private-srv" }, w.MineServer.McpServerId, false),
+        "calls their server with a blank tool (refused)" => new("mcp_call",
+            new { server = " zq-private-srv ", tool = " ", arguments = new { note = "zq-argument" } }, w.MineServer.McpServerId, false),
+        "calls their deleted server (refused)" => new("mcp_call",
+            new { server = "zq-gone-srv", tool = "zq-wipe", arguments = new { note = "zq-argument" } }, w.GoneServer.McpServerId, false),
+        "runs an operation of their deleted integration (refused)" => new("execute_operation",
+            new { operation_id = "zq-gone-op", body = new { note = "zq-argument" } }, w.GoneIntegration.IntegrationId, false),
+        "runs an operation of their deleted spec (refused)" => new("execute_operation",
+            new { operation_id = " ZQ-DELETED-OP " }, w.Mine.IntegrationId, false),
         _ => throw new ArgumentOutOfRangeException(nameof(name)),
     };
 
     [Theory]
-    [InlineData("owner updates their skill by id")]
-    [InlineData("owner updates their skill by name")]
-    [InlineData("owner deletes their skill")]
-    [InlineData("owner changes their hub spec (refused)")]
-    [InlineData("owner restricts a user on their connections")]
-    [InlineData("another admin updates the hidden skill (refused)")]
-    [InlineData("another admin creates a skill with the hidden name (refused)")]
-    [InlineData("another admin deletes the hidden spec by name (refused)")]
-    [InlineData("another admin creates a spec with the hidden name (refused)")]
-    [InlineData("another admin restricts a user on the hidden server (refused)")]
-    [InlineData("another admin calls the hidden server")]
-    public async Task A_chat_tools_record_of_a_call_naming_a_hidden_record_is_kept_from_another_admin(string name)
+    [InlineData("updates their skill by id")]
+    [InlineData("updates their skill by name")]
+    [InlineData("deletes their skill")]
+    [InlineData("creates a skill with their skill's name (refused)")]
+    [InlineData("changes their hub spec (refused)")]
+    [InlineData("restricts a user on their connections")]
+    [InlineData("restricts a user naming another owner's integration first (refused)")]
+    [InlineData("calls their server with no tool (refused)")]
+    [InlineData("calls their server with a blank tool (refused)")]
+    [InlineData("calls their deleted server (refused)")]
+    [InlineData("runs an operation of their deleted integration (refused)")]
+    [InlineData("runs an operation of their deleted spec (refused)")]
+    public async Task The_owners_call_naming_their_private_record_is_kept_from_every_other_admin(string name)
     {
         var w = await WorldAsync();
         await using var _ = w.Db;
-        var c = Case(w, name);
+        var c = OwnerCase(w, name);
 
-        var rows = await CallAsync(w, c.Caller, c.Tool, c.Args);
+        var rows = await CallAsync(w, w.Owner, c.Tool, c.Args);
 
         Assert.All(rows, r => Assert.Equal(c.Key, r.EntityId));
         Assert.Equal(c.Ok, rows[0].AfterJson!.Contains("\"ok\":true"));
-        // The owner reads the record whole: nothing is masked, since everything it names is theirs.
-        Assert.DoesNotContain(ToolAuditTarget.MaskedMarker, rows[0].AfterJson);
+        // The owner reads their record whole: it holds what they wrote.
         var (own, ownEvents) = await TrailAsync(w.Db, w.Owner);
         Assert.All(rows, r => Assert.Contains(r.AuditEventId, ownEvents));
         Assert.Contains(c.Tool, own);
+        Assert.Contains("zq-", own, StringComparison.OrdinalIgnoreCase);
 
-        // Another admin (the caller included, when it was them) reads nothing of it.
-        var (seen, seenEvents) = await TrailAsync(w.Db, w.Other);
-        Assert.DoesNotContain(rows, r => seenEvents.Contains(r.AuditEventId));
-        Assert.DoesNotContain("zq-", seen);
-        Assert.DoesNotContain("ZQ-", seen);
-        Assert.DoesNotContain(c.Key!.Value.ToString(), seen);
+        foreach (var reader in new[] { w.Other, w.Second })
+        {
+            var (seen, seenEvents) = await TrailAsync(w.Db, reader);
+            Assert.DoesNotContain(rows, r => seenEvents.Contains(r.AuditEventId));
+            Assert.DoesNotContain("zq-", seen, StringComparison.OrdinalIgnoreCase);
+            Assert.DoesNotContain(c.Key.ToString(), seen);
+        }
+    }
+
+    // A record hidden from the caller does not exist for them (T6): a call naming it is recorded exactly as the same call
+    // naming nothing. Pairs of calls by another admin, the same but for the name: (name of a hidden record, name of none).
+    private static (string Tool, Func<string, object> Args, string Hidden, string Absent) ProbeCase(World w, string name) => name switch
+    {
+        "update a hidden skill by id" => ("update_skill", v => new { skill_id = v, content = "# probe" },
+            w.MineSkill.AiPromptSkillId.ToString(), Guid.NewGuid().ToString()),
+        "update a hidden skill by name" => ("update_skill", v => new { name = v, new_name = "probe-renamed" }, "zq-private-guide", "zq-absent-guide"),
+        "delete a hidden skill" => ("delete_skill", v => new { name = v }, "zq-private-guide", "zq-absent-guide"),
+        "create a skill with a hidden name and invalid content" => ("create_skill", v => new { name = v, content = "   " },
+            "zq-private-guide", "zq-absent-guide"),
+        "update a hidden spec by id" => ("update_spec", v => new { spec_id = v, base_url = "https://probe.example.test" },
+            w.MineSpec.AiApiSpecId.ToString(), Guid.NewGuid().ToString()),
+        "delete a hidden spec by api" => ("delete_spec", v => new { api = v }, "zq-private-api", "zq-absent-api"),
+        "restrict a user on a hidden integration" => ("set_user_permissions", v => Permissions(w, v),
+            "integration:zq-private-billing", "integration:zq-absent-billing"),
+        "restrict a user on a hidden server" => ("set_user_permissions", v => Permissions(w, v), "mcp:zq-private-srv", "mcp:zq-absent-srv"),
+        "restrict a user on a hidden api" => ("set_user_permissions", v => Permissions(w, v), "api:zq-private-api", "api:zq-absent-api"),
+        "restrict a user on a deleted hidden server" => ("set_user_permissions", v => Permissions(w, v), "mcp:zq-gone-srv", "mcp:zq-absent-srv"),
+        "call a hidden server" => ("mcp_call", v => new { server = v, tool = "zq-wipe", arguments = new { } }, "zq-private-srv", "zq-absent-srv"),
+        "call a hidden server with a blank tool" => ("mcp_call", v => new { server = v, tool = " " }, "zq-private-srv", "zq-absent-srv"),
+        "call a deleted hidden server" => ("mcp_call", v => new { server = v, tool = "zq-wipe" }, "zq-gone-srv", "zq-absent-srv"),
+        "run a hidden operation" => ("execute_operation", v => new { operation_id = v }, "zq-private-op", "zq-absent-op"),
+        "run an operation of a deleted hidden integration" => ("execute_operation", v => new { operation_id = v }, "zq-gone-op", "zq-absent-op"),
+        "run an operation of a deleted hidden spec" => ("execute_operation", v => new { operation_id = v }, "zq-deleted-op", "zq-absent-op"),
+        _ => throw new ArgumentOutOfRangeException(nameof(name)),
+    };
+
+    [Theory]
+    [InlineData("update a hidden skill by id")]
+    [InlineData("update a hidden skill by name")]
+    [InlineData("delete a hidden skill")]
+    [InlineData("create a skill with a hidden name and invalid content")]
+    [InlineData("update a hidden spec by id")]
+    [InlineData("delete a hidden spec by api")]
+    [InlineData("restrict a user on a hidden integration")]
+    [InlineData("restrict a user on a hidden server")]
+    [InlineData("restrict a user on a hidden api")]
+    [InlineData("restrict a user on a deleted hidden server")]
+    [InlineData("call a hidden server")]
+    [InlineData("call a hidden server with a blank tool")]
+    [InlineData("call a deleted hidden server")]
+    [InlineData("run a hidden operation")]
+    [InlineData("run an operation of a deleted hidden integration")]
+    [InlineData("run an operation of a deleted hidden spec")]
+    public async Task A_call_naming_a_record_hidden_from_the_caller_reads_as_one_naming_nothing(string name)
+    {
+        var w = await WorldAsync();
+        await using var _ = w.Db;
+        var (tool, args, hidden, absent) = ProbeCase(w, name);
+
+        var (probeAnswer, probeRows) = await RunAsync(w, w.Other, tool, args(hidden));
+        var (controlAnswer, controlRows) = await RunAsync(w, w.Other, tool, args(absent));
+
+        // The caller gets the same answer, and the trail holds the same row: unkeyed, the arguments as written.
+        Assert.Equal(controlAnswer.Result.GetRawText(), probeAnswer.Result.GetRawText().Replace(hidden, absent));
+        var probe = Assert.Single(probeRows);
+        var control = Assert.Single(controlRows);
+        Assert.Null(probe.EntityId);
+        Assert.Null(control.EntityId);
+        Assert.Equal((control.UserId, control.Action), (probe.UserId, probe.Action));
+        Assert.Equal(control.AfterJson, probe.AfterJson!.Replace(hidden, absent));
+        Assert.Contains(hidden, probe.AfterJson);
+
+        // Every reader sees both or neither: the caller (their own rows included), another admin, and the owner.
+        foreach (var reader in new[] { w.Other, w.Second, w.Owner })
+        {
+            var (_, events) = await TrailAsync(w.Db, reader);
+            Assert.Contains(control.AuditEventId, events);
+            Assert.Contains(probe.AuditEventId, events);
+        }
+        var mine = await w.Db.AuditEvents.AsNoTracking().Where(e => e.UserId == w.Other.UserId && e.EntityType == "agent.tool")
+            .Select(e => e.AuditEventId).ToListAsync();
+        Assert.Equal(new[] { probe.AuditEventId, control.AuditEventId }.Order(), mine.Order());
+    }
+
+    // Skill and spec names are unique among live ones whoever can see them, so a create or a rename onto a name only a
+    // hidden record holds is refused where a free name would succeed. Its row would tell its readers the record exists:
+    // none is written. Onto a name a record the caller can see holds, the refusal is recorded as before.
+    [Theory]
+    [InlineData("create_skill")]
+    [InlineData("create_spec")]
+    [InlineData("update_skill")]
+    public async Task A_create_or_rename_refused_over_a_hidden_holder_leaves_no_row(string tool)
+    {
+        var w = await WorldAsync();
+        await using var _ = w.Db;
+        var visibleHolder = new AiApiSpec
+        {
+            AiApiSpecId = Guid.NewGuid(), Api = "visible-api", Content = "openapi: 3.0.0", AuthType = "none", IsActive = true,
+        };
+        w.Db.AiApiSpecs.Add(visibleHolder);
+        await w.Db.SaveChangesAsync();
+        w.Db.ChangeTracker.Clear();
+        Func<string, object> args = tool switch
+        {
+            "create_skill" => v => new { name = v, content = "# probe" },
+            "create_spec" => v => new { api = v.ToUpperInvariant(), content = "openapi: 3.0.0" },
+            _ => v => new { name = "global-guide", new_name = v },
+        };
+        var (hiddenName, visibleName) = tool == "create_spec" ? ("zq-private-api", "visible-api") : ("zq-private-guide", "global-guide");
+        var taken = tool == "create_spec" ? CreateSpecHandler.ApiTaken : CreateSkillHandler.NameTaken;
+        if (tool == "update_skill")
+        {
+            w.Db.AiPromptSkills.Add(new AiPromptSkill
+            {
+                AiPromptSkillId = Guid.NewGuid(), Name = "visible-guide", Content = "# Visible", Priority = 100, IsActive = true,
+            });
+            await w.Db.SaveChangesAsync();
+            w.Db.ChangeTracker.Clear();
+            visibleName = "visible-guide";
+        }
+
+        var (answer, rows) = await RunAsync(w, w.Other, tool, args(hiddenName));
+
+        Assert.False(answer.Success);
+        Assert.Equal(taken, answer.Result.GetProperty("error").GetString());
+        Assert.Empty(rows);
+        Assert.Equal("global-guide", (await w.Db.AiPromptSkills.AsNoTracking().SingleAsync(s => s.Name == "global-guide")).Name);
+
+        var (visibleAnswer, visibleRows) = await RunAsync(w, w.Other, tool, args(visibleName));
+        Assert.Equal(taken, visibleAnswer.Result.GetProperty("error").GetString());
+        var row = Assert.Single(visibleRows);
+        Assert.Null(row.EntityId);
+        var (seen, events) = await TrailAsync(w.Db, w.Second);
+        Assert.Contains(row.AuditEventId, events);
+        Assert.DoesNotContain("zq-", seen, StringComparison.OrdinalIgnoreCase);
+    }
+
+    // A name only a deleted record held is free: a create with it makes a new global skill or spec, whose record is not
+    // keyed by the old record (here the owner's own deleted private one) and stays on everyone's trail.
+    [Theory]
+    [InlineData("create_skill")]
+    [InlineData("create_spec")]
+    public async Task A_create_with_the_name_of_the_callers_deleted_private_record_is_recorded_as_a_global_one(string tool)
+    {
+        var w = await WorldAsync();
+        await using var _ = w.Db;
+        w.Db.AiPromptSkills.Add(new AiPromptSkill
+        {
+            AiPromptSkillId = Guid.NewGuid(), Name = "zq-old-guide", Content = "# Old", Priority = 100,
+            IntegrationId = w.Mine.IntegrationId, IsActive = false,
+        });
+        await w.Db.SaveChangesAsync();
+        w.Db.ChangeTracker.Clear();
+        object args = tool == "create_skill"
+            ? new { name = "zq-old-guide", content = "# New global" }
+            : new { api = "zq-deleted-api", content = "openapi: 3.0.0" };
+
+        var row = Assert.Single(await CallAsync(w, w.Owner, tool, args));
+
+        Assert.Contains("\"ok\":true", row.AfterJson);
+        Assert.Null(row.EntityId);
+        var (_, events) = await TrailAsync(w.Db, w.Other);
+        Assert.Contains(row.AuditEventId, events);
+    }
+
+    // Owner-only names are unique per owner, so two owners may each have a private record by one name. Each owner's
+    // record of their own call keeps the name as written, keyed by their own record, and neither reads the other's.
+    [Fact]
+    public async Task Two_owners_private_records_with_one_name_keep_each_owners_rows_whole_and_apart()
+    {
+        var w = await WorldAsync();
+        await using var _ = w.Db;
+        var secondSame = Integration("zq-private-billing", ConnectionOrigin.Hub, ConnectionVisibility.OwnerOnly, w.Second.UserId);
+        var secondServer = Server("zq-private-srv", ConnectionVisibility.OwnerOnly, w.Second.UserId);
+        w.Db.Integrations.Add(secondSame);
+        w.Db.McpServers.Add(secondServer);
+        await w.Db.SaveChangesAsync();
+        w.Db.ChangeTracker.Clear();
+        object Restrict() => Permissions(w, "integration:zq-private-billing", "mcp:zq-private-srv");
+        object Call() => new { server = "zq-private-srv", tool = " " };
+
+        var ownerRows = new[]
+        {
+            Assert.Single(await CallAsync(w, w.Owner, "set_user_permissions", Restrict())),
+            Assert.Single(await CallAsync(w, w.Owner, "mcp_call", Call())),
+        };
+        var secondRows = new[]
+        {
+            Assert.Single(await CallAsync(w, w.Second, "set_user_permissions", Restrict())),
+            Assert.Single(await CallAsync(w, w.Second, "mcp_call", Call())),
+        };
+
+        Assert.Equal(new Guid?[] { w.Mine.IntegrationId, w.MineServer.McpServerId }, ownerRows.Select(r => r.EntityId));
+        Assert.Equal(new Guid?[] { secondSame.IntegrationId, secondServer.McpServerId }, secondRows.Select(r => r.EntityId));
+        Assert.Contains("\"ok\":true", ownerRows[0].AfterJson);
+        Assert.Contains("\"ok\":true", secondRows[0].AfterJson);
+        foreach (var row in ownerRows.Concat(secondRows))
+        {
+            Assert.Contains("zq-private-", row.AfterJson);
+            Assert.DoesNotContain("[hidden]", row.AfterJson);
+        }
+
+        var (_, ownerEvents) = await TrailAsync(w.Db, w.Owner);
+        var (secondSeen, secondEvents) = await TrailAsync(w.Db, w.Second);
+        var (otherSeen, otherEvents) = await TrailAsync(w.Db, w.Other);
+        Assert.All(ownerRows, r => Assert.Contains(r.AuditEventId, ownerEvents));
+        Assert.All(secondRows, r => Assert.DoesNotContain(r.AuditEventId, ownerEvents));
+        Assert.All(secondRows, r => Assert.Contains(r.AuditEventId, secondEvents));
+        Assert.All(ownerRows, r => Assert.DoesNotContain(r.AuditEventId, secondEvents));
+        Assert.DoesNotContain(w.Mine.IntegrationId.ToString(), secondSeen);
+        Assert.All(ownerRows.Concat(secondRows), r => Assert.DoesNotContain(r.AuditEventId, otherEvents));
+        Assert.DoesNotContain("zq-", otherSeen, StringComparison.OrdinalIgnoreCase);
     }
 
     [Theory]
@@ -438,16 +773,8 @@ public class HiddenAuditWritersTests
         var (tool, args, marker) = name switch
         {
             "global skill" => ("update_skill", (object)new { name = "global-guide", content = "# visible-content" }, "visible-content"),
-            "visible targets" => ("set_user_permissions", new
-            {
-                user_id = w.Target.ToString(),
-                permissions = new object[]
-                {
-                    new { tool_domain = "integration:shared-billing", can_read = true },
-                    new { tool_domain = "integration:legacy-billing", can_read = false },
-                    new { tool_domain = "mcp:shared-srv", can_read = true },
-                },
-            }, "shared-srv"),
+            "visible targets" => ("set_user_permissions",
+                Permissions(w, "integration:shared-billing", "integration:legacy-billing", "mcp:shared-srv"), "shared-srv"),
             _ => ("create_credential", new { name = "visible-credential", password = "secret-value-1" }, "visible-credential"),
         };
 
@@ -456,7 +783,6 @@ public class HiddenAuditWritersTests
         Assert.Null(row.EntityId);
         Assert.Contains(marker, row.AfterJson);
         Assert.Contains("\"ok\":true", row.AfterJson);
-        Assert.DoesNotContain(ToolAuditTarget.MaskedMarker, row.AfterJson);
         // Secret arguments stay redacted.
         Assert.DoesNotContain("secret-value-1", row.AfterJson);
         var (seen, events) = await TrailAsync(w.Db, w.Second);
@@ -464,69 +790,56 @@ public class HiddenAuditWritersTests
         Assert.Contains(marker, seen);
     }
 
-    // A corrected retry is a call of its own: its record is keyed by what the corrected arguments name.
+    // A corrected retry is a call of its own: its record is keyed by what the corrected arguments name, for the caller. The
+    // owner's retry onto their skill is kept from other admins; another admin's retry onto it reads as a retry onto none.
     [Fact]
-    public async Task A_corrected_retry_onto_a_hidden_record_is_kept_from_another_admin()
+    public async Task A_corrected_retry_is_keyed_by_what_it_names_for_the_caller()
     {
         var w = await WorldAsync();
         await using var _ = w.Db;
         var missing = Guid.NewGuid();
+        var alsoMissing = Guid.NewGuid();
+        object First() => new { skill_id = missing.ToString(), priority = 3 };
 
-        var rows = await CallAsync(w, w.Other, "update_skill", new { skill_id = missing.ToString(), priority = 3 },
+        var own = await CallAsync(w, w.Owner, "update_skill", First(),
             new FixPointingAt(new { skill_id = w.MineSkill.AiPromptSkillId.ToString() }));
+        var probe = await CallAsync(w, w.Other, "update_skill", First(),
+            new FixPointingAt(new { skill_id = w.MineSkill.AiPromptSkillId.ToString() }));
+        var control = await CallAsync(w, w.Other, "update_skill", First(), new FixPointingAt(new { skill_id = alsoMissing.ToString() }));
 
-        Assert.Equal(2, rows.Count);
-        Assert.Null(rows[0].EntityId);
-        Assert.Contains(missing.ToString(), rows[0].AfterJson);
-        Assert.Equal(w.MineSkill.AiPromptSkillId, rows[1].EntityId);
+        Assert.Equal(2, own.Count);
+        Assert.Null(own[0].EntityId);
+        Assert.Equal(w.MineSkill.AiPromptSkillId, own[1].EntityId);
+        Assert.Contains("\"ok\":true", own[1].AfterJson);
+        Assert.Equal(2, probe.Count);
+        Assert.Equal(2, control.Count);
+        Assert.All(probe.Concat(control), r => Assert.Null(r.EntityId));
+        Assert.Equal(control[1].AfterJson, probe[1].AfterJson!.Replace(w.MineSkill.AiPromptSkillId.ToString(), alsoMissing.ToString()));
+
         var (seen, events) = await TrailAsync(w.Db, w.Other);
-        Assert.Contains(rows[0].AuditEventId, events);
-        Assert.DoesNotContain(rows[1].AuditEventId, events);
-        Assert.DoesNotContain(w.MineSkill.AiPromptSkillId.ToString(), seen);
+        Assert.DoesNotContain(own[1].AuditEventId, events);
+        Assert.All(probe.Concat(control), r => Assert.Contains(r.AuditEventId, events));
         var (_, ownEvents) = await TrailAsync(w.Db, w.Owner);
-        Assert.Contains(rows[1].AuditEventId, ownEvents);
+        Assert.Contains(own[1].AuditEventId, ownEvents);
     }
 
-    // One row has one key: a call naming records of two owners is keyed by the caller's own (else the first named), and
-    // the other owner's names are masked in the arguments and in the error text.
+    // When what a row is about cannot be looked up, it keeps neither the arguments nor the error text.
     [Fact]
-    public async Task A_call_naming_two_owners_hidden_records_masks_the_one_the_row_is_not_keyed_by()
+    public async Task A_call_whose_records_cannot_be_looked_up_is_recorded_without_its_arguments()
     {
         var w = await WorldAsync();
         await using var _ = w.Db;
-        object Args() => new
-        {
-            user_id = w.Target.ToString(),
-            permissions = new object[]
-            {
-                new { tool_domain = "integration:zq-private-billing", can_read = true },
-                new { tool_domain = "integration:zq-second-billing", can_read = true },
-            },
-        };
 
-        // The owner names their own and the second user's (refused as unknown, and the error names it).
-        var mine = Assert.Single(await CallAsync(w, w.Owner, "set_user_permissions", Args()));
-        Assert.Equal(w.Mine.IntegrationId, mine.EntityId);
-        Assert.Contains("zq-private-billing", mine.AfterJson);
-        Assert.DoesNotContain("zq-second-billing", mine.AfterJson);
-        Assert.Contains(ToolAuditTarget.MaskedMarker, mine.AfterJson);
+        var row = Assert.Single(await CallAsync(w, w.Owner, "update_spec",
+            new { spec_id = w.MineSpec.AiApiSpecId.ToString(), base_url = "https://zq-new-host.example.test" }, lookups: false));
 
-        // Another admin names both (refused at the first): keyed by the first, the second one's masked.
-        var theirs = Assert.Single(await CallAsync(w, w.Other, "set_user_permissions", Args()));
-        Assert.Equal(w.Mine.IntegrationId, theirs.EntityId);
-        Assert.DoesNotContain("zq-second-billing", theirs.AfterJson);
-
-        var (own, ownEvents) = await TrailAsync(w.Db, w.Owner);
-        Assert.Contains(mine.AuditEventId, ownEvents);
-        Assert.Contains(theirs.AuditEventId, ownEvents);
-        Assert.DoesNotContain("zq-second-billing", own);
-        foreach (var reader in new[] { w.Second, w.Other })
-        {
-            var (seen, events) = await TrailAsync(w.Db, reader);
-            Assert.DoesNotContain(mine.AuditEventId, events);
-            Assert.DoesNotContain(theirs.AuditEventId, events);
-            Assert.DoesNotContain("zq-private-billing", seen);
-        }
+        Assert.Null(row.EntityId);
+        Assert.DoesNotContain("zq-", row.AfterJson);
+        Assert.DoesNotContain(w.MineSpec.AiApiSpecId.ToString(), row.AfterJson);
+        using var body = JsonDocument.Parse(row.AfterJson!);
+        Assert.Equal(ToolAuditTarget.WithheldMarker, body.RootElement.GetProperty("arguments").GetString());
+        Assert.Equal(ToolAuditTarget.WithheldMarker, body.RootElement.GetProperty("error").GetString());
+        Assert.False(body.RootElement.GetProperty("ok").GetBoolean());
     }
 
     // ── approval ids that authorized nothing ───────────────────────────────

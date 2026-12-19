@@ -246,6 +246,9 @@ public class AiPromptSkillController : ControllerBase
                 // already fine — a half-imported directory the caller can finish is
                 // better than an all-or-nothing failure on file 40 of 41.
                 await _db.SaveChangesAsync(ct);
+                // Invalidated as soon as a skill is saved, before its row is written, as the single create and update
+                // do: a cancellation while auditing must not leave the prompt cache stale.
+                if (changed is not null) _loader.Invalidate();
 
                 // Best effort, as for the single create and update: the skill is saved, and a lost row must not answer
                 // the import as failed.
@@ -263,7 +266,6 @@ public class AiPromptSkillController : ControllerBase
             response.Results.Add(result);
         }
 
-        if (response.Created > 0 || response.Updated > 0) _loader.Invalidate();
         return response;
     }
 

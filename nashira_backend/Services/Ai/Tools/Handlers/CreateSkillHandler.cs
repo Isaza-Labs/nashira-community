@@ -38,6 +38,9 @@ public sealed class CreateSkillHandler : IToolHandler
         _loader = loader;
     }
 
+    /// <summary>The answer for a name a live skill holds (names are unique among live skills, whoever can see them).</summary>
+    internal const string NameTaken = "a skill with this name already exists";
+
     public string Name => "create_skill";
     public string Description =>
         "Creates a tenant prompt skill (system-prompt building block). Content is security-validated before " +
@@ -53,7 +56,7 @@ public sealed class CreateSkillHandler : IToolHandler
         if (await ValidateAndRecordAsync(name, content, ct) is { } validationError) return validationError;
 
         if (await _db.AiPromptSkills.AnyAsync(s => s.Name == name && s.IsActive, ct))
-            return Err("a skill with this name already exists");
+            return Err(NameTaken);
 
         var now = DateTime.UtcNow;
         var row = new SkillEntity

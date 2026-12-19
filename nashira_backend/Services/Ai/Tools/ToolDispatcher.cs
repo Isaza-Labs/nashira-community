@@ -529,18 +529,29 @@ public sealed class ToolDispatcher
         return result;
     }
 
-    // What the call's audit row is about (ToolAuditTarget): the hidden hub connection a call was answered as missing for,
-    // or the hidden skill, spec or permission target its arguments name. A lookup that fails withholds the arguments.
-    private async Task<ToolAuditTarget> AuditTargetAsync(string toolName, JsonElement args, HubToolCall? hidden, CancellationToken ct)
+    // What the call's audit row is about (ToolAuditTarget), decided from what the caller can see: a hub connection the
+    // call was answered as missing for is its key only while the caller can see it (one that went away while the gate
+    // handled the call). Someone else's owner-only connection is a missing one to the caller, so the row of a call on it
+    // is decided from the arguments, exactly as a call on a name that names nothing. A lookup that fails withholds the
+    // arguments.
+    private async Task<ToolAuditTarget> AuditTargetAsync(string toolName, JsonElement args, HubToolCall? answeredMissing, CancellationToken ct)
     {
-        if (hidden is not null) return ToolAuditTarget.Connection(hidden.Connection.Id);
+        if (answeredMissing is not null && ConnectionAccess.CanSee(answeredMissing.Connection, _user))
+            return ToolAuditTarget.Keyed(answeredMissing.Connection.Id);
         if (!ToolAuditTarget.Applies(toolName)) return ToolAuditTarget.None;
         if (_sp?.GetService(typeof(Data.Db.AppDbContext)) is not Data.Db.AppDbContext db) return ToolAuditTarget.Unresolved;
         try
         {
-            return await ToolAuditTarget.ResolveAsync(db, _user, toolName, args, ct);
+            return await ToolAuditTarget.ResolveAsync(db, _sp.GetService(typeof(Specs.IApiSpecIndex)) as Specs.IApiSpecIndex,
+                _user, toolName, args, ct);
         }
-        catch (Exception ex) when (!ct.IsCancellationRequested)
+        catch (Exception ex) when (CallerCancellation.Applies(ct))
+        {
+            // The caller stopped waiting: cancellation, not a lookup failure.
+            CallerCancellation.Throw(ex, ct);
+            throw;
+        }
+        catch (Exception ex)
         {
             _logger.LogWarning("audit.tool.target_unresolved tool={Tool} error={Error}", toolName, ex.GetType().Name);
             return ToolAuditTarget.Unresolved;
@@ -549,12 +560,19 @@ public sealed class ToolDispatcher
 
     private async Task AuditAsync(string toolName, JsonElement args, bool ok, string? error, ToolAuditTarget target, CancellationToken ct)
     {
+        // Refused because a record hidden from the caller holds the name the call asked for: a row would tell its readers
+        // the record exists, which a free name never does. The log line keeps it for operators.
+        if (target.Omits(error))
+        {
+            _logger.LogInformation("audit.tool.omitted tool={Tool} reason=hidden_holder", toolName);
+            return;
+        }
         try
         {
             // Redacted, not raw: `set_secret` takes the value and `create_credential`
             // takes a password, so auditing the arguments verbatim wrote plaintext
             // secrets into the one table built to be handed to an auditor.
-            // Keyed by what it is about, and masked where it names another owner's record (ToolAuditTarget).
+            // Keyed by the caller's own hidden record it is about (ToolAuditTarget).
             await _audit.LogAsync("agent.tool", entityId: target.EntityId, action: toolName,
                 before: null,
                 after: new { arguments = Conversation.ToolTelemetry.Redact(target.Arguments(args)), ok, error = target.Error(error) }, ct);
