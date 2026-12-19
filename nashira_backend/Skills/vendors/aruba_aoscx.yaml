@@ -1,0 +1,150 @@
+platform: aruba_aoscx
+description: Aruba AOS-CX switches. Running configuration with startup persistence and checkpoint rollback.
+commands:
+  - intent: show_version
+    command: show version
+    description: Software version, model and uptime.
+  - intent: show_running_config
+    command: show running-config
+    description: Active configuration.
+  - intent: show_startup_config
+    command: show startup-config
+    description: Saved startup configuration.
+  - intent: show_interfaces
+    command: show interface
+    description: Per-interface state and counters.
+  - intent: show_interfaces_brief
+    command: show interface brief
+    description: One line per interface with status.
+  - intent: show_ip_interfaces
+    command: show ip interface brief
+    description: Interface addresses and link state.
+  - intent: show_arp
+    command: show arp
+    description: ARP table.
+  - intent: show_mac_table
+    command: show mac-address-table
+    description: Learned MAC addresses per VLAN and port.
+  - intent: show_lldp_neighbors
+    command: show lldp neighbor-info
+    description: LLDP neighbours.
+  - intent: show_route_table
+    command: show ip route
+    description: IPv4 routing table.
+  - intent: show_bgp_summary
+    command: show bgp ipv4 unicast summary
+    description: BGP peer summary.
+  - intent: show_ospf_neighbors
+    command: show ip ospf neighbors
+    description: OSPF adjacencies.
+  - intent: show_vlans
+    command: show vlan
+    description: VLANs and member ports.
+  - intent: show_inventory
+    command: show system
+    description: System inventory and serial numbers.
+  - intent: show_cpu
+    command: show system resource-utilization
+    description: CPU and memory utilization.
+  - intent: show_memory
+    command: show system resource-utilization
+    description: Memory utilization.
+  - intent: show_logs
+    command: show logging
+    description: Syslog buffer contents.
+  - intent: show_clock
+    command: show clock
+    description: System date and time.
+  - intent: show_users
+    command: show user-list
+    description: Configured users and their group names.
+  - intent: show_interface_errors
+    command: show interface
+    description: Per-interface statistics including errors and drops.
+  - intent: show_interface_counters
+    command: show interface
+    description: Per-interface packet and byte counters.
+  - intent: show_spanning_tree
+    command: show spanning-tree
+    description: Spanning-tree state.
+  - intent: show_etherchannel
+    command: show lag
+    description: LAG bundle and member status.
+  - intent: show_port_security
+    command: show port-access port-security interface all port-statistics
+    description: Port security statistics for all interfaces.
+  - intent: show_qos
+    command: show qos queue-profile
+    description: QoS queue profiles and their status.
+  - intent: show_policy_map
+    command: show policy
+    description: Configured policies.
+  - intent: show_vrf
+    command: show vrf
+    description: VRF definitions and interfaces.
+  - intent: show_bgp_neighbors
+    command: show bgp ipv4 unicast neighbors
+    description: Detailed BGP neighbor state.
+  - intent: show_bgp_evpn
+    command: show bgp l2vpn evpn summary
+    description: EVPN peer summary.
+  - intent: show_ospf_interface
+    command: show ip ospf interface
+    description: OSPF interface parameters and state.
+  - intent: show_ntp
+    command: show ntp status
+    description: NTP synchronization status.
+  - intent: show_aaa
+    command: show aaa authentication
+    description: Login authentication methods and settings.
+  - intent: show_snmp
+    command: show snmp system
+    description: SNMP system description, location and contact.
+  - intent: show_ha_status
+    command: show vsx status
+    description: Peer and inter-switch link state on VSX pairs.
+  - intent: show_license
+    command: show feature-pack
+    description: Feature pack subscription and activation status.
+  - intent: show_boot
+    command: show images
+    description: Installed software images and default boot image.
+  - intent: show_transceiver
+    command: show interface transceiver
+    description: Transceiver diagnostics.
+  - intent: show_power
+    command: show environment power-supply
+    description: Power supply status.
+  - intent: show_fan
+    command: show environment fan
+    description: Fan tray status and speed.
+  - intent: show_temperature
+    command: show environment temperature
+    description: Temperature sensor readings.
+  - intent: show_logging
+    command: show logging
+    description: Syslog buffer contents.
+  - intent: show_config_diff
+    command: checkpoint diff startup-config running-config
+    description: Differences between startup and running configurations.
+  - intent: show_archive
+    command: show checkpoint
+    description: Saved checkpoints and their creation times on AOS-CX 10.08 and later.
+  - intent: show_rollback
+    command: show checkpoint
+    description: Available configuration checkpoints on AOS-CX 10.08 and later.
+  - intent: show_tech
+    command: show tech all
+    description: Diagnostic output for all supported components.
+  - intent: save_config
+    command: write memory
+    description: Save running configuration to startup.
+    read_only: false
+  - intent: archive_config
+    command: copy running-config checkpoint nashira-pre-change
+    description: Create the pre-change checkpoint after verifying the name is unused.
+    read_only: false
+  - intent: rollback_config
+    command: checkpoint rollback nashira-pre-change
+    description: Restore the checkpoint only after verifying it matches the approved pre-change snapshot.
+    read_only: false

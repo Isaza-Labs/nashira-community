@@ -1,0 +1,130 @@
+platform: aruba_osswitch
+description: ArubaOS-Switch (ProCurve) switches. Legacy CLI; write memory persists config.
+commands:
+  - intent: show_version
+    command: show version
+    description: Software version and uptime.
+  - intent: show_running_config
+    command: show running-config
+    description: Active configuration.
+  - intent: show_startup_config
+    command: show config
+    description: Saved startup configuration.
+  - intent: show_interfaces
+    command: show interfaces
+    description: Port counters including receive errors and transmit drops. Use show_interfaces_brief for link state.
+  - intent: show_interfaces_brief
+    command: show interfaces brief
+    description: One line per interface with status.
+  - intent: show_ip_interfaces
+    command: show ip
+    description: IP addresses by VLAN.
+  - intent: show_arp
+    command: show arp
+    description: ARP table.
+  - intent: show_mac_table
+    command: show mac-address
+    description: Learned MAC addresses per port.
+  - intent: show_lldp_neighbors
+    command: show lldp info remote-device
+    description: LLDP neighbours.
+  - intent: show_route_table
+    command: show ip route
+    description: IPv4 routing table.
+  - intent: show_bgp_summary
+    command: show ip bgp summary
+    description: BGP peer summary.
+  - intent: show_ospf_neighbors
+    command: show ip ospf neighbor
+    description: OSPF adjacencies.
+  - intent: show_vlans
+    command: show vlan
+    description: VLANs and member ports.
+  - intent: show_inventory
+    command: show system
+    description: System inventory and serial numbers.
+  - intent: show_cpu
+    command: show cpu
+    description: CPU utilization.
+  - intent: show_memory
+    command: show system
+    description: Total and free memory in the general system information.
+  - intent: show_logs
+    command: show logging
+    description: Syslog buffer contents.
+  - intent: show_clock
+    command: show time
+    description: System date and time.
+  - intent: show_users
+    command: show ip ssh
+    description: SSH service status and active sessions.
+  - intent: show_interface_errors
+    command: show interfaces
+    description: Interface error counters.
+  - intent: show_interface_counters
+    command: show interfaces
+    description: Per-interface packet and byte counters.
+  - intent: show_spanning_tree
+    command: show spanning-tree
+    description: Spanning-tree state.
+  - intent: show_etherchannel
+    command: show trunks
+    description: Trunk groups and member ports.
+  - intent: show_port_security
+    command: show port-security
+    description: Port-security configuration and violations.
+  - intent: show_storm_control
+    command: show fault-finder broadcast-storm
+    description: Broadcast storm thresholds and configured actions.
+  - intent: show_qos
+    command: show qos port-priority
+    description: Source port priority settings.
+  - intent: show_policy_map
+    command: show policy config
+    description: Configured policies and their statements.
+  - intent: show_bgp_neighbors
+    command: show ip bgp neighbor
+    description: Detailed BGP neighbor state.
+  - intent: show_ospf_interface
+    command: show ip ospf interface
+    description: OSPF interface parameters and state.
+  - intent: show_ntp
+    command: show ntp status
+    description: NTP synchronization status.
+  - intent: show_aaa
+    command: show authentication
+    description: Login authentication methods.
+  - intent: show_snmp
+    command: show snmp-server
+    description: SNMP agent configuration.
+  - intent: show_ha_status
+    command: show redundancy
+    description: Redundancy role and peer state.
+  - intent: show_boot
+    command: show flash
+    description: Primary and secondary software images and default boot image.
+  - intent: show_transceiver
+    command: show interfaces transceiver
+    description: Transceiver diagnostics.
+  - intent: show_power
+    command: show system power-supply
+    description: Chassis power supply status.
+  - intent: show_poe
+    command: show power-over-ethernet brief
+    description: Per-port PoE status and power draw.
+  - intent: show_fan
+    command: show system fans
+    description: Fan status.
+  - intent: show_temperature
+    command: show system temperature
+    description: Temperature sensor readings.
+  - intent: show_logging
+    command: show logging
+    description: Syslog buffer contents.
+  - intent: show_tech
+    command: show tech
+    description: Switch operating data and configuration for troubleshooting.
+  - intent: save_config
+    command: write memory
+    description: Save running configuration to startup.
+    read_only: false

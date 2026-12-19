@@ -4,10 +4,10 @@ using nashira_backend.Data.Models;
 
 namespace nashira_backend.Services.Ai.Seed;
 
-// Seeds the shipped vendor/platform guides (KnowledgeSeed/*.md) as knowledge
+// Seeds the shipped guides and runbooks (KnowledgeSeed/**/*.md) as knowledge
 // articles once, at boot.
 //
-// These came from netora_agent, where they were three hard-coded tools
+// The original guides came from netora_agent, where they were three hard-coded tools
 // (get_nokia_knowledge / get_ansible_knowledge / get_awx_docs). The .NET port
 // replaced those with a generic, data-driven knowledge base — which is a better
 // shape, but leaves the content stranded unless it is loaded. This closes that
@@ -17,13 +17,23 @@ namespace nashira_backend.Services.Ai.Seed;
 // articles are left untouched — an operator may have edited them on purpose.
 public static class KnowledgeSeedService
 {
-    // Filename stem -> tags. Tags drive search relevance, so they are curated
-    // rather than derived from the file name.
-    private static readonly Dictionary<string, string[]> TagsByStem = new(StringComparer.OrdinalIgnoreCase)
+    // Key tags by relative path so unrelated articles can share a filename.
+    private static readonly Dictionary<string, string[]> TagsByPath = new(StringComparer.OrdinalIgnoreCase)
     {
         ["nokia_srlinux_guide"] = ["nokia", "sr-linux", "srlinux", "vendor", "cli", "configuration"],
         ["ansible_playbook_guide"] = ["ansible", "playbook", "automation", "yaml", "awx"],
         ["awx_guide"] = ["awx", "ansible-tower", "automation", "jobs", "inventory"],
+        // Network runbooks (KnowledgeSeed/runbooks/*.md)
+        ["runbooks/bgp-flap"] = ["bgp", "troubleshooting", "runbook", "routing"],
+        ["runbooks/interface-errors"] = ["interfaces", "troubleshooting", "runbook", "errors"],
+        ["runbooks/config-rollback"] = ["config", "rollback", "runbook", "change"],
+        ["runbooks/vlan-change"] = ["vlan", "change", "runbook", "layer2"],
+        ["runbooks/acl-change"] = ["acl", "change", "runbook", "security"],
+        ["runbooks/firewall-policy-change"] = ["firewall", "policy", "change", "runbook", "security"],
+        ["runbooks/device-unreachable"] = ["reachability", "troubleshooting", "runbook"],
+        ["runbooks/high-cpu"] = ["cpu", "troubleshooting", "runbook", "performance"],
+        ["runbooks/routing-loop"] = ["routing", "loop", "troubleshooting", "runbook"],
+        ["runbooks/ha-failover"] = ["ha", "failover", "runbook", "redundancy"],
     };
 
     public static async Task SeedAsync(IServiceScopeFactory scopes, IWebHostEnvironment env, ILogger logger, CancellationToken ct = default)
@@ -34,18 +44,26 @@ public static class KnowledgeSeedService
         using var scope = scopes.CreateScope();
         var db = scope.ServiceProvider.GetRequiredService<AppDbContext>();
 
-        var seeded = 0;
-        foreach (var file in Directory.GetFiles(dir, "*.md", SearchOption.TopDirectoryOnly).OrderBy(f => f))
+        var pendingSlugs = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var file in Directory.GetFiles(dir, "*.md", SearchOption.AllDirectories).Order(StringComparer.Ordinal))
         {
             ct.ThrowIfCancellationRequested();
             try
             {
-                var stem = Path.GetFileNameWithoutExtension(file);
-                var content = await File.ReadAllTextAsync(file, ct);
-                var title = FirstHeading(content) ?? Humanize(stem);
-                var slug = KnowledgeArticle.Slugify(stem);
-
+                var path = Path.ChangeExtension(Path.GetRelativePath(dir, file), null)
+                    .Replace(Path.DirectorySeparatorChar, '/');
+                var slug = KnowledgeArticle.Slugify(path);
                 if (await db.KnowledgeArticles.AnyAsync(a => a.Slug == slug, ct)) continue;
+
+                var content = await File.ReadAllTextAsync(file, ct);
+                var title = FirstHeading(content) ?? Humanize(Path.GetFileName(path));
+                // A nested path and a flat filename can normalize to the same slug.
+                // The database query above cannot see articles awaiting SaveChanges.
+                if (!pendingSlugs.Add(slug))
+                {
+                    logger.LogWarning("knowledge.seed.duplicate_slug file={File} slug={Slug}", file, slug);
+                    continue;
+                }
 
                 var now = DateTime.UtcNow;
                 db.KnowledgeArticles.Add(new KnowledgeArticle
@@ -54,12 +72,11 @@ public static class KnowledgeSeedService
                     Title = title,
                     Slug = slug,
                     Content = content,
-                    Tags = TagsByStem.TryGetValue(stem, out var tags) ? [.. tags] : [],
+                    Tags = TagsByPath.TryGetValue(path, out var tags) ? [.. tags] : [],
                     IsActive = true,
                     CreatedAt = now,
                     UpdatedAt = now,
                 });
-                seeded++;
             }
             catch (Exception ex)
             {
@@ -68,10 +85,10 @@ public static class KnowledgeSeedService
             }
         }
 
-        if (seeded > 0)
+        if (pendingSlugs.Count > 0)
         {
             await db.SaveChangesAsync(ct);
-            logger.LogInformation("knowledge.seed.done count={Count}", seeded);
+            logger.LogInformation("knowledge.seed.done count={Count}", pendingSlugs.Count);
         }
     }
 

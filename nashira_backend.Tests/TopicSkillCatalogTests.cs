@@ -70,6 +70,40 @@ public class TopicSkillCatalogTests
         Assert.Empty(TopicSkillCatalog.ForTool("whoami", topics));
     }
 
+    [Fact]
+    public void Base_prompt_points_to_the_shipped_network_topics_by_short_name()
+    {
+        var skills = SkillsDir();
+        var section = File.ReadLines(Path.Combine(skills, "base.md"))
+            .SkipWhile(line => line != "## Network operations").Skip(1)
+            .TakeWhile(line => !line.StartsWith("## ", StringComparison.Ordinal));
+        var text = string.Join('\n', section);
+        Assert.Contains("`load_skill`", text);
+        foreach (var name in new[] { "config-management", "change-management", "network-troubleshooting" })
+        {
+            Assert.Contains($"`{name}`", text);
+            Assert.True(File.Exists(Path.Combine(skills, name + ".md")), $"Missing skill {name}");
+        }
+    }
+
+    [Theory]
+    [InlineData("config-management", "backup del router", "device_connect")]
+    [InlineData("change-management", "ventana de mantenimiento", "promote_workflow")]
+    [InlineData("network-troubleshooting", "BGP flap", "device_ping")]
+    [InlineData("network-troubleshooting", "packet loss", "device_connect")]
+    [InlineData("network-troubleshooting", "high CPU", "device_connect")]
+    [InlineData("network-troubleshooting", "routing loop", "device_ping")]
+    [InlineData("network-troubleshooting", "HA failover", "device_connect")]
+    [InlineData("network-troubleshooting", "pérdida de paquetes", "device_ping")]
+    public void Network_topics_load_by_name_message_and_tool(string name, string message, string tool)
+    {
+        var topics = Topics("config-management.md", "change-management.md", "network-troubleshooting.md");
+        var topic = TopicSkillCatalog.Find(name, topics);
+        Assert.NotNull(topic);
+        Assert.Contains(topic.LoadKey, TopicSkillCatalog.MatchMentions(message, topics));
+        Assert.Contains(topic, TopicSkillCatalog.ForTool(tool, topics));
+    }
+
     [Theory]
     [InlineData("workflows.md")]
     [InlineData("workflows")]
