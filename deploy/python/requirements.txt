@@ -1,0 +1,18 @@
+# Python 3.12 runtime and transitive dependencies for the SSH runner.
+bcrypt==5.1.0
+cffi==2.1.1
+cryptography==51.0.1
+invoke==3.0.3
+markdown-it-py==4.4.0
+mdurl==0.1.2
+netmiko==4.8.0
+ntc_templates==9.4.1
+paramiko==5.1.0
+pycparser==3.12
+Pygments==2.21.0
+PyNaCl==1.6.2
+pyserial==3.5
+PyYAML==6.0.5
+rich==15.0.0
+scp==0.16.2
+textfsm==2.1.2

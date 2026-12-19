@@ -5,12 +5,12 @@
 FROM mcr.microsoft.com/dotnet/sdk:10.0 AS build
 WORKDIR /src
 
-COPY nashira_backend/nashira_backend.csproj nashira_backend/
-RUN dotnet restore nashira_backend/nashira_backend.csproj --runtime linux-x64
+COPY nashira_backend/nashira_backend.csproj nashira_backend/packages.lock.json nashira_backend/
+RUN dotnet restore nashira_backend/nashira_backend.csproj --locked-mode
 
 COPY nashira_backend/ nashira_backend/
 RUN dotnet publish nashira_backend/nashira_backend.csproj \
-    -c Release -o /app/publish /p:UseAppHost=false
+    -c Release --no-restore -o /app/publish /p:UseAppHost=false
 
 FROM mcr.microsoft.com/dotnet/aspnet:10.0 AS runtime
 WORKDIR /app
@@ -30,8 +30,9 @@ RUN apt-get update \
 
 # netmiko/paramiko back the SSH runner. Pinned to netmiko 4.x. This is the "system"
 # Python environment — what every execution uses unless an admin points it at another.
+COPY deploy/python/requirements.txt /usr/local/lib/nashira_python/requirements.txt
 RUN pip3 install --no-cache-dir --break-system-packages --ignore-installed \
-      "netmiko>=4,<5" "paramiko>=3" "textfsm>=1.1" "ntc-templates>=4"
+      -r /usr/local/lib/nashira_python/requirements.txt
 
 # uv builds the Python environments admins define under Admin → Python environments
 # (each with its own pinned packages, e.g. `ssh-legacy` with paramiko < 5 for devices
