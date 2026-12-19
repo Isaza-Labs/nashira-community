@@ -148,6 +148,12 @@ public class AiPromptSkillController : ControllerBase
     // means the first security rejection strands the rest half-loaded. Here a file that
     // fails validation fails alone and says so, and the caller gets a per-file verdict
     // rather than an aggregate number that hides which one broke.
+    //
+    // Self-audited, one row per skill created or changed, keyed by the skill's id with the same snapshots as a single
+    // create or update: the trail's readers leave a skill's rows out for anyone who cannot see its integration, and a
+    // row for the whole import (no entity id) would show every imported name and id to every administrator. A file
+    // that failed or was skipped changed nothing and leaves no row.
+    [SkipAudit]
     [HttpPost("import")]
     [EnableRateLimiting(RateLimitingConfiguration.WriteNormal)]
     public async Task<ActionResult<ImportSkillsResponse>> Import(
@@ -166,6 +172,7 @@ public class AiPromptSkillController : ControllerBase
         {
             var name = SkillNameFrom(file.Name);
             var result = new ImportSkillResult { Name = name };
+            (SkillEntity Skill, string Action, object? Before)? changed = null;
 
             try
             {
@@ -199,6 +206,7 @@ public class AiPromptSkillController : ControllerBase
                 }
                 else if (existing is not null)
                 {
+                    var before = Snapshot(existing);
                     existing.Content = file.Content;
                     // An import without an explicit priority must not reset one that was
                     // tuned by hand.
@@ -210,6 +218,7 @@ public class AiPromptSkillController : ControllerBase
                     result.Status = "updated";
                     result.AiPromptSkillId = existing.AiPromptSkillId;
                     response.Updated++;
+                    changed = (existing, "update", before);
                 }
                 else
                 {
@@ -230,12 +239,19 @@ public class AiPromptSkillController : ControllerBase
                     result.Status = "created";
                     result.AiPromptSkillId = row.AiPromptSkillId;
                     response.Created++;
+                    changed = (row, "create", null);
                 }
 
                 // Saved per file so one rejection cannot roll back the files that were
                 // already fine — a half-imported directory the caller can finish is
                 // better than an all-or-nothing failure on file 40 of 41.
                 await _db.SaveChangesAsync(ct);
+
+                // Best effort, as for the single create and update: the skill is saved, and a lost row must not answer
+                // the import as failed.
+                if (changed is { } c)
+                    await _audit.LogAsync("ai_prompt_skill", c.Skill.AiPromptSkillId, c.Action,
+                        before: c.Before, after: Snapshot(c.Skill), ct: ct);
             }
             catch (DomainException ex)
             {

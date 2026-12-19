@@ -15,6 +15,16 @@ namespace nashira_backend.Services.Audit;
 /// revoked included. A spec's own owner and visibility columns are not consulted: a spec has no origin, so it is
 /// never a hub connection itself, and every other read reaches it through its integration's visibility.
 /// <para>
+/// A spec or skill is classified by the integration it is bound to now, not when a row was written: unbinding one
+/// from a hidden integration (or binding it to one) shows (or hides) its older rows with it.
+/// </para>
+/// <para>
+/// The rule hides rows by key, so a writer whose row is about something hidden keys it by that thing: a chat tool's
+/// "agent.tool" row by the hidden connection, skill, spec or permission target its arguments name (ToolAuditTarget), an
+/// approval mismatch by the approval or else the call's connection, a skill import by each skill. A row with no
+/// entity id is shown to every reader.
+/// </para>
+/// <para>
 /// Only reads of row content carry this. Verifying the hash chain reads every row, hidden ones included (a filtered
 /// chain cannot be verified), and answers with counts and fixed text, never with a row's content.
 /// </para>

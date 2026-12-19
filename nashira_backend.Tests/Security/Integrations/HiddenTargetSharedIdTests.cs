@@ -1064,8 +1064,9 @@ public class HiddenTargetSharedIdTests
         var wipeCall = (await Gate().ResolveChatCallAsync("mcp_call", wipe, default))!;
         var outcome = await Gate().AuthorizeOrRequestAsync(wipeCall, await Gate().EvaluateAsync(wipeCall, ToolCallSurface.Chat, default),
             [ticket.ApprovalId, unknown, ticket.ApprovalId], conversation, default);
+        // By the id offered: an unknown one is keyed by the call's connection.
         async Task<int> Records(Guid id) => await db.AuditEvents.AsNoTracking().CountAsync(e =>
-            e.EntityType == HybridAuditEvents.Approval.EntityType && e.EntityId == id
+            e.EntityType == HybridAuditEvents.Approval.EntityType && e.AfterJson!.Contains(id.ToString())
             && (e.Action == HybridAuditEvents.Approval.Mismatch || e.Action == HybridAuditEvents.Approval.Expired));
         var cross = await Records(ticket.ApprovalId);
         var missing = await Records(unknown);

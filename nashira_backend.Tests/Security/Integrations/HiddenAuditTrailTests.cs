@@ -49,10 +49,19 @@ public class HiddenAuditTrailTests
         var legacy = Integration("legacy-billing", ConnectionOrigin.Legacy, ConnectionVisibility.Shared, null);
         var mineServer = Server("private-srv", ConnectionVisibility.OwnerOnly, owner.UserId);
         var sharedServer = Server("shared-srv", ConnectionVisibility.Shared, Guid.NewGuid());
-        db.Integrations.AddRange(mine, shared, legacy);
-        db.McpServers.AddRange(mineServer, sharedServer);
+        // Deleted ones stay hidden: their rows name them as much as before the delete.
+        var retired = Integration("retired-billing", ConnectionOrigin.Hub, ConnectionVisibility.OwnerOnly, owner.UserId);
+        retired.IsActive = false;
+        var retiredServer = Server("retired-srv", ConnectionVisibility.OwnerOnly, owner.UserId);
+        retiredServer.IsActive = false;
+        db.Integrations.AddRange(mine, shared, legacy, retired);
+        db.McpServers.AddRange(mineServer, sharedServer, retiredServer);
 
-        var hidden = new List<Row> { new("integration", mine.IntegrationId), new("mcp_server", mineServer.McpServerId) };
+        var hidden = new List<Row>
+        {
+            new("integration", mine.IntegrationId), new("mcp_server", mineServer.McpServerId),
+            new("integration", retired.IntegrationId), new("mcp_server", retiredServer.McpServerId),
+        };
         var visible = new List<Row>
         {
             new("integration", shared.IntegrationId), new("integration", legacy.IntegrationId),
@@ -158,8 +167,10 @@ public class HiddenAuditTrailTests
         async (user, entityType) =>
         {
             var r = await Http(w, user).Get(entityType: entityType, limit: 200);
-            return Assert.IsType<ListResponse<AuditEventSummary>>(Assert.IsType<OkObjectResult>(r.Result).Value)
-                .Items.Select(e => e.EntityId).ToList();
+            var page = Assert.IsType<ListResponse<AuditEventSummary>>(Assert.IsType<OkObjectResult>(r.Result).Value);
+            // The total counts what the caller may see, as the page does.
+            Assert.Equal((page.Items.Count, 200, 0), (page.Total, page.Limit, page.Offset));
+            return page.Items.Select(e => e.EntityId).ToList();
         },
         async (user, eventId) =>
         {
@@ -221,6 +232,16 @@ public class HiddenAuditTrailTests
             var own = await read.List(w.Owner, entityType);
             foreach (var row in w.Hidden.Concat(w.Visible).Where(r => entityType is null || r.EntityType == entityType))
                 Assert.Contains((Guid?)row.Id, own);
+        }
+
+        if (surface == "http")
+        {
+            // A page further in is cut from the same reduced set, and its total is that set's size.
+            var all = await read.List(w.Other, null);
+            var r = await Http(w, w.Other).Get(limit: 3, offset: 2);
+            var page = Assert.IsType<ListResponse<AuditEventSummary>>(Assert.IsType<OkObjectResult>(r.Result).Value);
+            Assert.Equal((all.Count, 3, 2), (page.Total, page.Limit, page.Offset));
+            Assert.Equal(all.Skip(2).Take(3), page.Items.Select(e => e.EntityId));
         }
 
         foreach (var row in w.Hidden)
