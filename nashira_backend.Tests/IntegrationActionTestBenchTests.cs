@@ -275,10 +275,13 @@ public class IntegrationActionTestBenchTests
         Assert.Equal(ThrowingResolver.Text, Assert.IsType<InvalidOperationException>(logged.Exception).Message);
     }
 
-    // The caller stopping while the handler fails (a transport error racing the cancellation) is cancellation out of
-    // the bench: not a failed test, no audit row, and nothing logged as an error or naming the racing failure.
-    [Fact]
-    public async Task A_caller_that_stops_waiting_gets_cancellation_and_nothing_is_logged_as_an_error()
+    // The caller stopping while the handler fails (a transport error or a denial racing the cancellation) is
+    // cancellation out of the bench: not a failed test, no audit row, and nothing logged as an error or naming the
+    // racing failure.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task A_caller_that_stops_waiting_gets_cancellation_and_nothing_is_logged_as_an_error(bool denial)
     {
         await using var db = Db();
         var (integration, action) = await Seed(db);
@@ -286,7 +289,7 @@ public class IntegrationActionTestBenchTests
         var http = new RecordingHttp(HttpStatusCode.OK, "{}");
         var audit = new RecordingAudit();
         var logger = new RecordingLogger<IntegrationActionController>();
-        var controller = Controller(db, http, audit, secrets: new CancellingResolver(cts), logger: logger);
+        var controller = Controller(db, http, audit, secrets: new CancellingResolver(cts, denial), logger: logger);
 
         var cancelled = await Assert.ThrowsAnyAsync<OperationCanceledException>(() => controller.Test(
             integration.IntegrationId, action.IntegrationActionId,
@@ -301,9 +304,13 @@ public class IntegrationActionTestBenchTests
     }
 
     // The same wrapper runs every workflow step: a cancelled caller's step is cancellation there too, not a failed step
-    // that the run's failure and always branches would follow.
-    [Fact]
-    public async Task The_shared_step_wrapper_turns_a_caller_cancellation_into_cancellation_not_a_failed_step()
+    // that the run's failure and always branches would follow. That holds for a denial racing the caller stopping as
+    // much as for a transport error: the cancellation carries no inner exception and nothing of the racing failure's
+    // text, and nothing is logged.
+    [Theory]
+    [InlineData("transport")]
+    [InlineData("denial")]
+    public async Task The_shared_step_wrapper_turns_a_caller_cancellation_into_cancellation_not_a_failed_step(string failure)
     {
         using var cts = new CancellationTokenSource();
         var logger = new RecordingLogger<IntegrationActionTestBenchTests>();
@@ -313,13 +320,18 @@ public class IntegrationActionTestBenchTests
             Input = JsonSerializer.SerializeToElement(new { }),
         };
 
-        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => SnippetCall.RunAsync(request, (_, _) =>
+        var cancelled = await Assert.ThrowsAnyAsync<OperationCanceledException>(() => SnippetCall.RunAsync(request, (_, _) =>
             {
                 cts.Cancel();
-                throw new HttpRequestException($"connection to {CancellingResolver.Address} reset");
+                throw failure == "denial"
+                    ? new ForbiddenException($"credential may not be sent to {CancellingResolver.Address}", "credential_host_denied")
+                    : new HttpRequestException($"connection to {CancellingResolver.Address} reset");
             }, redactOutput: false, exposeExceptionMessage: true, logger, cts.Token));
 
+        Assert.Null(cancelled.InnerException);
+        Assert.DoesNotContain(CancellingResolver.Address, cancelled.ToString());
         Assert.DoesNotContain(logger.Entries, e => e.Level >= LogLevel.Warning);
+        Assert.DoesNotContain(logger.Entries, e => e.Message.Contains(CancellingResolver.Address, StringComparison.Ordinal));
     }
 
     // A denial the handler raises (a credential used outside its allowed hosts) is the workflow's structured failure
@@ -562,20 +574,21 @@ public class IntegrationActionTestBenchTests
             throw new InvalidOperationException(Text);
     }
 
-    // The caller stops waiting while the handler is at work, and the work fails with a transport error as it stops.
-    private sealed class CancellingResolver(CancellationTokenSource caller) : ISecretResolver
+    // The caller stops waiting while the handler is at work, and the work fails as it stops: with a transport error, or
+    // with a denial.
+    private sealed class CancellingResolver(CancellationTokenSource caller, bool denial = false) : ISecretResolver
     {
         public const string Address = "198.51.100.23:8443";
-        public Task<string?> ResolveAsync(string source, string idOrName, string field, CancellationToken ct)
-        {
-            caller.Cancel();
-            throw new HttpRequestException($"connection to {Address} reset");
-        }
+        public Task<string?> ResolveAsync(string source, string idOrName, string field, CancellationToken ct) => throw Racing();
         public Task<string> SubstituteAsync(string template, CancellationToken ct) => SubstituteAsync(template, false, ct);
-        public Task<string> SubstituteAsync(string template, bool allowSessionRefs, CancellationToken ct)
+        public Task<string> SubstituteAsync(string template, bool allowSessionRefs, CancellationToken ct) => throw Racing();
+
+        private Exception Racing()
         {
             caller.Cancel();
-            throw new HttpRequestException($"connection to {Address} reset");
+            return denial
+                ? new ForbiddenException($"credential may not be sent to {Address}", "credential_host_denied")
+                : new HttpRequestException($"connection to {Address} reset");
         }
     }
 

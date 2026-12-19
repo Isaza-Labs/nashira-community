@@ -1,6 +1,7 @@
 using System.Text.Json;
 using Microsoft.EntityFrameworkCore;
 using nashira_backend.Data.Db;
+using nashira_backend.Services.Audit;
 using nashira_backend.Services.Identity;
 
 namespace nashira_backend.Services.Ai.Tools.Handlers;
@@ -33,8 +34,9 @@ public sealed class GetAuditEventHandler : IToolHandler
         if (Str(args, "audit_event_id")?.Trim() is not { Length: > 0 } sid || !Guid.TryParse(sid, out var id))
             return Err("audit_event_id (a uuid) is required");
 
-        var e = await _db.AuditEvents.AsNoTracking()
-            .FirstOrDefaultAsync(a => a.AuditEventId == id, ct);
+        // An event about someone else's owner-only hub connection is answered exactly as a missing one.
+        var visible = await _db.AuditEvents.AsNoTracking().VisibleToAsync(_db, _user, ct);
+        var e = await visible.FirstOrDefaultAsync(a => a.AuditEventId == id, ct);
         if (e is null) return Err("audit event not found");
 
         return JsonSerializer.SerializeToElement(new

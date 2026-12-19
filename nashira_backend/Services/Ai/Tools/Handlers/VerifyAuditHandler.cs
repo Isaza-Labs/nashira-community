@@ -29,8 +29,9 @@ public sealed class VerifyAuditHandler : IToolHandler
 
     public async Task<JsonElement> ExecuteAsync(JsonElement args, CancellationToken ct)
     {
+        // The whole chain, hidden rows included: a filtered chain cannot be verified. The answer carries counts and
+        // fixed text only, never a row's content.
         var ordered = await _db.AuditEvents.AsNoTracking()
-            
             .OrderBy(a => a.Sequence)
             .ToListAsync(ct);
         var result = AuditChain.Verify(ordered);

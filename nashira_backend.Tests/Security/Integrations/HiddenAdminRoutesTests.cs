@@ -732,7 +732,7 @@ public class HiddenAdminRoutesTests
 
     // An admin's own owner-only hub integration: the test bench's rows about its actions (which name the integration,
     // the action, its method and path) are on the trail for that admin, and absent for another admin, by entity type
-    // or not, and by id. A shared integration's action rows are there for both.
+    // or not, and by id. A shared hub integration's action rows are there for both.
     [Fact]
     public async Task The_audit_trail_leaves_out_rows_about_a_hidden_integrations_actions()
     {
@@ -741,7 +741,8 @@ public class HiddenAdminRoutesTests
         var other = Kit.NewUser("admin");
         var mine = Integration(Low, "Private Billing", "private-billing", hidden: true);
         mine.OwnerUserId = owner.UserId;
-        var shared = Integration(High, "Shared Billing", "shared-billing", hidden: false);
+        var shared = Integration(High, "Shared Billing", "shared-billing", hidden: true);
+        shared.Visibility = ConnectionVisibility.Shared;
         db.Integrations.AddRange(mine, shared);
         IntegrationAction ActionOf(IntegrationEntity i, bool active) => new()
         {
@@ -769,6 +770,7 @@ public class HiddenAdminRoutesTests
             var own = Items(await Audit(owner).Get(entityType: entityType, limit: 200));
             Assert.Contains(own, e => e.EntityId == mineLive.IntegrationActionId);
             Assert.Contains(own, e => e.EntityId == mineRetired.IntegrationActionId);
+            Assert.Contains(own, e => e.EntityId == sharedAction.IntegrationActionId);
         }
         Assert.Empty(Items(await Audit(other).Get(entityId: mineLive.IntegrationActionId)));
         await Assert.ThrowsAsync<NotFoundException>(() => Audit(other).GetById(hiddenEvent, default));
