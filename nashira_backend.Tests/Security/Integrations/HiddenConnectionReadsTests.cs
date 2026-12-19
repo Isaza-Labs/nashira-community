@@ -1,6 +1,7 @@
 using System.Text;
 using System.Text.Json;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging.Abstractions;
 using nashira_backend.Controllers;
 using nashira_backend.Data.Db;
@@ -578,6 +579,8 @@ public class HiddenConnectionReadsTests
         await Assert.ThrowsAsync<NotFoundException>(() => actions.Update(world.Integration.IntegrationId, action.IntegrationActionId,
             new nashira_backend.Data.DTos.Integration.UpdateIntegrationAction { Name = "renamed", Enabled = false }, default));
         await Assert.ThrowsAsync<NotFoundException>(() => actions.GetById(world.Integration.IntegrationId, action.IntegrationActionId, default));
+        // The test bench fires nothing at a hidden integration: it answers as for a random id.
+        await NotFoundBoth(id => actions.Test(id, action.IntegrationActionId, null, default), world.Integration.IntegrationId);
         var actionRow = await world.Db.IntegrationActions.AsNoTracking().SingleAsync(a => a.IntegrationActionId == action.IntegrationActionId);
         Assert.Equal("get_secret_report", actionRow.Name);
         Assert.True(actionRow.Enabled);
@@ -588,6 +591,68 @@ public class HiddenConnectionReadsTests
         var server = await world.Db.McpServers.AsNoTracking().SingleAsync(s => s.McpServerId == world.Server.McpServerId);
         Assert.Equal("hidden-srv", server.Name);
         Assert.True(server.IsActive);
+    }
+
+    // ── the test bench: an integration hidden between the action read and its own reload ──
+
+    // The integration is shared when the bench checks it and reads the action, and becomes someone else's owner-only
+    // one before the bench reloads it: the reload, under the caller's visibility, answers it as missing. Nothing is
+    // sent and nothing is audited. (The handler here has no gate, so the reload is the only thing that refuses.)
+    // The change is made from another context the moment the action is read (its tracking event), on the same named
+    // in-memory database, so no extra EF service provider is built for the test.
+    [Fact]
+    public async Task The_test_bench_refuses_an_integration_hidden_between_the_action_read_and_its_reload()
+    {
+        var name = $"bench-flip-{Guid.NewGuid()}";
+        var integrationId = Guid.NewGuid();
+        DbContextOptions<AppDbContext> Options() => new DbContextOptionsBuilder<AppDbContext>().UseInMemoryDatabase(name).Options;
+        await using var db = new AppDbContext(Options());
+        db.Integrations.Add(new IntegrationEntity
+        {
+            IntegrationId = integrationId, Name = "Billing", Slug = "billing", Type = "generic", BaseUrl = "https://billing.example.test",
+            IsActive = true, Enabled = true, Origin = ConnectionOrigin.Hub, OwnerUserId = Guid.NewGuid(), Visibility = ConnectionVisibility.Shared,
+        });
+        var action = new IntegrationAction
+        {
+            IntegrationActionId = Guid.NewGuid(), IntegrationId = integrationId, Name = "get_report", OperationId = "reports:get_report",
+            Method = "GET", Path = "/reports", ReadOnly = true, Enabled = true, IsActive = true,
+        };
+        db.IntegrationActions.Add(action);
+        await db.SaveChangesAsync();
+        db.ChangeTracker.Clear();
+        var admin = Kit.NewUser("admin");
+        var http = new CapturingFactory();
+        var handler = new IntegrationActionSnippetHandler(db, new Mapping.NoAuth(), new Mapping.PassthroughSecrets(), new Mapping.AllowAllGuard(),
+            http, NullLogger<IntegrationActionSnippetHandler>.Instance);
+        var controller = new IntegrationActionController(db, admin, Kit.Audit(db, admin))
+        {
+            ControllerContext = new Microsoft.AspNetCore.Mvc.ControllerContext
+            {
+                HttpContext = new Microsoft.AspNetCore.Http.DefaultHttpContext
+                {
+                    RequestServices = new ServiceCollection()
+                        .AddSingleton(handler).BuildServiceProvider(),
+                },
+            },
+        };
+
+        var armed = true;
+        db.ChangeTracker.Tracked += (_, e) =>
+        {
+            if (!armed || !e.FromQuery || e.Entry.Entity is not IntegrationAction) return;
+            armed = false;
+            using var other = new AppDbContext(Options());
+            var integration = other.Integrations.Single(i => i.IntegrationId == integrationId);
+            integration.Visibility = ConnectionVisibility.OwnerOnly;
+            integration.OwnerUserId = Guid.NewGuid();
+            other.SaveChanges();
+        };
+        var refused = await Assert.ThrowsAsync<NotFoundException>(() => controller.Test(integrationId, action.IntegrationActionId, null, default));
+
+        Assert.False(armed);
+        Assert.Equal("integration not found", refused.Message);
+        Assert.Empty(http.Urls);
+        Assert.False(await db.AuditEvents.AsNoTracking().AnyAsync(a => a.EntityId == action.IntegrationActionId));
     }
 
     // A deleted (inactive) integration named directly, as discover_operations does, resolves to no

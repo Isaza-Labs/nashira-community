@@ -1085,8 +1085,11 @@ public class HubCallHardeningTests
 
     // ── every offered id that authorizes nothing is recorded exactly once ──
 
+    // By the id offered, which every record carries: one is keyed by the approval when it is on the call's connection,
+    // else by the connection.
     private static Task<int> RecordsFor(AppDbContext db, Guid id) =>
-        db.AuditEvents.AsNoTracking().CountAsync(e => e.EntityType == HybridAuditEvents.Approval.EntityType && e.EntityId == id
+        db.AuditEvents.AsNoTracking().CountAsync(e => e.EntityType == HybridAuditEvents.Approval.EntityType
+            && e.AfterJson!.Contains(id.ToString())
             && (e.Action == HybridAuditEvents.Approval.Mismatch || e.Action == HybridAuditEvents.Approval.Expired));
 
     [Fact]

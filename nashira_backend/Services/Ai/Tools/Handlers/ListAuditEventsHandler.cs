@@ -1,6 +1,7 @@
 using System.Text.Json;
 using Microsoft.EntityFrameworkCore;
 using nashira_backend.Data.Db;
+using nashira_backend.Services.Audit;
 using nashira_backend.Services.Identity;
 
 namespace nashira_backend.Services.Ai.Tools.Handlers;
@@ -37,7 +38,9 @@ public sealed class ListAuditEventsHandler : IToolHandler
         var action = Str(args, "action");
         var limit = args.TryGetProperty("limit", out var l) && l.TryGetInt32(out var lv) ? Math.Clamp(lv, 1, 100) : 25;
 
-        var q = _db.AuditEvents.AsNoTracking();
+        // Visibility before the filters, the order and the limit: rows about someone else's owner-only hub connection
+        // are not on this trail, and a page still holds up to `limit` rows the caller may see.
+        var q = await _db.AuditEvents.AsNoTracking().VisibleToAsync(_db, _user, ct);
         if (!string.IsNullOrWhiteSpace(entityType)) q = q.Where(a => a.EntityType == entityType);
         if (!string.IsNullOrWhiteSpace(action)) q = q.Where(a => a.Action == action);
 

@@ -45,6 +45,9 @@ public sealed class CreateSpecHandler : IToolHandler
         _recorder = recorder;
     }
 
+    /// <summary>The answer for an API name a live spec holds (unique among live specs, whoever can see them).</summary>
+    internal const string ApiTaken = "a spec with this api name already exists";
+
     public string Name => "create_spec";
     public string Description =>
         "Registers a new OpenAPI spec so the agent can discover and execute its operations. api is a " +
@@ -67,7 +70,7 @@ public sealed class CreateSpecHandler : IToolHandler
         if (await ValidateAndRecordAsync(api, content, ct) is { } validationError) return validationError;
 
         if (await _db.AiApiSpecs.AnyAsync(s => s.Api == api && s.IsActive, ct))
-            return Err("a spec with this api name already exists");
+            return Err(ApiTaken);
 
         int count;
         try { count = YamlSpecIndex.ParseOperations(api, content).Count(); }

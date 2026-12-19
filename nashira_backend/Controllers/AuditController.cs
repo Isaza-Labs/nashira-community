@@ -46,7 +46,8 @@ public class AuditController : ControllerBase
         int limit = 50, int offset = 0, CancellationToken ct = default)
     {
         (limit, offset) = Pagination.Clamp(limit, offset);
-        var q = await WithoutHiddenConnectionsAsync(_db.AuditEvents.AsNoTracking(), ct);
+        // Visibility first: someone else's owner-only hub connection and what it holds are not on this trail.
+        var q = await _db.AuditEvents.AsNoTracking().VisibleToAsync(_db, _user, ct);
         if (!string.IsNullOrWhiteSpace(entityType)) q = q.Where(a => a.EntityType == entityType);
 
         // A comma-separated set, because the categories worth having span several entity
@@ -104,34 +105,6 @@ public class AuditController : ControllerBase
         });
     }
 
-    // Someone else's owner-only hub connection does not exist for an administrator either (T6): the trail must not show
-    // its create/update snapshots (name, base URL), the gate's records about it, or the approvals asked for on it. Rows
-    // are excluded by entity id: the connection's own, and its approvals'.
-    private async Task<IQueryable<AuditEntity>> WithoutHiddenConnectionsAsync(IQueryable<AuditEntity> q, CancellationToken ct)
-    {
-        var integrations = await _db.Integrations.AsNoTracking()
-            .Where(i => i.Origin == Data.Models.ConnectionOrigin.Hub)
-            .Select(i => new Services.Ai.Enforcement.ConnectionRef(Data.Models.ConnectionKind.Api, i.IntegrationId, i.Name,
-                i.OwnerUserId, i.Visibility, i.TrustState, i.Origin, i.Enabled))
-            .ToListAsync(ct);
-        var servers = await _db.McpServers.AsNoTracking()
-            .Where(s => s.Origin == Data.Models.ConnectionOrigin.Hub)
-            .Select(s => new Services.Ai.Enforcement.ConnectionRef(Data.Models.ConnectionKind.Mcp, s.McpServerId, s.Name,
-                s.OwnerUserId, s.Visibility, s.TrustState, s.Origin, s.Enabled))
-            .ToListAsync(ct);
-        var connectionIds = integrations.Concat(servers)
-            .Where(c => !Services.Ai.Enforcement.ConnectionAccess.CanSee(c, _user))
-            .Select(c => c.Id)
-            .ToList();
-        if (connectionIds.Count == 0) return q;
-        var approvalIds = await _db.CallApprovals.AsNoTracking()
-            .Where(a => connectionIds.Contains(a.ConnectionId))
-            .Select(a => a.ApprovalId)
-            .ToListAsync(ct);
-        var hidden = connectionIds.Concat(approvalIds).Select(id => (Guid?)id).ToList();
-        return q.Where(a => a.EntityId == null || !hidden.Contains(a.EntityId));
-    }
-
     private async Task<Dictionary<Guid, string>> UsernamesAsync(IEnumerable<Guid?> ids, CancellationToken ct)
     {
         var wanted = ids.Where(i => i is not null).Select(i => i!.Value).Distinct().ToList();
@@ -150,7 +123,7 @@ public class AuditController : ControllerBase
     [HttpGet("{id:guid}")]
     public async Task<ActionResult<AuditEventDetail>> GetById(Guid id, CancellationToken ct)
     {
-        var visible = await WithoutHiddenConnectionsAsync(_db.AuditEvents.AsNoTracking(), ct);
+        var visible = await _db.AuditEvents.AsNoTracking().VisibleToAsync(_db, _user, ct);
         var e = await visible.FirstOrDefaultAsync(a => a.AuditEventId == id, ct);
         if (e is null) throw new NotFoundException("audit event not found");
 
@@ -188,8 +161,10 @@ public class AuditController : ControllerBase
     [SkipAudit]
     public async Task<ActionResult<AuditRestoreResponse>> Restore(Guid id, CancellationToken ct)
     {
-        var e = await _db.AuditEvents.AsNoTracking()
-            .FirstOrDefaultAsync(a => a.AuditEventId == id, ct);
+        // Loaded through the same visibility as the reads: an event about a hidden connection is answered as a missing
+        // one, whatever its action, before anything says what kind of event it is.
+        var visible = await _db.AuditEvents.AsNoTracking().VisibleToAsync(_db, _user, ct);
+        var e = await visible.FirstOrDefaultAsync(a => a.AuditEventId == id, ct);
         if (e is null) throw new NotFoundException("audit event not found");
         if (e.Action != "delete")
             throw new ValidationException("only delete events can be restored");
@@ -214,8 +189,9 @@ public class AuditController : ControllerBase
     [HttpGet("verify")]
     public async Task<ActionResult<AuditVerifyResponse>> Verify(CancellationToken ct)
     {
+        // The whole chain, hidden rows included: a filtered chain cannot be verified. The answer carries counts and
+        // fixed text only, never a row's content.
         var ordered = await _db.AuditEvents.AsNoTracking()
-            
             .OrderBy(a => a.Sequence)
             .ToListAsync(ct);
         var result = AuditChain.Verify(ordered);

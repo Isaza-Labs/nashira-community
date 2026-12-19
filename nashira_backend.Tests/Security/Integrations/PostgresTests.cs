@@ -1604,6 +1604,82 @@ public sealed class PostgresTests(PostgresDatabase pg) : IClassFixture<PostgresD
             await db.SaveChangesAsync();
         }
     }
+
+    // ── the audit trail's visibility rule, as Postgres runs it ─────────────
+
+    // Rows keyed by someone else's owner-only hub connection (a deleted one included) or by what it holds are left out
+    // for another admin by the rule's SQL, on the rule itself, the audit API's list (its total counted after it) and the
+    // chat list; rows with no entity id and rows about a shared connection stay.
+    [PostgresFact]
+    public async Task The_audit_trail_leaves_out_rows_about_a_hidden_connection_and_keeps_unkeyed_ones()
+    {
+        var owner = Kit.NewUser("admin");
+        var other = Kit.NewUser("admin");
+        var tag = Guid.NewGuid().ToString("N")[..8];
+        var probe = "probe_" + tag;
+        Data.Models.Integration Integration(string name, string visibility, Guid ownerId)
+        {
+            var row = new Data.Models.Integration
+            {
+                IntegrationId = Guid.NewGuid(), Name = name + tag, Slug = name + tag, Type = "generic", BaseUrl = "https://x.example.test",
+                IsActive = true, Enabled = true, Origin = ConnectionOrigin.Hub, OwnerUserId = ownerId, CreatedAt = DateTime.UtcNow, UpdatedAt = DateTime.UtcNow,
+            };
+            row.Visibility = visibility;
+            return row;
+        }
+        var hidden = Integration("hidden", ConnectionVisibility.OwnerOnly, owner.UserId);
+        var shared = Integration("shared", ConnectionVisibility.Shared, Guid.NewGuid());
+        var retiredServer = new McpServer
+        {
+            McpServerId = Guid.NewGuid(), Name = "retired" + tag, Transport = McpServer.TransportHttp, Url = "https://mcp.example.test",
+            IsActive = false, Enabled = true, Origin = ConnectionOrigin.Hub, OwnerUserId = owner.UserId, CreatedAt = DateTime.UtcNow, UpdatedAt = DateTime.UtcNow,
+        };
+        retiredServer.Visibility = ConnectionVisibility.OwnerOnly;
+        var skill = new AiPromptSkill
+        {
+            AiPromptSkillId = Guid.NewGuid(), Name = "skill" + tag, Content = "# x", IntegrationId = hidden.IntegrationId, IsActive = false,
+            CreatedAt = DateTime.UtcNow, UpdatedAt = DateTime.UtcNow,
+        };
+        try
+        {
+            await using (var db = pg.NewContext())
+            {
+                db.Integrations.AddRange(hidden, shared);
+                db.McpServers.Add(retiredServer);
+                db.AiPromptSkills.Add(skill);
+                await db.SaveChangesAsync();
+                foreach (var id in new Guid?[] { hidden.IntegrationId, retiredServer.McpServerId, skill.AiPromptSkillId, shared.IntegrationId, null })
+                    await Kit.Audit(db, owner).LogRequiredAsync(probe, id, "update", new { tag });
+            }
+
+            await using var read = pg.NewContext();
+            async Task<List<Guid?>> RuleAsync(Services.Identity.ICurrentUser user) =>
+                await (await read.AuditEvents.AsNoTracking().VisibleToAsync(read, user, default))
+                    .Where(e => e.EntityType == probe).OrderBy(e => e.Sequence).Select(e => e.EntityId).ToListAsync();
+            var expected = new Guid?[] { shared.IntegrationId, null };
+            Assert.Equal(expected, await RuleAsync(other));
+            Assert.Equal(new Guid?[] { hidden.IntegrationId, retiredServer.McpServerId, skill.AiPromptSkillId, shared.IntegrationId, null },
+                await RuleAsync(owner));
+
+            var http = new Controllers.AuditController(read, other, new EntityRestoreService(read, other), Kit.Audit(read, other));
+            var page = Assert.IsType<Data.DTos.ListResponse<Data.DTos.Audit.AuditEventSummary>>(
+                Assert.IsType<Microsoft.AspNetCore.Mvc.OkObjectResult>((await http.Get(entityType: probe, limit: 200)).Result).Value);
+            Assert.Equal(2, page.Total);
+            Assert.Equal(Enumerable.Reverse(expected), page.Items.Select(e => e.EntityId));
+
+            var chat = await new Services.Ai.Tools.Handlers.ListAuditEventsHandler(read, other).ExecuteAsync(
+                System.Text.Json.JsonSerializer.SerializeToElement(new { entity_type = probe, limit = 100 }), default);
+            Assert.Equal(2, chat.GetProperty("count").GetInt32());
+        }
+        finally
+        {
+            await using var db = pg.NewContext();
+            db.AiPromptSkills.RemoveRange(await db.AiPromptSkills.Where(s => s.Name.EndsWith(tag)).ToListAsync());
+            db.McpServers.RemoveRange(await db.McpServers.Where(s => s.Name.EndsWith(tag)).ToListAsync());
+            db.Integrations.RemoveRange(await db.Integrations.Where(i => i.Name.EndsWith(tag)).ToListAsync());
+            await db.SaveChangesAsync();
+        }
+    }
 }
 
 // Going down from Phase26 while a name is shared across audiences: on its own database, because the

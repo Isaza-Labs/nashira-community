@@ -569,37 +569,212 @@ public class HiddenAdminRoutesTests
 
     // ── 2e. which case-variant permission row survives ─────────────────────
 
+    // A request is stored under the visible target's own spelling when it is not spelled exactly as one
+    // (PermissionCatalog.StoredKey): "mcp:splunk" for the server "Splunk" is written as "mcp:Splunk", so that row
+    // is the one spelled as requested, and survives, whether its id is the lower or the higher one. With no row
+    // spelled so, the lowest id survives, and takes that spelling.
     [Theory]
-    [InlineData("http", "mcp:splunk", "mcp:splunk", false)]
-    [InlineData("http", "mcp:SPLUNK", "mcp:Splunk", false)]
-    [InlineData("http", "mcp:SPLUNK", "mcp:Splunk", true)]
-    [InlineData("chat", "mcp:splunk", "mcp:splunk", false)]
-    [InlineData("chat", "mcp:SPLUNK", "mcp:Splunk", false)]
-    [InlineData("chat", "mcp:SPLUNK", "mcp:Splunk", true)]
-    public async Task The_row_spelled_as_requested_survives_else_the_lowest_id(string surface, string requested, string kept, bool higherIdFirst)
+    [InlineData("http", "mcp:splunk", false, false)]
+    [InlineData("http", "mcp:SPLUNK", false, false)]
+    [InlineData("http", "mcp:SPLUNK", false, true)]
+    [InlineData("http", "mcp:splunk", true, false)]
+    [InlineData("http", "mcp:SPLUNK", true, true)]
+    [InlineData("chat", "mcp:splunk", false, false)]
+    [InlineData("chat", "mcp:SPLUNK", false, false)]
+    [InlineData("chat", "mcp:SPLUNK", false, true)]
+    [InlineData("chat", "mcp:splunk", true, false)]
+    [InlineData("chat", "mcp:SPLUNK", true, true)]
+    public async Task The_row_spelled_as_requested_survives_else_the_lowest_id(string surface, string requested, bool canonicalHigherId, bool higherIdFirst)
     {
         await using var db = Kit.NewDb();
         var target = Guid.NewGuid();
         db.Users.Add(new User { UserId = target, Username = "t", Email = "t@example.test", PasswordHash = "x", IsActive = true, CreatedAt = DateTime.UtcNow, UpdatedAt = DateTime.UtcNow });
         db.McpServers.Add(Server(Low, "Splunk", ConnectionOrigin.Legacy, ConnectionVisibility.Shared, null));
-        // "mcp:Splunk" has the lower id; "mcp:splunk" the higher one (inserted in either order).
-        var lower = new UserToolPermission { UserToolPermissionId = Low, UserId = target, ToolDomain = "mcp:Splunk", IsActive = true };
-        var higher = new UserToolPermission { UserToolPermissionId = High, UserId = target, ToolDomain = "mcp:splunk", IsActive = true };
+        // The server's own spelling, "mcp:Splunk", has the lower id or the higher one; "mcp:splunk" has the other
+        // (the two inserted in either order).
+        var canonicalId = canonicalHigherId ? High : Low;
+        var canonical = new UserToolPermission { UserToolPermissionId = canonicalId, UserId = target, ToolDomain = "mcp:Splunk", IsActive = true };
+        var variant = new UserToolPermission { UserToolPermissionId = canonicalHigherId ? Low : High, UserId = target, ToolDomain = "mcp:splunk", IsActive = true };
+        var (lower, higher) = canonicalHigherId ? (variant, canonical) : (canonical, variant);
         db.UserToolPermissions.AddRange(higherIdFirst ? [higher, lower] : [lower, higher]);
         await db.SaveChangesAsync();
         var admin = Kit.NewUser("admin");
+        await WritePermissionAsync(db, admin, surface, target, requested);
+
+        var kept = Assert.Single(await db.UserToolPermissions.AsNoTracking().Where(p => p.UserId == target).ToListAsync());
+        Assert.Equal(("mcp:Splunk", canonicalId), (kept.ToolDomain, kept.UserToolPermissionId));
+    }
+
+    [Theory]
+    [InlineData("http")]
+    [InlineData("chat")]
+    public async Task With_no_row_spelled_as_the_target_the_lowest_id_survives_and_takes_its_spelling(string surface)
+    {
+        await using var db = Kit.NewDb();
+        var target = Guid.NewGuid();
+        db.Users.Add(new User { UserId = target, Username = "t", Email = "t@example.test", PasswordHash = "x", IsActive = true, CreatedAt = DateTime.UtcNow, UpdatedAt = DateTime.UtcNow });
+        db.McpServers.Add(Server(Low, "Splunk", ConnectionOrigin.Legacy, ConnectionVisibility.Shared, null));
+        db.UserToolPermissions.AddRange(
+            new UserToolPermission { UserToolPermissionId = High, UserId = target, ToolDomain = "mcp:splunk", IsActive = true },
+            new UserToolPermission { UserToolPermissionId = Low, UserId = target, ToolDomain = "mcp:SPLUNK", IsActive = true });
+        await db.SaveChangesAsync();
+        var admin = Kit.NewUser("admin");
+        await WritePermissionAsync(db, admin, surface, target, "mcp:splunk");
+
+        var kept = Assert.Single(await db.UserToolPermissions.AsNoTracking().Where(p => p.UserId == target).ToListAsync());
+        Assert.Equal(("mcp:Splunk", Low), (kept.ToolDomain, kept.UserToolPermissionId));
+    }
+
+    // ── 2f. a written row takes the visible target's own spelling ──────────
+
+    // One older row that differs only by case from the visible server "splunk" ("mcp:SPLUNK"), or none: a write by
+    // either spelling, or with the kind prefix typed in capitals, leaves one row, stored as "mcp:splunk" (the old row
+    // updated in place, not replaced). Left as "mcp:SPLUNK", it would read as someone else's as soon as someone
+    // registers a private "SPLUNK".
+    [Theory]
+    [InlineData("http", "mcp:SPLUNK", "mcp:splunk")]
+    [InlineData("http", "mcp:SPLUNK", "mcp:SPLUNK")]
+    [InlineData("http", "mcp:SPLUNK", "MCP:splunk")]
+    [InlineData("http", null, "MCP:splunk")]
+    [InlineData("chat", "mcp:SPLUNK", "mcp:splunk")]
+    [InlineData("chat", "mcp:SPLUNK", "mcp:SPLUNK")]
+    [InlineData("chat", "mcp:SPLUNK", "MCP:splunk")]
+    [InlineData("chat", null, "MCP:splunk")]
+    public async Task A_write_stores_the_visible_targets_own_spelling_on_an_older_row_or_a_new_one(string surface, string? existing, string requested)
+    {
+        await using var db = Kit.NewDb();
+        var target = Guid.NewGuid();
+        db.Users.Add(new User { UserId = target, Username = "t", Email = "t@example.test", PasswordHash = "x", IsActive = true, CreatedAt = DateTime.UtcNow, UpdatedAt = DateTime.UtcNow });
+        db.McpServers.Add(Server(Low, "splunk", ConnectionOrigin.Legacy, ConnectionVisibility.Shared, null));
+        if (existing is not null)
+            db.UserToolPermissions.Add(new UserToolPermission { UserToolPermissionId = High, UserId = target, ToolDomain = existing, IsActive = true });
+        await db.SaveChangesAsync();
+        var admin = Kit.NewUser("admin");
+        await WritePermissionAsync(db, admin, surface, target, requested);
+
+        var row = Assert.Single(await db.UserToolPermissions.AsNoTracking().Where(p => p.UserId == target).ToListAsync());
+        Assert.Equal("mcp:splunk", row.ToolDomain);
+        Assert.True(row.CanRead);
+        if (existing is not null) Assert.Equal(High, row.UserToolPermissionId);
+    }
+
+    // ── 2g. a deleted visible target does not unmask a live hidden one ─────
+
+    // A shared "Splunk" was deleted; a shared "splunk" and someone else's owner-only "Splunk" are live. The row
+    // "mcp:Splunk" is the hidden server's: the deleted shared one's spelling does not make it the caller's to read or
+    // change, from either side, by a setting, by the hidden spelling typed by hand, or by inherit.
+    [Theory]
+    [InlineData("http")]
+    [InlineData("chat")]
+    public async Task A_deleted_shared_server_spelled_as_someones_private_one_does_not_unmask_its_rows(string surface)
+    {
+        await using var db = Kit.NewDb();
+        var target = Guid.NewGuid();
+        db.Users.Add(new User { UserId = target, Username = "t", Email = "t@example.test", PasswordHash = "x", IsActive = true, CreatedAt = DateTime.UtcNow, UpdatedAt = DateTime.UtcNow });
+        var deleted = Server(Guid.NewGuid(), "Splunk", ConnectionOrigin.Hub, ConnectionVisibility.Shared, Guid.NewGuid());
+        deleted.IsActive = false;
+        db.McpServers.AddRange(
+            deleted,
+            Server(Guid.NewGuid(), "splunk", ConnectionOrigin.Hub, ConnectionVisibility.Shared, Guid.NewGuid()),
+            Server(Guid.NewGuid(), "Splunk", ConnectionOrigin.Hub, ConnectionVisibility.OwnerOnly, Guid.NewGuid()));
+        var stamp = new DateTime(2026, 1, 2, 3, 4, 5, DateTimeKind.Utc);
+        db.UserToolPermissions.AddRange(
+            new UserToolPermission { UserToolPermissionId = Low, UserId = target, ToolDomain = "mcp:Splunk", IsActive = true, UpdatedAt = stamp },
+            new UserToolPermission { UserToolPermissionId = High, UserId = target, ToolDomain = "mcp:splunk", CanRead = true, IsActive = true, UpdatedAt = stamp });
+        await db.SaveChangesAsync();
+        var admin = Kit.NewUser("admin");
+        var permissions = new PermissionsController(db, admin, new PermissionCatalog(db, admin), Kit.Audit(db, admin));
+        async Task AssertHiddenRowUntouched()
+        {
+            var row = await db.UserToolPermissions.AsNoTracking().SingleAsync(p => p.UserToolPermissionId == Low);
+            Assert.Equal(("mcp:Splunk", false, false, false, stamp), (row.ToolDomain, row.CanRead, row.CanWrite, row.CanExecute, row.UpdatedAt));
+        }
+
+        foreach (var key in new[] { "mcp:splunk", "mcp:Splunk" })
+        {
+            var only = Assert.Single(Assert.IsAssignableFrom<IEnumerable<TargetPermissionItem>>(
+                Assert.IsType<OkObjectResult>((await permissions.GetForTarget(key, default)).Result).Value));
+            Assert.Equal(("mcp:splunk", true), (only.ToolDomain, only.CanRead));
+        }
+        var forUser = Assert.IsAssignableFrom<IEnumerable<PermissionItem>>(Assert.IsType<OkObjectResult>((await permissions.GetForUser(target, default)).Result).Value);
+        Assert.Equal("mcp:splunk", Assert.Single(forUser).ToolDomain);
+
+        await WritePermissionAsync(db, admin, surface, target, "mcp:splunk", canWrite: true);
+        await AssertHiddenRowUntouched();
+        await WritePermissionAsync(db, admin, surface, target, "mcp:Splunk");
+        await AssertHiddenRowUntouched();
+        var visible = await db.UserToolPermissions.AsNoTracking().SingleAsync(p => p.UserToolPermissionId == High);
+        Assert.Equal(("mcp:splunk", true, false), (visible.ToolDomain, visible.CanRead, visible.CanWrite));
+        await WritePermissionAsync(db, admin, surface, target, "mcp:splunk", inherit: true);
+        await AssertHiddenRowUntouched();
+        Assert.Equal(new[] { "mcp:Splunk" }, await db.UserToolPermissions.AsNoTracking().Where(p => p.UserId == target).Select(p => p.ToolDomain).ToListAsync());
+    }
+
+    // A permission write for one user, through the HTTP endpoint or the chat tool.
+    private static async Task WritePermissionAsync(AppDbContext db, ICurrentUser admin, string surface, Guid target, string requested,
+        bool canWrite = false, bool inherit = false)
+    {
+        db.ChangeTracker.Clear();
         if (surface == "http")
             await new PermissionsController(db, admin, new PermissionCatalog(db, admin), Kit.Audit(db, admin)).UpsertForUser(target, new UpdatePermissionsRequest
             {
-                Permissions = [new PermissionItem { ToolDomain = requested, CanRead = true }],
+                Permissions = [new PermissionItem { ToolDomain = requested, CanRead = true, CanWrite = canWrite, Inherit = inherit ? true : null }],
             }, default);
         else
             await new SetUserPermissionsHandler(db, admin, new PermissionCatalog(db, admin)).ExecuteAsync(JsonSerializer.SerializeToElement(new
             {
-                user_id = target.ToString(), permissions = new[] { new { tool_domain = requested, can_read = true } },
+                user_id = target.ToString(), permissions = new[] { new { tool_domain = requested, can_read = true, can_write = canWrite, inherit } },
             }), default);
+        db.ChangeTracker.Clear();
+    }
 
-        Assert.Equal(kept, Assert.Single(await db.UserToolPermissions.AsNoTracking().Where(p => p.UserId == target).ToListAsync()).ToolDomain);
+    // ── 2h. the audit trail leaves out a hidden integration's actions ──────
+
+    // An admin's own owner-only hub integration: the test bench's rows about its actions (which name the integration,
+    // the action, its method and path) are on the trail for that admin, and absent for another admin, by entity type
+    // or not, and by id. A shared hub integration's action rows are there for both.
+    [Fact]
+    public async Task The_audit_trail_leaves_out_rows_about_a_hidden_integrations_actions()
+    {
+        await using var db = Kit.NewDb();
+        var owner = Kit.NewUser("admin");
+        var other = Kit.NewUser("admin");
+        var mine = Integration(Low, "Private Billing", "private-billing", hidden: true);
+        mine.OwnerUserId = owner.UserId;
+        var shared = Integration(High, "Shared Billing", "shared-billing", hidden: true);
+        shared.Visibility = ConnectionVisibility.Shared;
+        db.Integrations.AddRange(mine, shared);
+        IntegrationAction ActionOf(IntegrationEntity i, bool active) => new()
+        {
+            IntegrationActionId = Guid.NewGuid(), IntegrationId = i.IntegrationId, Name = "void_invoice", Method = "POST",
+            Path = "/invoices/void", Enabled = true, IsActive = active,
+        };
+        var (mineLive, mineRetired, sharedAction) = (ActionOf(mine, true), ActionOf(mine, false), ActionOf(shared, true));
+        db.IntegrationActions.AddRange(mineLive, mineRetired, sharedAction);
+        await db.SaveChangesAsync();
+        foreach (var a in new[] { mineLive, mineRetired, sharedAction })
+            await Kit.Audit(db, owner).LogAsync("integration_action", a.IntegrationActionId, "test",
+                after: new { integration = a.IntegrationId == Low ? mine.Name : shared.Name, action = a.Name, method = a.Method, path = a.Path });
+        var hiddenIds = new Guid?[] { mineLive.IntegrationActionId, mineRetired.IntegrationActionId };
+        var hiddenEvent = await db.AuditEvents.AsNoTracking().Where(e => e.EntityId == mineLive.IntegrationActionId).Select(e => e.AuditEventId).SingleAsync();
+
+        AuditController Audit(ICurrentUser user) => new(db, user, new EntityRestoreService(db, user), Kit.Audit(db, user));
+        static List<nashira_backend.Data.DTos.Audit.AuditEventSummary> Items(ActionResult<nashira_backend.Data.DTos.ListResponse<nashira_backend.Data.DTos.Audit.AuditEventSummary>> r) =>
+            Assert.IsType<nashira_backend.Data.DTos.ListResponse<nashira_backend.Data.DTos.Audit.AuditEventSummary>>(Assert.IsType<OkObjectResult>(r.Result).Value).Items.ToList();
+
+        foreach (var entityType in new[] { "integration_action", null })
+        {
+            var seen = Items(await Audit(other).Get(entityType: entityType, limit: 200));
+            Assert.DoesNotContain(seen, e => hiddenIds.Contains(e.EntityId));
+            Assert.Contains(seen, e => e.EntityId == sharedAction.IntegrationActionId);
+            var own = Items(await Audit(owner).Get(entityType: entityType, limit: 200));
+            Assert.Contains(own, e => e.EntityId == mineLive.IntegrationActionId);
+            Assert.Contains(own, e => e.EntityId == mineRetired.IntegrationActionId);
+            Assert.Contains(own, e => e.EntityId == sharedAction.IntegrationActionId);
+        }
+        Assert.Empty(Items(await Audit(other).Get(entityId: mineLive.IntegrationActionId)));
+        await Assert.ThrowsAsync<NotFoundException>(() => Audit(other).GetById(hiddenEvent, default));
+        Assert.NotNull((await Audit(owner).GetById(hiddenEvent, default)).Value);
     }
 
     // ── 2 (optional): nothing of a hidden row is read before the decision ──

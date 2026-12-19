@@ -269,6 +269,8 @@ public sealed class ToolDispatcher
         // agent does, this row is the only record that the call happened at all.
         using var trace = _trace.Begin(TraceEvent.CategoryTool, $"tool.{toolName}",
             new { tool = toolName, mutating = counts });
+        // Decided before the call runs: a delete or a rename changes what its arguments name.
+        var auditTarget = counts ? await AuditTargetAsync(toolName, args, hidden, ct) : ToolAuditTarget.None;
         var (result, error, denied) = hidden is null
             ? await RunAsync(handler, args, ct)
             : await RunAsync(toolName, Known(HubNotFound(toolName, hidden, args)), args, ct);
@@ -281,7 +283,7 @@ public sealed class ToolDispatcher
             toolName, sw.ElapsedMilliseconds, _mutationsUsed, MutationBudget, error is null);
 
         // Audit the executed artifact — mutating tools only (reads aren't audited).
-        if (counts) await AuditAsync(toolName, args, error is null, error, ct);
+        if (counts) await AuditAsync(toolName, args, error is null, error, auditTarget, ct);
 
         if (error is null) return new ToolCallOutput { Success = true, Result = result };
 
@@ -306,10 +308,11 @@ public sealed class ToolDispatcher
             // A retry onto a hidden connection gets what a retry onto a missing one gets.
             if (correctedHidden is not null) await _gate!.EvaluateAsync(correctedHidden, ToolCallSurface.Chat, ct);
             _logger.LogInformation("ai.tool.selfcorrect.retry tool={Tool} source={Source}", toolName, correction.Source);
+            var retryTarget = counts ? await AuditTargetAsync(toolName, corrected, correctedHidden, ct) : ToolAuditTarget.None;
             var (retryResult, retryError, _) = correctedHidden is null
                 ? await RunAsync(handler, corrected, ct)
                 : await RunAsync(toolName, Known(HubNotFound(toolName, correctedHidden, corrected)), corrected, ct);
-            if (counts) await AuditAsync(toolName, corrected, retryError is null, retryError, ct);
+            if (counts) await AuditAsync(toolName, corrected, retryError is null, retryError, retryTarget, ct);
             await _selfCorrection.RecordOutcomeAsync(new CorrectionAttempt(toolName, args, error, correction, retryError is null), ct);
             return new ToolCallOutput { Success = retryError is null, Result = retryResult };
         }
@@ -526,16 +529,59 @@ public sealed class ToolDispatcher
         return result;
     }
 
-    private async Task AuditAsync(string toolName, JsonElement args, bool ok, string? error, CancellationToken ct)
+    // What the call's audit row is about (ToolAuditTarget), decided from what the caller can see: a hub connection the
+    // call was answered as missing for is its key only while the caller can see it (one that went away while the gate
+    // handled the call). Someone else's owner-only connection is a missing one to the caller, so the row of a call on it
+    // is decided from the arguments, exactly as a call on a name that names nothing. A lookup that fails withholds the
+    // arguments.
+    private async Task<ToolAuditTarget> AuditTargetAsync(string toolName, JsonElement args, HubToolCall? answeredMissing, CancellationToken ct)
     {
+        if (answeredMissing is not null && ConnectionAccess.CanSee(answeredMissing.Connection, _user))
+            return ToolAuditTarget.Keyed(answeredMissing.Connection.Id);
+        if (!ToolAuditTarget.Applies(toolName)) return ToolAuditTarget.None;
+        if (_sp?.GetService(typeof(Data.Db.AppDbContext)) is not Data.Db.AppDbContext db) return ToolAuditTarget.Unresolved;
+        try
+        {
+            return await ToolAuditTarget.ResolveAsync(db, _sp.GetService(typeof(Specs.IApiSpecIndex)) as Specs.IApiSpecIndex,
+                _user, toolName, args, ct);
+        }
+        catch (Exception ex) when (CallerCancellation.Applies(ct))
+        {
+            // The caller stopped waiting: cancellation, not a lookup failure.
+            CallerCancellation.Throw(ex, ct);
+            throw;
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning("audit.tool.target_unresolved tool={Tool} error={Error}", toolName, ex.GetType().Name);
+            return ToolAuditTarget.Unresolved;
+        }
+    }
+
+    private async Task AuditAsync(string toolName, JsonElement args, bool ok, string? error, ToolAuditTarget target, CancellationToken ct)
+    {
+        // Refused because a record hidden from the caller holds the name the call asked for: a row would tell its readers
+        // the record exists, which a free name never does. The log line keeps it for operators.
+        if (target.Omits(error))
+        {
+            _logger.LogInformation("audit.tool.omitted tool={Tool} reason=hidden_holder", toolName);
+            return;
+        }
         try
         {
             // Redacted, not raw: `set_secret` takes the value and `create_credential`
             // takes a password, so auditing the arguments verbatim wrote plaintext
             // secrets into the one table built to be handed to an auditor.
-            await _audit.LogAsync("agent.tool", entityId: null, action: toolName,
+            // A call that changed records other readers can see along with the caller's own (a permission call's
+            // other entries) leaves those changes on their trail, in a row of their own without the caller's entries.
+            if (ok && target.SharedArguments is { } shared)
+                await _audit.LogAsync("agent.tool", entityId: null, action: toolName,
+                    before: null,
+                    after: new { arguments = Conversation.ToolTelemetry.Redact(shared), ok, error = (string?)null }, ct);
+            // Keyed by the caller's own hidden record it is about (ToolAuditTarget).
+            await _audit.LogAsync("agent.tool", entityId: target.KeyFor(error), action: toolName,
                 before: null,
-                after: new { arguments = Conversation.ToolTelemetry.Redact(args), ok, error }, ct);
+                after: new { arguments = Conversation.ToolTelemetry.Redact(target.Arguments(args)), ok, error = target.Error(error) }, ct);
         }
         catch (Exception ex)
         {

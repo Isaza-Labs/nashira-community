@@ -336,12 +336,29 @@ public sealed class CallApprovalService
         : current.ExpiresAt <= now ? "expired"
         : "binding_mismatch";
 
-    /// <summary>Records an approval id that authorized nothing (expired, or a mismatch with its reason).</summary>
+    /// <summary>
+    /// Records an approval id that authorized nothing (expired, or a mismatch with its reason). The row says which
+    /// connection and tool the call was for, so it is keyed by something the trail's readers hide exactly when they
+    /// cannot see that connection: the approval's id when it is an approval on that connection (approvals on a hidden
+    /// connection are hidden with it), else the connection's own id. An unknown id, or one of an approval on another
+    /// connection, says nothing about the call's connection to whoever may see that id; the id offered stays in the body.
+    /// </summary>
     public async Task AuditMismatchAsync(Guid approvalId, string reason, ApprovalBinding b, CancellationToken ct)
     {
+        var key = b.ConnectionId;
         try
         {
-            await _audit.LogRequiredAsync(HybridAuditEvents.Approval.EntityType, approvalId,
+            if (await _db.CallApprovals.AsNoTracking().AnyAsync(a => a.ApprovalId == approvalId
+                    && a.ConnectionKind == b.ConnectionKind && a.ConnectionId == b.ConnectionId, ct))
+                key = approvalId;
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            // Not known to be on the call's connection: keyed by the connection.
+        }
+        try
+        {
+            await _audit.LogRequiredAsync(HybridAuditEvents.Approval.EntityType, key,
                 reason == "expired" ? HybridAuditEvents.Approval.Expired : HybridAuditEvents.Approval.Mismatch,
                 new { approval_id = approvalId, reason, tool = b.ToolName, connection_id = b.ConnectionId, args_sha256 = b.ArgsSha256 }, ct);
         }
