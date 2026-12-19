@@ -17,6 +17,8 @@
     <!-- EF Core + PostgreSQL -->
     <PackageReference Include="Cronos" Version="0.8.4" />
     <PackageReference Include="MailKit" Version="4.17.0" />
+    <!-- Pin the transitive PKCS dependency to the patched .NET 10 release. -->
+    <PackageReference Include="System.Security.Cryptography.Pkcs" Version="10.0.13" />
     <!-- Teams has no Socket Mode; an Azure Relay Hybrid Connection stands in for one,
          letting a VPN-only deployment receive Bot Framework activities over an outbound
          connection instead of a public webhook. -->
