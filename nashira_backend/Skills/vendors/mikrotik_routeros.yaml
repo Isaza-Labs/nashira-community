@@ -35,6 +35,9 @@ commands:
     command: /routing ospf neighbor print
     description: OSPF adjacencies.
   - intent: show_vlans
+    command: /interface bridge vlan print
+    description: Bridge VLAN table with VLAN IDs and tagged/untagged port membership.
+  - intent: show_vlan_interfaces
     command: /interface vlan print
     description: VLAN interfaces.
   - intent: show_inventory
@@ -65,8 +68,8 @@ commands:
     command: /interface print stats
     description: Per-interface packet and byte counters.
   - intent: show_spanning_tree
-    command: /interface bridge print
-    description: Bridge/STP state.
+    command: /interface bridge monitor [find] once
+    description: One-shot bridge monitor with operational STP root/role and topology-change state.
   - intent: show_etherchannel
     command: /interface bonding print
     description: Bonding bundle status.

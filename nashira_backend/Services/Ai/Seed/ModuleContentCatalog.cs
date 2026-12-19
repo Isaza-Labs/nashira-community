@@ -37,13 +37,10 @@ public static class ModuleContentCatalog
                 ModuleId.Core, ModuleId.Fleet, ModuleId.Integrations,
                 ModuleId.Automation, ModuleId.AiStudio, ModuleId.Governance, ModuleId.Secrets],
 
-            ["config-management.md"] = [
-                ModuleId.Core, ModuleId.Fleet, ModuleId.Automation, ModuleId.AiStudio, ModuleId.Governance],
-            ["change-management.md"] = [
-                ModuleId.Core, ModuleId.Fleet, ModuleId.Automation, ModuleId.AiStudio, ModuleId.Governance],
+            ["config-management.md"] = [ModuleId.Core, ModuleId.Fleet, ModuleId.AiStudio],
+            ["change-management.md"] = [ModuleId.Core, ModuleId.Fleet, ModuleId.AiStudio],
             ["network-troubleshooting.md"] = [
-                ModuleId.Core, ModuleId.Fleet, ModuleId.Knowledge, ModuleId.Automation,
-                ModuleId.AiStudio, ModuleId.Governance],
+                ModuleId.Core, ModuleId.Fleet, ModuleId.Knowledge, ModuleId.AiStudio],
 
             ["administration.md"] = [ModuleId.AiStudio],
             ["knowledge.md"] = [ModuleId.Knowledge, ModuleId.AiStudio],

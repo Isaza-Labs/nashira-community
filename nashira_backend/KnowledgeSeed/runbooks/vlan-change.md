@@ -2,7 +2,7 @@
 
 ## Pre-checks
 1. Snapshot the target device config.
-2. Confirm the VLAN id is unused or already exists as expected (`show_vlans`).
+2. Confirm the VLAN id is unused or already exists as expected (`show_vlans`; `show_vlan_interfaces` where VLAN interfaces are used).
 3. Confirm trunk/access ports and the uplink carry the VLAN (`show_vlans`, `show_etherchannel`).
 4. Check spanning-tree state for the VLAN (`show_spanning_tree`).
 5. Confirm the change window and approval.

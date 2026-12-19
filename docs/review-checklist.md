@@ -20,11 +20,22 @@ finding an external reviewer (GitHub Copilot) has raised on this repository.
       `read_only: false`.
 - [ ] The capability matrix in `Skills/vendors/README.md` matches the
       catalog's actual read/write intents.
+- [ ] **Output semantics, not just syntax:** every evidence/runbook command
+      returns the operational data the runbook uses. Configuration/settings
+      commands are not evidence (e.g. RouterOS STP needs
+      `/interface bridge monitor [find] once`, not `/interface bridge print`;
+      RouterOS VLAN membership needs `/interface bridge vlan print`, not only
+      `/interface vlan print`).
+- [ ] Each runbook check names the intent/command that produces its evidence,
+      and the catalog has that intent for every platform the runbook targets.
 
 ## 2. Gating and permissions
 
 - [ ] Every module prerequisite is actually needed by the content (e.g. a
-      troubleshooting guide should not require `Secrets`).
+      troubleshooting guide should not require `Secrets`). Safety guides
+      (`config-management`, `change-management`, `network-troubleshooting`)
+      require only `Core`, `Fleet`, `AiStudio` (plus `Knowledge` for
+      `network-troubleshooting`) — not `Automation` or `Governance`.
 - [ ] Workflow triggers match the permissions the job needs: a read-only
       token cannot upload SARIF, so `push` scans should be limited to `main`
       (Dependabot branches run with a read-only token).
