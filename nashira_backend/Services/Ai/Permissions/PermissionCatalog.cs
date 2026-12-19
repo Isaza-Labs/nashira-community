@@ -20,7 +20,7 @@ public interface IPermissionCatalog
 
     /// <summary>
     /// A test for stored rows: true when the key names a target the caller cannot see (someone else's owner-only
-    /// connection or a spec bound to one) and is not spelled exactly as a target the caller can see. Such rows are
+    /// connection or a spec bound to one) and is not spelled exactly as a live target the caller can see. Such rows are
     /// left out of what the caller reads and are never changed by the caller's writes; they stay in force, since
     /// the guard decides for the acting user, not for the admin reading them.
     /// </summary>
@@ -70,10 +70,11 @@ public sealed class PermissionCatalog : IPermissionCatalog
 
     public async Task<Func<string, bool>> HiddenTargetTestAsync(CancellationToken ct)
     {
-        // Deleted targets count too: a stored row on someone else's deleted owner-only connection (or a spec
-        // of one) names it as much as before the delete.
+        // Deleted hidden targets count too: a stored row on someone else's deleted owner-only connection (or a spec
+        // of one) names it as much as before the delete. A deleted visible target vouches for nothing: its exact
+        // spelling does not unmask a row that names a live (or deleted) hidden target spelled the same way.
         var all = await ListAllAsync(includeDeleted: true, ct);
-        var visible = all.Where(r => !r.Hidden).Select(r => r.Resource.Key).ToList();
+        var visible = all.Where(r => r.IsActive && !r.Hidden).Select(r => r.Resource.Key).ToList();
         var hidden = all.Where(r => r.Hidden).Select(r => r.Resource.Key).ToList();
         // A key that names a hidden target is shown only when it is spelled exactly as a target the caller can
         // see (names are unique per audience, so the same exact name may be someone's private server and a shared
@@ -103,8 +104,9 @@ public sealed class PermissionCatalog : IPermissionCatalog
     }
 
     /// <summary>
-    /// The key a write stores for a requested target: the requested spelling when it is exactly a target the caller
-    /// can see, else that visible target's own spelling. A row is never stored under a spelling the caller cannot
+    /// The key a write stores for a requested target: always a visible target's own key, the one spelled as requested
+    /// when there is one (with the kind prefix as the catalog writes it: "MCP:splunk" is stored as "mcp:splunk"), else
+    /// the lowest by ordinal. A row is never stored under a spelling the caller cannot
     /// see (say "mcp:Splunk" typed for a shared "splunk" while someone's private "Splunk" exists): such a row would
     /// be hidden from the caller as soon as it is written, and the answer would tell them it is someone else's.
     /// Null when the key names nothing in <paramref name="visible"/>.
@@ -113,9 +115,8 @@ public sealed class PermissionCatalog : IPermissionCatalog
     {
         var matches = visible.Where(r => SameTarget(r.Key, requested)).Select(r => r.Key).ToList();
         if (matches.Count == 0) return null;
-        return matches.FirstOrDefault(k => SameSpelling(k, requested)) is not null
-            ? requested
-            : matches.OrderBy(k => k, StringComparer.Ordinal).First();
+        return matches.FirstOrDefault(k => SameSpelling(k, requested))
+            ?? matches.OrderBy(k => k, StringComparer.Ordinal).First();
     }
 
     /// <summary>
@@ -131,10 +132,10 @@ public sealed class PermissionCatalog : IPermissionCatalog
             .ToList();
 
     // Every live target (or every target, deleted ones included), each marked hidden when the caller may not
-    // see it.
-    private async Task<List<(PermissionResource Resource, bool Hidden)>> ListAllAsync(bool includeDeleted, CancellationToken ct)
+    // see it, and active unless it was deleted.
+    private async Task<List<(PermissionResource Resource, bool Hidden, bool IsActive)>> ListAllAsync(bool includeDeleted, CancellationToken ct)
     {
-        var result = Domains().Select(d => (d, false)).ToList();
+        var result = Domains().Select(d => (d, false, true)).ToList();
         var signedIn = _user.IsAuthenticated;
         var callerId = signedIn ? _user.UserId : Guid.Empty;
         static bool HiddenRow(string origin, string visibility, Guid? owner, bool signedIn, Guid callerId) =>
@@ -144,21 +145,21 @@ public sealed class PermissionCatalog : IPermissionCatalog
         var integrations = await _db.Integrations.AsNoTracking()
             .Where(i => includeDeleted || i.IsActive)
             .OrderBy(i => i.Name)
-            .Select(i => new { i.IntegrationId, i.Name, i.Slug, i.Type, i.Origin, i.Visibility, i.OwnerUserId })
+            .Select(i => new { i.IntegrationId, i.Name, i.Slug, i.Type, i.Origin, i.Visibility, i.OwnerUserId, i.IsActive })
             .ToListAsync(ct);
         result.AddRange(integrations.Select(i => (new PermissionResource(
             IntegrationPrefix + i.Slug, KindIntegration, i.Name,
             string.IsNullOrWhiteSpace(i.Type) ? "Integration" : $"{i.Type} integration"),
-            HiddenRow(i.Origin, i.Visibility, i.OwnerUserId, signedIn, callerId))));
+            HiddenRow(i.Origin, i.Visibility, i.OwnerUserId, signedIn, callerId), i.IsActive)));
 
         var mcpServers = await _db.McpServers.AsNoTracking()
             .Where(s => includeDeleted || s.IsActive)
             .OrderBy(s => s.Name)
-            .Select(s => new { s.Name, s.ToolCount, s.Origin, s.Visibility, s.OwnerUserId })
+            .Select(s => new { s.Name, s.ToolCount, s.Origin, s.Visibility, s.OwnerUserId, s.IsActive })
             .ToListAsync(ct);
         result.AddRange(mcpServers.Select(s => (new PermissionResource(
             McpPrefix + s.Name, KindMcp, s.Name, $"MCP server · {s.ToolCount} tools"),
-            HiddenRow(s.Origin, s.Visibility, s.OwnerUserId, signedIn, callerId))));
+            HiddenRow(s.Origin, s.Visibility, s.OwnerUserId, signedIn, callerId), s.IsActive)));
 
         // A spec bound to an integration the caller cannot see is hidden with it (an inactive owner is
         // not hidden: its spec is listed as before).
@@ -170,11 +171,11 @@ public sealed class PermissionCatalog : IPermissionCatalog
         var specs = await _db.AiApiSpecs.AsNoTracking()
             .Where(s => includeDeleted || s.IsActive)
             .OrderBy(s => s.Api)
-            .Select(s => new { s.Api, s.OperationCount, s.IntegrationId })
+            .Select(s => new { s.Api, s.OperationCount, s.IntegrationId, s.IsActive })
             .ToListAsync(ct);
         result.AddRange(specs.Select(s => (new PermissionResource(
             ApiPrefix + s.Api, KindApi, s.Api, $"API spec · {s.OperationCount} operations"),
-            s.IntegrationId is { } owner && hiddenOwnerIds.Contains(owner))));
+            s.IntegrationId is { } owner && hiddenOwnerIds.Contains(owner), s.IsActive)));
 
         return result;
     }

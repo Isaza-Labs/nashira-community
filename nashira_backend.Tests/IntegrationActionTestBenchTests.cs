@@ -5,7 +5,10 @@ using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
+using Microsoft.Extensions.Options;
+using nashira_backend.Configuration;
 using nashira_backend.Controllers;
 using nashira_backend.Data.Db;
 using nashira_backend.Data.DTos.Integration;
@@ -15,10 +18,12 @@ using nashira_backend.Exceptions;
 using nashira_backend.Services.Ai.Permissions;
 using nashira_backend.Services.Ai.Secrets;
 using nashira_backend.Services.Audit;
+using nashira_backend.Services.Auth;
 using nashira_backend.Services.Identity;
 using nashira_backend.Services.Integration;
 using nashira_backend.Services.Net;
 using nashira_backend.Services.Security;
+using nashira_backend.Services.Trace;
 using nashira_backend.Services.Worker;
 using nashira_backend.Services.Worker.Handlers;
 using ActionEntity = nashira_backend.Data.Models.IntegrationAction;
@@ -200,6 +205,123 @@ public class IntegrationActionTestBenchTests
         Assert.Equal("https://netbox.example.test/api/dcim/devices/7/purge/", http.LastUrl);
     }
 
+    // Two active actions of one integration with the same name (distinct operation ids, methods and paths). The bench
+    // is told the name for its messages only: testing the one with the higher id runs that one, where a lookup by name
+    // (lowest id first) would have run the other.
+    [Fact]
+    public async Task A_test_runs_the_action_picked_by_id_when_another_action_has_the_same_name()
+    {
+        await using var db = Db();
+        var (integration, _) = await Seed(db);
+        ActionEntity Named(string id, string operationId, string method, string path) => new()
+        {
+            IntegrationActionId = new Guid(id), IntegrationId = integration.IntegrationId, OperationId = operationId,
+            Name = "Device", Method = method, Path = path, ReadOnly = method == "GET", Enabled = true, IsActive = true,
+        };
+        var lower = Named("00000000-0000-0000-0000-000000000001", "netbox:get_device_brief", "GET", "/dcim/devices/{id}/brief/");
+        var higher = Named("ffffffff-ffff-ffff-ffff-ffffffffffff", "netbox:patch_device", "PATCH", "/dcim/devices/{id}/");
+        db.IntegrationActions.AddRange(higher, lower);
+        await db.SaveChangesAsync();
+        var http = new RecordingHttp(HttpStatusCode.OK, """{"id":7}""");
+        var audit = new RecordingAudit();
+
+        var result = await Controller(db, http, audit).Test(integration.IntegrationId, higher.IntegrationActionId,
+            new TestIntegrationActionRequest { Params = JsonSerializer.SerializeToElement(new { id = "7" }) }, default);
+
+        Assert.True(result.Value!.Success, result.Value.Error);
+        Assert.Equal("PATCH", http.LastMethod);
+        Assert.Equal("https://netbox.example.test/api/dcim/devices/7/", http.LastUrl);
+        var row = Assert.Single(audit.Rows);
+        Assert.Equal(higher.IntegrationActionId, row.Id);
+        Assert.Equal("PATCH", JsonSerializer.SerializeToElement(row.After).GetProperty("method").GetString());
+
+        // And the lower one, by its own id, is the one that runs then.
+        var other = await Controller(db, http, audit).Test(integration.IntegrationId, lower.IntegrationActionId,
+            new TestIntegrationActionRequest { Params = JsonSerializer.SerializeToElement(new { id = "7" }) }, default);
+        Assert.True(other.Value!.Success, other.Value.Error);
+        Assert.Equal("GET", http.LastMethod);
+        Assert.Equal("https://netbox.example.test/api/dcim/devices/7/brief/", http.LastUrl);
+    }
+
+    // An exception the handler did not expect (here from the secret resolver, with a database host and a password in
+    // its text) is a failed test with fixed text and its code, audited; the exception goes to the log only.
+    [Fact]
+    public async Task A_handler_bug_comes_back_as_fixed_text_and_its_exception_is_logged_only()
+    {
+        await using var db = Db();
+        var (integration, action) = await Seed(db);
+        var http = new RecordingHttp(HttpStatusCode.OK, "{}");
+        var audit = new RecordingAudit();
+        var logger = new RecordingLogger<IntegrationActionController>();
+        var controller = Controller(db, http, audit, secrets: new ThrowingResolver(), logger: logger);
+
+        var result = await controller.Test(integration.IntegrationId, action.IntegrationActionId,
+            new TestIntegrationActionRequest { Params = JsonSerializer.SerializeToElement(new { id = "1" }) }, default);
+
+        var body = result.Value!;
+        Assert.False(body.Success);
+        Assert.Equal("exception", body.ErrorCode);
+        Assert.Equal(SnippetCall.HandlerFailed, body.Error);
+        Assert.Equal(SnippetCall.HandlerFailed, body.Output!.Value.GetProperty("error").GetString());
+        var answer = JsonSerializer.Serialize(body);
+        Assert.DoesNotContain("db.internal.example", answer);
+        Assert.DoesNotContain("hunter2", answer);
+        Assert.Null(http.LastUrl);
+        var row = Assert.Single(audit.Rows);
+        var after = JsonSerializer.SerializeToElement(row.After);
+        Assert.Equal("exception", after.GetProperty("error_code").GetString());
+        Assert.DoesNotContain("db.internal.example", after.GetRawText());
+        var logged = Assert.Single(logger.Entries, e => e.Level == LogLevel.Error);
+        Assert.Equal(ThrowingResolver.Text, Assert.IsType<InvalidOperationException>(logged.Exception).Message);
+    }
+
+    // The caller stopping while the handler fails (a transport error racing the cancellation) is cancellation out of
+    // the bench: not a failed test, no audit row, and nothing logged as an error or naming the racing failure.
+    [Fact]
+    public async Task A_caller_that_stops_waiting_gets_cancellation_and_nothing_is_logged_as_an_error()
+    {
+        await using var db = Db();
+        var (integration, action) = await Seed(db);
+        using var cts = new CancellationTokenSource();
+        var http = new RecordingHttp(HttpStatusCode.OK, "{}");
+        var audit = new RecordingAudit();
+        var logger = new RecordingLogger<IntegrationActionController>();
+        var controller = Controller(db, http, audit, secrets: new CancellingResolver(cts), logger: logger);
+
+        var cancelled = await Assert.ThrowsAnyAsync<OperationCanceledException>(() => controller.Test(
+            integration.IntegrationId, action.IntegrationActionId,
+            new TestIntegrationActionRequest { Params = JsonSerializer.SerializeToElement(new { id = "1" }) }, cts.Token));
+
+        Assert.Null(cancelled.InnerException);
+        Assert.DoesNotContain(CancellingResolver.Address, cancelled.ToString());
+        Assert.Empty(audit.Rows);
+        Assert.Null(http.LastUrl);
+        Assert.DoesNotContain(logger.Entries, e => e.Level >= LogLevel.Warning);
+        Assert.DoesNotContain(logger.Entries, e => e.Message.Contains(CancellingResolver.Address, StringComparison.Ordinal));
+    }
+
+    // The same wrapper runs every workflow step: a cancelled caller's step is cancellation there too, not a failed step
+    // that the run's failure and always branches would follow.
+    [Fact]
+    public async Task The_shared_step_wrapper_turns_a_caller_cancellation_into_cancellation_not_a_failed_step()
+    {
+        using var cts = new CancellationTokenSource();
+        var logger = new RecordingLogger<IntegrationActionTestBenchTests>();
+        var request = new SnippetRequest
+        {
+            NodeId = "step", WorkflowId = Guid.NewGuid(), SnippetId = null, SnippetType = nashira_backend.Data.Models.Snippet.TypeIntegrationAction,
+            Input = JsonSerializer.SerializeToElement(new { }),
+        };
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => SnippetCall.RunAsync(request, (_, _) =>
+            {
+                cts.Cancel();
+                throw new HttpRequestException($"connection to {CancellingResolver.Address} reset");
+            }, redactOutput: false, exposeExceptionMessage: true, logger, cts.Token));
+
+        Assert.DoesNotContain(logger.Entries, e => e.Level >= LogLevel.Warning);
+    }
+
     // A denial the handler raises (a credential used outside its allowed hosts) is the workflow's structured failure
     // with its code, not an exception out of the bench, and the test is on the record like any other.
     [Fact]
@@ -225,34 +347,43 @@ public class IntegrationActionTestBenchTests
         Assert.Equal(CredentialScope.OutOfScopeCode, after.GetProperty("error_code").GetString());
     }
 
-    // A non-hub action that resolved a stored secret (here in its body) has its output withheld, as a workflow step's
-    // is: no response body, headers or status line reach the bench's answer or its audit row.
+    // A non-hub action that resolved a stored secret (here in its body, through the real resolver) has its output
+    // withheld, as a workflow step's is: no response body, headers or status line reach the bench's answer or its
+    // audit row.
     [Fact]
     public async Task A_test_that_resolved_a_secret_has_its_output_withheld()
     {
+        const string secretValue = "nb-token-7f3a91";
         await using var db = Db();
         var (integration, action) = await Seed(db);
+        db.Secrets.Add(new Secret { SecretId = Guid.NewGuid(), Name = "netbox-token", EncryptedValue = Encoding.UTF8.GetBytes(secretValue) });
+        await db.SaveChangesAsync();
         var http = new RecordingHttp(HttpStatusCode.OK, """{"echo":"upstream-said-this"}""");
         var audit = new RecordingAudit();
-        var controller = Controller(db, http, audit, secrets: new MarkingResolver());
+        var controller = Controller(db, http, audit, secrets: RealResolver(db));
 
         var result = await controller.Test(integration.IntegrationId, action.IntegrationActionId,
             new TestIntegrationActionRequest
             {
                 Params = JsonSerializer.SerializeToElement(new { id = "1" }),
-                Body = JsonSerializer.SerializeToElement(new { token = "${secret:vault/netbox#token}" }),
+                Body = JsonSerializer.SerializeToElement(new { token = "${secret:secret:netbox-token:value}" }),
             }, default);
 
-        Assert.NotNull(http.LastUrl); // the call was made
+        // The call was made, with the secret substituted into what was sent.
+        Assert.NotNull(http.LastUrl);
+        Assert.Equal(secretValue, JsonDocument.Parse(http.LastBody!).RootElement.GetProperty("token").GetString());
         var body = result.Value!;
         Assert.True(body.Success);
         Assert.Equal(JsonValueKind.String, body.Output!.Value.ValueKind);
         Assert.Equal(StepOutputPrivacy.Redacted, body.Output.Value.GetString());
         Assert.DoesNotContain("upstream-said-this", JsonSerializer.Serialize(body));
+        Assert.DoesNotContain(secretValue, JsonSerializer.Serialize(body));
         var row = Assert.Single(audit.Rows);
         var after = JsonSerializer.SerializeToElement(row.After);
+        Assert.True(after.GetProperty("success").GetBoolean());
         Assert.Equal(JsonValueKind.Null, after.GetProperty("status_code").ValueKind);
         Assert.DoesNotContain("upstream-said-this", after.GetRawText());
+        Assert.DoesNotContain(secretValue, after.GetRawText());
 
         // Without a resolved secret the same call is shown as before.
         var plain = await Controller(db, http, new RecordingAudit()).Test(integration.IntegrationId, action.IntegrationActionId,
@@ -327,13 +458,13 @@ public class IntegrationActionTestBenchTests
     };
 
     private static IntegrationActionController Controller(AppDbContext db, RecordingHttp http, RecordingAudit audit,
-        IIntegrationAuthApplier? auth = null, ISecretResolver? secrets = null)
+        IIntegrationAuthApplier? auth = null, ISecretResolver? secrets = null, ILogger<IntegrationActionController>? logger = null)
     {
         var handler = new IntegrationActionSnippetHandler(
             db, auth ?? new NoAuth(), secrets ?? new EchoResolver(), new AllowAllGuard(), http,
             NullLogger<IntegrationActionSnippetHandler>.Instance);
         var services = new ServiceCollection().AddSingleton(handler).BuildServiceProvider();
-        return new IntegrationActionController(db, new Admin(), audit)
+        return new IntegrationActionController(db, new Admin(), audit, logger)
         {
             ControllerContext = new ControllerContext
             {
@@ -342,25 +473,58 @@ public class IntegrationActionTestBenchTests
         };
     }
 
+    // The real resolver, as an administrator (who may resolve stored secrets), over the test's database.
+    private static SecretResolver RealResolver(AppDbContext db) =>
+        new(db, new PlainProtector(), new Admin(), new HttpContextAccessor { HttpContext = null },
+            new JwtTokenService(Options.Create(new JwtOptions
+            {
+                Issuer = "nashira", Audience = "nashira", AccessTokenMinutes = 15,
+                Key = "test-signing-key-that-is-long-enough-for-hmac-256",
+            }), NullLogger<JwtTokenService>.Instance),
+            new NullTrace(), NullLogger<SecretResolver>.Instance);
+
     private sealed class RecordingHttp(HttpStatusCode status, string body) : IHttpClientFactory
     {
         public string? LastUrl { get; private set; }
         public string? LastMethod { get; private set; }
+        public string? LastBody { get; private set; }
 
         public HttpClient CreateClient(string name) => new(new Stub(this, status, body));
 
         private sealed class Stub(RecordingHttp owner, HttpStatusCode status, string body) : HttpMessageHandler
         {
-            protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
+            protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
             {
                 owner.LastUrl = request.RequestUri!.ToString();
                 owner.LastMethod = request.Method.Method;
-                return Task.FromResult(new HttpResponseMessage(status)
+                owner.LastBody = request.Content is null ? null : await request.Content.ReadAsStringAsync(ct);
+                return new HttpResponseMessage(status)
                 {
                     Content = new StringContent(body, Encoding.UTF8, "application/json"),
-                });
+                };
             }
         }
+    }
+
+    private sealed class RecordingLogger<T> : ILogger<T>
+    {
+        public List<(LogLevel Level, string Message, Exception? Exception)> Entries { get; } = [];
+        public IDisposable? BeginScope<TState>(TState state) where TState : notnull => null;
+        public bool IsEnabled(LogLevel logLevel) => true;
+        public void Log<TState>(LogLevel logLevel, EventId eventId, TState state, Exception? exception,
+            Func<TState, Exception?, string> formatter) => Entries.Add((logLevel, formatter(state, exception), exception));
+    }
+
+    private sealed class PlainProtector : ISecretProtector
+    {
+        public byte[]? Encrypt(string? plaintext) => plaintext is null ? null : Encoding.UTF8.GetBytes(plaintext);
+        public string? Decrypt(byte[]? ciphertext) => ciphertext is null ? null : Encoding.UTF8.GetString(ciphertext);
+    }
+
+    private sealed class NullTrace : ITraceLogger
+    {
+        public void Event(string category, string action, object? metadata = null, string? error = null, int? durationMs = null) { }
+        public ITraceScope Begin(string category, string action, object? metadata = null) => throw new NotSupportedException();
     }
 
     private sealed class RecordingAudit : IAuditLogger
@@ -387,18 +551,31 @@ public class IntegrationActionTestBenchTests
             Task.FromException(denial);
     }
 
-    // Resolves every ${secret:...} reference the way the real resolver does as far as the step is concerned: it
-    // marks the step as having resolved secret material.
-    private sealed class MarkingResolver : ISecretResolver
+    // Fails the way an unexpected dependency failure does, with text that must not reach the bench's answer.
+    private sealed class ThrowingResolver : ISecretResolver
     {
+        public const string Text = "could not reach db.internal.example:5432 (user=nashira password=hunter2)";
         public Task<string?> ResolveAsync(string source, string idOrName, string field, CancellationToken ct) =>
-            Task.FromResult<string?>(null);
+            throw new InvalidOperationException(Text);
+        public Task<string> SubstituteAsync(string template, CancellationToken ct) => SubstituteAsync(template, false, ct);
+        public Task<string> SubstituteAsync(string template, bool allowSessionRefs, CancellationToken ct) =>
+            throw new InvalidOperationException(Text);
+    }
+
+    // The caller stops waiting while the handler is at work, and the work fails with a transport error as it stops.
+    private sealed class CancellingResolver(CancellationTokenSource caller) : ISecretResolver
+    {
+        public const string Address = "198.51.100.23:8443";
+        public Task<string?> ResolveAsync(string source, string idOrName, string field, CancellationToken ct)
+        {
+            caller.Cancel();
+            throw new HttpRequestException($"connection to {Address} reset");
+        }
         public Task<string> SubstituteAsync(string template, CancellationToken ct) => SubstituteAsync(template, false, ct);
         public Task<string> SubstituteAsync(string template, bool allowSessionRefs, CancellationToken ct)
         {
-            if (!template.Contains("${secret:", StringComparison.Ordinal)) return Task.FromResult(template);
-            SecretResolutionScope.MarkResolved();
-            return Task.FromResult(System.Text.RegularExpressions.Regex.Replace(template, @"\$\{secret:[^}]*\}", "resolved-value"));
+            caller.Cancel();
+            throw new HttpRequestException($"connection to {Address} reset");
         }
     }
 

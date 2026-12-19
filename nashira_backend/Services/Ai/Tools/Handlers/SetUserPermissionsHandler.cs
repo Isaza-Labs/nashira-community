@@ -112,6 +112,8 @@ public sealed class SetUserPermissionsHandler : IToolHandler
                 _db.UserToolPermissions.Add(row);
                 existing.Add(row);
             }
+            // A kept older row takes the visible target's spelling too, as the HTTP endpoint does.
+            row.ToolDomain = domain;
             row.CanRead = Bool(item, "can_read");
             row.CanWrite = Bool(item, "can_write");
             row.CanExecute = Bool(item, "can_execute");

@@ -105,8 +105,9 @@ public class AuditController : ControllerBase
     }
 
     // Someone else's owner-only hub connection does not exist for an administrator either (T6): the trail must not show
-    // its create/update snapshots (name, base URL), the gate's records about it, or the approvals asked for on it. Rows
-    // are excluded by entity id: the connection's own, and its approvals'.
+    // its create/update snapshots (name, base URL), the gate's records about it, the approvals asked for on it, or what
+    // was done to its actions (a test bench run names the integration, the action, its method and path). Rows are
+    // excluded by entity id: the connection's own, its approvals' and its actions' (retired ones included).
     private async Task<IQueryable<AuditEntity>> WithoutHiddenConnectionsAsync(IQueryable<AuditEntity> q, CancellationToken ct)
     {
         var integrations = await _db.Integrations.AsNoTracking()
@@ -128,7 +129,11 @@ public class AuditController : ControllerBase
             .Where(a => connectionIds.Contains(a.ConnectionId))
             .Select(a => a.ApprovalId)
             .ToListAsync(ct);
-        var hidden = connectionIds.Concat(approvalIds).Select(id => (Guid?)id).ToList();
+        var actionIds = await _db.IntegrationActions.AsNoTracking()
+            .Where(a => connectionIds.Contains(a.IntegrationId))
+            .Select(a => a.IntegrationActionId)
+            .ToListAsync(ct);
+        var hidden = connectionIds.Concat(approvalIds).Concat(actionIds).Select(id => (Guid?)id).ToList();
         return q.Where(a => a.EntityId == null || !hidden.Contains(a.EntityId));
     }
 

@@ -42,7 +42,7 @@ public class IntegrationActionController : ControllerBase
         _db = db;
         _user = user;
         _audit = audit;
-        _logger = logger ?? (ILogger)Microsoft.Extensions.Logging.Abstractions.NullLogger.Instance;
+        _logger = logger ?? Microsoft.Extensions.Logging.Abstractions.NullLogger<IntegrationActionController>.Instance;
     }
 
     [HttpGet]
@@ -142,7 +142,9 @@ public class IntegrationActionController : ControllerBase
     // the one that runs, and the audit row names the action that did. And it is called
     // through the workflow's own wrapper (SnippetCall): output is withheld once a secret
     // was resolved, and a denial comes back as a failed result with its code, audited
-    // like any other test.
+    // like any other test. A handler bug comes back as a failed test with fixed text and
+    // its code; the exception itself (which can name a database host, a query or a URL)
+    // goes to the log only.
     [SkipAudit] // self-audits: the generic row would store the upstream's response body
     [HttpPost("{id:guid}/test")]
     [EnableRateLimiting(RateLimitingConfiguration.WriteNormal)]
@@ -192,10 +194,10 @@ public class IntegrationActionController : ControllerBase
         var watch = Stopwatch.StartNew();
         var result = await SnippetCall.RunAsync(request,
             (r, c) => handler.ExecuteExactAsync(r, integration.IntegrationId, action.IntegrationActionId, c),
-            redactOutput: false, _logger, ct);
+            redactOutput: false, exposeExceptionMessage: false, _logger, ct);
         watch.Stop();
-        // The caller stopped waiting: cancellation, as before the shared wrapper (which turns any exception into a
-        // failed step), not a failed test.
+        // The caller stopped waiting: cancellation, not a failed test, also when the handler returned a result
+        // rather than throwing as it stopped.
         ct.ThrowIfCancellationRequested();
 
         // A test is a real call — a DELETE here deleted something — so it is on the

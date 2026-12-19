@@ -67,11 +67,15 @@ public class ActionTestBenchExactTargetTests
         };
     }
 
-    // The first test pins the integration's manifest (and is refused: nothing is granted yet); the admin then grants
-    // the action to themselves, as they would from the hub.
+    // The first test pins the integration's manifest (and is refused, sending nothing: nothing is granted yet); the
+    // admin then grants the action to themselves, as they would from the hub.
     private static async Task GrantAsync(Bench w, IntegrationEntity integration, IntegrationAction action)
     {
-        await Controller(w).Test(integration.IntegrationId, action.IntegrationActionId, null, default);
+        var sent = w.Http.Urls.Count;
+        var refused = (await Controller(w).Test(integration.IntegrationId, action.IntegrationActionId, null, default)).Value!;
+        Assert.False(refused.Success);
+        Assert.Equal(ToolCallRefusal.NotGranted, refused.ErrorCode);
+        Assert.Equal(sent, w.Http.Urls.Count);
         await new ToolGrantService(w.Db, w.Admin, Kit.Audit(w.Db, w.Admin))
             .SetGrantAsync(integration.IntegrationId, ToolCallGate.ActionTool(action.Name), w.Admin.UserId, true, default);
     }

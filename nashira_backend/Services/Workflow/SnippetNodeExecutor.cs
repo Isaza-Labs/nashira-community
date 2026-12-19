@@ -397,8 +397,9 @@ public sealed class SnippetNodeExecutor : INodeExecutor
         };
 
         // Secret tracking, output withholding and the mapping of a denial or a handler bug to a failed step: the
-        // wrapper the action test bench shares (SnippetCall), so the two cannot drift apart.
-        return await SnippetCall.RunAsync(request, handler.ExecuteAsync, redactOutput, _logger, ct);
+        // wrapper the action test bench shares (SnippetCall), so the two cannot drift apart. A run keeps a handler
+        // bug's message on its failed step, as it always has.
+        return await SnippetCall.RunAsync(request, handler.ExecuteAsync, redactOutput, exposeExceptionMessage: true, _logger, ct);
     }
 
     private NodeOutcome Record(

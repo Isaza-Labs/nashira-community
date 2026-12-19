@@ -104,11 +104,11 @@ public class PermissionsController : ControllerBase
         var hidden = await _catalog.HiddenTargetTestAsync(ct);
         var rows = candidates.Where(p => PermissionCatalog.SameTarget(p.ToolDomain, k) && !hidden(p.ToolDomain));
 
-        // One answer per user, as the guard decides it: when several rows name the target (older rows may differ
-        // only by case), every one of them must grant a capability for the user to have it (ToolResourceGuard
-        // requires All), so the capabilities are conjoined. Showing one of the rows instead would let the order
-        // the database returned them in decide what the screen says. The spelling shown is the one asked for
-        // when a row has it, else the lowest by ordinal.
+        // One answer per user, conjoined across visible rows, matching the guard's All rule: when several rows name
+        // the target (older rows may differ only by case), every one of them must grant a capability for the user to
+        // have it (ToolResourceGuard requires All), so the capabilities are conjoined. Showing one of the rows
+        // instead would let the order the database returned them in decide what the screen says. The spelling shown
+        // is the one asked for when a row has it, else the lowest by ordinal.
         return new OkObjectResult(rows
             .GroupBy(p => p.UserId)
             .OrderBy(g => g.Key)
@@ -200,6 +200,9 @@ public class PermissionsController : ControllerBase
                 _db.UserToolPermissions.Add(row);
                 existing.Add(row);
             }
+            // A kept older row (one that differs only by case) takes the visible target's spelling too, as a new
+            // row would: it stays the visible target's if someone later registers a private case variant.
+            row.ToolDomain = domain;
             row.CanRead = item.CanRead;
             row.CanWrite = item.CanWrite;
             row.CanExecute = item.CanExecute;
