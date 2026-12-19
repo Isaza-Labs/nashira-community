@@ -346,25 +346,32 @@ The `intent` is a vendor-neutral name, not a command: `show_ip_interfaces` resol
 
 A fresh install ships a seeded catalogue for `cisco_ios`, `cisco_xe`, `cisco_xr`,
 `cisco_nxos`, `cisco_asa`, `juniper_junos`, `arista_eos`, `nokia_sros`, `nokia_srl`,
-`huawei`, `fortinet` and `linux`. Every one of them answers `show_version`,
+`huawei`, `fortinet`, `linux`, `aruba_aoscx`, `aruba_osswitch`, `hp_comware`,
+`mikrotik_routeros`, `risecom_ros` and `extreme_exos`. Every one of them answers `show_version`,
 `show_interfaces` and `show_route_table`; most also carry `show_running_config`,
 `show_ip_interfaces`, `show_arp`, `show_lldp_neighbors`, `show_bgp_summary`,
 `show_ospf_neighbors`, `show_inventory`, `show_cpu`, `show_memory`, `show_logs`,
 `show_clock`, `show_users` and `show_environment`, plus `show_mac_table` and
-`show_vlans` on the switching platforms. `save_config` is the one seeded entry with
-`read_only: false`, and it is absent where persistence is a config-mode commit rather
-than an operational command (`cisco_xr`, `juniper_junos`).
+`show_vlans` on the switching platforms. The mutating entries (`save_config`,
+`configure_replace`, `commit_confirmed`, `rollback_config`, `archive_config`) carry
+`read_only: false`. On `cisco_xr` and `juniper_junos`, changes persist through a
+configuration-mode commit, so the catalogue omits `save_config`.
 
-Two ways this misses, and both are answers rather than problems:
+**ExtremeXOS requires an explicit save.** The `extreme_exos` catalogue omits
+`save_config` because the SSH runner cannot answer the confirmation prompt.
+After validating the change, tell the operator to run `save configuration`
+interactively and confirm the save. Unsaved changes are lost on reboot.
 
-- **`aruba_aoscx`, `aruba_osswitch`, `hp_comware`, `mikrotik_routeros`, `risecom_ros`
-  and `generic` ship no catalogue.** The SSH runner supports them; their command sets
-  have not been verified. Resolving on those platforms 404s on purpose — say the
-  platform has no catalogue entry and offer to add one with
-  `snippets_createVendorCommand`, rather than guessing syntax from a neighbouring vendor.
-- **A resolve that 404s for a seeded platform means that intent is not in the
-  catalogue**, not that the device cannot do it. Add the entry rather than falling back
-  to a literal command in the node — the next workflow gets it for free.
+When a lookup returns 404, check the platform and intent.
+
+- **`generic` ships no catalogue.** The SSH runner supports it, but its command set is
+  unknown by definition. Resolving on that platform 404s on purpose — say the platform
+  has no catalogue entry and offer to add one with `snippets_createVendorCommand`,
+  rather than guessing syntax from a neighbouring vendor.
+- **On a seeded platform**, check why the intent is missing before adding it.
+  Leave interactive commands such as the ExtremeXOS save out of the catalogue
+  and workflow nodes. For a verified non-interactive command, add a catalogue
+  entry so other workflows can reuse it.
 
 Never invent an intent name in a workflow and assume it resolves. Read the catalogue
 first with `snippets_listVendorCommands`, filtered by `platform` or `intent`.

@@ -19,3 +19,71 @@ commands:
   - intent: show_cpu
     command: get system performance status
     description: CPU and memory utilisation, session counts and uptime.
+
+  - intent: show_interface_errors
+    command: diagnose netlink interface list
+    description: Kernel interface error and drop counters.
+  - intent: show_interface_counters
+    command: diagnose netlink interface list
+    description: Per-interface packet and byte counters.
+  - intent: show_qos
+    command: diagnose firewall shaper traffic-shaper list
+    description: Traffic shaper bandwidth and drop counters.
+  - intent: show_policy_map
+    command: show firewall policy
+    description: Firewall policy configuration.
+  - intent: show_bgp_neighbors
+    command: get router info bgp neighbors
+    description: Detailed BGP neighbor state.
+  - intent: show_ospf_interface
+    command: get router info ospf interface
+    description: OSPF interface parameters and state.
+  - intent: show_ntp
+    command: diagnose sys ntp status
+    description: NTP synchronization, server reachability and clock offset.
+  - intent: show_aaa
+    command: show system admin
+    description: Administrator accounts and access.
+  - intent: show_snmp
+    command: show system snmp community
+    description: SNMP community configuration.
+  - intent: show_ha_status
+    command: get system ha status
+    description: HA role and peer state.
+  - intent: show_license
+    command: get system status
+    description: System status and license information.
+  - intent: show_boot
+    command: diagnose sys flash list
+    description: Firmware partitions and active image.
+  - intent: show_filesystem
+    command: diagnose sys flash list
+    description: Flash partition sizes and usage.
+  - intent: show_transceiver
+    command: get system interface transceiver
+    description: SFP module status and optical diagnostics where supported.
+  - intent: show_fan
+    command: execute sensor list
+    description: Fan readings on models with hardware sensors.
+  - intent: show_temperature
+    command: execute sensor list
+    description: Temperatures on models with hardware sensors.
+  - intent: show_logging
+    command: execute log display
+    description: Log entries matching the current log filter.
+  - intent: show_tech
+    command: execute tac report
+    description: Technical support diagnostic report.
+  - intent: show_bgp_summary
+    command: get router info bgp summary
+    description: BGP session summary.
+  - intent: show_ospf_neighbors
+    command: get router info ospf neighbor
+    description: OSPF neighbor states.
+  - intent: show_power
+    command: execute sensor list
+    description: Power supply status on models with hardware sensors.
+  - intent: save_config
+    command: execute cfg save
+    description: Persist configuration changes when cfg-save is set to manual.
+    read_only: false

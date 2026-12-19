@@ -56,3 +56,90 @@ commands:
     command: admin save
     description: Persist the running configuration to the boot config file.
     read_only: false
+
+  - intent: show_interface_errors
+    command: show port detail
+    description: Port detail with error counters.
+  - intent: show_interface_counters
+    command: show port statistics
+    description: Per-port packet and byte counters.
+  - intent: show_etherchannel
+    command: show lag
+    description: LAG bundle and member status.
+  - intent: show_qos
+    command: show qos sap-ingress
+    description: Ingress QoS policies for service access points (SAPs).
+  - intent: show_policy_map
+    command: show service sap-using
+    description: Ingress and egress QoS policy IDs applied to each service access point.
+  - intent: show_vrf
+    command: show service service-using
+    description: Service list including VPRN instances.
+  - intent: show_bgp_neighbors
+    command: show router bgp neighbor
+    description: Detailed BGP neighbor state.
+  - intent: show_bgp_evpn
+    command: show router bgp routes evpn mac
+    description: BGP EVPN MAC routes.
+  - intent: show_ospf_interface
+    command: show router ospf interface
+    description: OSPF interface parameters and state.
+  - intent: show_ntp
+    command: show system ntp
+    description: NTP configuration and sync state.
+  - intent: show_aaa
+    command: show system security authentication
+    description: System security/AAA configuration.
+  - intent: show_snmp
+    command: show system snmp
+    description: SNMP agent configuration.
+  - intent: show_ha_status
+    command: show redundancy synchronization
+    description: Standby CPM status, last failure time and boot/configuration synchronization status.
+  - intent: show_license
+    command: show system license
+    description: License feature and usage summary.
+  - intent: show_boot
+    command: show system information
+    description: Boot details and system information.
+  - intent: show_filesystem
+    command: file dir
+    description: Files and free space in the current directory.
+  - intent: show_transceiver
+    command: show port detail
+    description: Port details including digital diagnostics on supported transceivers.
+  - intent: show_power
+    command: show chassis power-supply
+    description: Power supply status and draw.
+  - intent: show_fan
+    command: show chassis environment
+    description: Fan tray status and speed.
+  - intent: show_temperature
+    command: show chassis environment
+    description: Temperature sensor readings.
+  - intent: show_logging
+    command: show log log-id 99
+    description: Default system event log.
+  - intent: show_candidate_config
+    command: info
+    description: Candidate configuration at the MD-CLI configuration root.
+  - intent: show_commit_history
+    command: show system management-interface commit-history
+    description: MD-CLI commit history and identifiers.
+  - intent: show_rollback
+    command: show system rollback
+    description: Classic CLI rollback checkpoints. Use show_commit_history for MD-CLI.
+  - intent: show_config_diff
+    command: compare
+    description: MD-CLI candidate changes relative to running config.
+  - intent: show_tech
+    command: show chassis detail
+    description: Detailed chassis diagnostics. Full support archives require a separate file write.
+  - intent: commit_confirmed
+    command: commit confirmed
+    description: Apply the MD-CLI candidate with automatic rollback unless confirmed with commit confirmed accept.
+    read_only: false
+  - intent: rollback_config
+    command: rollback 1
+    description: Load rollback index 1 into the MD-CLI candidate. Verify the diff before committing.
+    read_only: false

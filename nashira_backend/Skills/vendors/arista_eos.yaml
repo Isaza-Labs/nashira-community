@@ -47,9 +47,113 @@ commands:
     command: show clock
     description: Current system date and time.
   - intent: show_environment
-    command: show environment all
+    command: show system environment all
     description: Power, fan and temperature sensor readings.
   - intent: save_config
     command: copy running-config startup-config
     description: Persist the running configuration.
+    read_only: false
+
+  - intent: show_interface_errors
+    command: show interfaces counters errors
+    description: Interface error counters.
+  - intent: show_interface_counters
+    command: show interfaces counters
+    description: Per-interface packet and byte counters.
+  - intent: show_spanning_tree
+    command: show spanning-tree summary
+    description: Spanning-tree state per VLAN.
+  - intent: show_etherchannel
+    command: show port-channel summary
+    description: Port-channel bundle and member status.
+  - intent: show_port_security
+    command: show port-security
+    description: Port-security configuration and violations.
+  - intent: show_storm_control
+    command: show storm-control
+    description: Storm-control thresholds and levels.
+  - intent: show_qos
+    command: show qos interfaces
+    description: QoS configuration per interface.
+  - intent: show_policy_map
+    command: show policy-map interface
+    description: Policy-map application and counters.
+  - intent: show_vrf
+    command: show vrf
+    description: VRF definitions and interfaces.
+  - intent: show_bgp_neighbors
+    command: show ip bgp neighbors
+    description: Detailed BGP neighbor state.
+  - intent: show_bgp_evpn
+    command: show bgp evpn summary
+    description: EVPN address-family peer summary.
+  - intent: show_ospf_interface
+    command: show ip ospf interface
+    description: OSPF interface parameters and state.
+  - intent: show_ntp
+    command: show ntp associations
+    description: NTP peers and sync state.
+  - intent: show_aaa
+    command: show aaa methods
+    description: AAA methods and configuration.
+  - intent: show_snmp
+    command: show snmp
+    description: SNMP agent configuration and counters.
+  - intent: show_ha_status
+    command: show redundancy status
+    description: Local and peer supervisor states and redundancy protocol.
+  - intent: show_license
+    command: show license
+    description: License feature and usage summary.
+  - intent: show_boot
+    command: show boot
+    description: Boot image and configuration.
+  - intent: show_filesystem
+    command: show file systems
+    description: Filesystem list with free and total space.
+  - intent: show_transceiver
+    command: show interfaces transceiver
+    description: Transceiver diagnostics per interface.
+  - intent: show_power
+    command: show environment power
+    description: Power supply status and draw.
+  - intent: show_fan
+    command: show system environment cooling
+    description: Fan status, airflow direction and ambient temperature.
+  - intent: show_temperature
+    command: show environment temperature
+    description: Temperature sensor readings.
+  - intent: show_logging
+    command: show logging
+    description: Syslog buffer contents.
+  - intent: show_candidate_config
+    command: show session-config
+    description: Proposed configuration in the current configuration session.
+  - intent: show_commit_history
+    command: show configuration sessions
+    description: Configuration sessions and commits.
+  - intent: show_archive
+    command: "dir checkpoint:"
+    description: List saved configuration checkpoints.
+  - intent: show_config_diff
+    command: show session-config diffs
+    description: Changes pending in the current configuration session.
+  - intent: show_tech
+    command: show tech-support
+    description: Full technical support bundle.
+  - intent: configure_replace
+    command: configure replace flash:startup-config
+    description: Replace running config with the verified startup file.
+    read_only: false
+  - intent: archive_config
+    command: configure checkpoint save nashira-pre-change
+    description: Save the running configuration. Check show_archive first because EOS overwrites an existing checkpoint of the same name.
+    read_only: false
+  - intent: rollback_config
+    command: configure checkpoint restore nashira-pre-change
+    description: Restore the checkpoint only after verifying it matches the approved pre-change snapshot.
+    read_only: false
+  - intent: commit_confirmed
+    command: commit timer 00:05:00
+    description: Apply the configuration session for five minutes. Confirm with commit after validation.
     read_only: false

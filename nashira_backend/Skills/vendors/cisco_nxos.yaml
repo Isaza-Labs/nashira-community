@@ -68,3 +68,96 @@ commands:
     command: copy running-config startup-config
     description: Persist the running configuration.
     read_only: false
+
+  - intent: show_interface_errors
+    command: show interface counters errors
+    description: Interface error counters.
+  - intent: show_interface_counters
+    command: show interface counters
+    description: Per-interface packet and byte counters.
+  - intent: show_spanning_tree
+    command: show spanning-tree summary
+    description: Spanning-tree state per VLAN.
+  - intent: show_etherchannel
+    command: show port-channel summary
+    description: Port-channel bundle and member status.
+  - intent: show_port_security
+    command: show port-security
+    description: Port-security configuration and violations.
+  - intent: show_storm_control
+    command: show storm-control
+    description: Storm-control thresholds and levels.
+  - intent: show_qos
+    command: show policy-map system
+    description: QoS policies applied at the system level.
+  - intent: show_policy_map
+    command: show policy-map
+    description: Configured policy maps and classes.
+  - intent: show_vrf
+    command: show vrf
+    description: VRF definitions and interfaces.
+  - intent: show_bgp_neighbors
+    command: show bgp ipv4 unicast neighbors
+    description: Detailed BGP neighbor state.
+  - intent: show_bgp_evpn
+    command: show bgp l2vpn evpn summary
+    description: EVPN address-family peer summary.
+  - intent: show_ospf_interface
+    command: show ip ospf interface
+    description: OSPF interface parameters and state.
+  - intent: show_ntp
+    command: show ntp peers
+    description: NTP peers and sync state.
+  - intent: show_aaa
+    command: show aaa authentication
+    description: AAA authentication configuration.
+  - intent: show_snmp
+    command: show snmp
+    description: SNMP agent configuration and counters.
+  - intent: show_ha_status
+    command: show system redundancy status
+    description: Redundancy role and peer state.
+  - intent: show_license
+    command: show license
+    description: License feature and usage summary.
+  - intent: show_boot
+    command: show boot
+    description: Boot image and configuration.
+  - intent: show_filesystem
+    command: dir
+    description: Filesystem list with free and total space.
+  - intent: show_transceiver
+    command: show interface transceiver details
+    description: Transceiver diagnostics per interface.
+  - intent: show_power
+    command: show environment power
+    description: Power supply status and draw.
+  - intent: show_fan
+    command: show environment fan
+    description: Fan tray status and speed.
+  - intent: show_temperature
+    command: show environment temperature
+    description: Temperature sensor readings.
+  - intent: show_logging
+    command: show logging
+    description: Syslog buffer contents.
+  - intent: show_tech
+    command: show tech-support
+    description: Full technical support bundle.
+  - intent: rollback_config
+    command: rollback running-config checkpoint nashira-pre-change
+    description: Restore the verified checkpoint created by archive_config for this change.
+    read_only: false
+  - intent: show_rollback
+    command: show rollback status
+    description: Status of the latest rollback.
+  - intent: show_archive
+    command: show checkpoint summary
+    description: List available rollback checkpoints.
+  - intent: show_config_diff
+    command: show diff rollback-patch checkpoint nashira-pre-change running-config
+    description: Differences between the verified pre-change checkpoint and the running configuration.
+  - intent: archive_config
+    command: checkpoint nashira-pre-change
+    description: Create the pre-change checkpoint after verifying the name is unused.
+    read_only: false

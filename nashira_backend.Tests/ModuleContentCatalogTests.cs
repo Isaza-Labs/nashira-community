@@ -98,6 +98,18 @@ public class ModuleContentCatalogTests
     }
 
     [Fact]
+    public void Network_troubleshooting_requires_the_runbook_search_module()
+    {
+        const string modules = "ai-studio,integrations,fleet,automation,governance,secrets";
+        var withoutKnowledge = ModuleSelection.Parse(modules);
+        Assert.True(ModuleContentCatalog.IsSkillAvailable("config-management.md", withoutKnowledge));
+        Assert.True(ModuleContentCatalog.IsSkillAvailable("change-management.md", withoutKnowledge));
+        Assert.False(ModuleContentCatalog.IsSkillAvailable("network-troubleshooting.md", withoutKnowledge));
+        Assert.True(ModuleContentCatalog.IsSkillAvailable("network-troubleshooting.md",
+            ModuleSelection.Parse(modules + ",knowledge")));
+    }
+
+    [Fact]
     public void A_skill_of_a_disabled_capability_is_not_offered()
     {
         var coreOnly = ModuleSelection.Parse("core");
