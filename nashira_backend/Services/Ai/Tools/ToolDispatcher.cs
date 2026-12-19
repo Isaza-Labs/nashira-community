@@ -572,8 +572,14 @@ public sealed class ToolDispatcher
             // Redacted, not raw: `set_secret` takes the value and `create_credential`
             // takes a password, so auditing the arguments verbatim wrote plaintext
             // secrets into the one table built to be handed to an auditor.
+            // A call that changed records other readers can see along with the caller's own (a permission call's
+            // other entries) leaves those changes on their trail, in a row of their own without the caller's entries.
+            if (ok && target.SharedArguments is { } shared)
+                await _audit.LogAsync("agent.tool", entityId: null, action: toolName,
+                    before: null,
+                    after: new { arguments = Conversation.ToolTelemetry.Redact(shared), ok, error = (string?)null }, ct);
             // Keyed by the caller's own hidden record it is about (ToolAuditTarget).
-            await _audit.LogAsync("agent.tool", entityId: target.EntityId, action: toolName,
+            await _audit.LogAsync("agent.tool", entityId: target.KeyFor(error), action: toolName,
                 before: null,
                 after: new { arguments = Conversation.ToolTelemetry.Redact(target.Arguments(args)), ok, error = target.Error(error) }, ct);
         }

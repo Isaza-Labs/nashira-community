@@ -497,6 +497,10 @@ public class HiddenAuditWritersTests
             new { skill_id = w.MineSkill.AiPromptSkillId.ToString(), content = "# zq-new-content" }, w.MineSkill.AiPromptSkillId, true),
         "updates their skill by name" => new("update_skill",
             new { name = "zq-private-guide", new_name = "zq-renamed-guide", priority = 5 }, w.MineSkill.AiPromptSkillId, true),
+        "updates their skill by name after an id that is not one" => new("update_skill",
+            new { skill_id = "zq-not-an-id", name = "zq-private-guide", priority = 7 }, w.MineSkill.AiPromptSkillId, true),
+        "renames a skill onto their skill's name (refused)" => new("update_skill",
+            new { name = "global-guide", new_name = "zq-private-guide" }, w.MineSkill.AiPromptSkillId, false),
         "deletes their skill" => new("delete_skill", new { name = "zq-private-guide" }, w.MineSkill.AiPromptSkillId, true),
         "creates a skill with their skill's name (refused)" => new("create_skill",
             new { name = "zq-private-guide", content = "# zq-probe" }, w.MineSkill.AiPromptSkillId, false),
@@ -522,6 +526,8 @@ public class HiddenAuditWritersTests
     [Theory]
     [InlineData("updates their skill by id")]
     [InlineData("updates their skill by name")]
+    [InlineData("updates their skill by name after an id that is not one")]
+    [InlineData("renames a skill onto their skill's name (refused)")]
     [InlineData("deletes their skill")]
     [InlineData("creates a skill with their skill's name (refused)")]
     [InlineData("changes their hub spec (refused)")]
@@ -788,6 +794,204 @@ public class HiddenAuditWritersTests
         var (seen, events) = await TrailAsync(w.Db, w.Second);
         Assert.Contains(row.AuditEventId, events);
         Assert.Contains(marker, seen);
+    }
+
+    // A skill or spec tool acts on the record its id names when the id is a valid one, else on the one its name names; a
+    // create takes its name alone. Whatever else the arguments name, the owner's own private records included, a change
+    // to a record other readers can see stays on their trail.
+    private static (string Tool, object Args, Func<AppDbContext, Task<bool>> Changed) VisibleChangeCase(
+        World w, Guid skill, Guid spec, string name) => name switch
+    {
+        "updates a global skill by id, naming their skill" => ("update_skill",
+            new { skill_id = skill.ToString(), name = "zq-private-guide", content = "# changed-content" },
+            async db => (await db.AiPromptSkills.AsNoTracking().SingleAsync(s => s.AiPromptSkillId == skill)).Content == "# changed-content"),
+        "deletes a global skill by id, naming their skill" => ("delete_skill",
+            new { skill_id = skill.ToString(), name = "zq-private-guide" },
+            async db => !(await db.AiPromptSkills.AsNoTracking().SingleAsync(s => s.AiPromptSkillId == skill)).IsActive),
+        "deletes a global skill by name, with their skill as an extra field" => ("delete_skill",
+            new { name = "global-guide", new_name = "zq-private-guide" },
+            async db => !(await db.AiPromptSkills.AsNoTracking().SingleAsync(s => s.AiPromptSkillId == skill)).IsActive),
+        "updates a global spec by id, naming their api" => ("update_spec",
+            new { spec_id = spec.ToString(), api = "zq-private-api", base_url = "https://changed.example.test" },
+            async db => (await db.AiApiSpecs.AsNoTracking().SingleAsync(s => s.AiApiSpecId == spec)).BaseUrl == "https://changed.example.test"),
+        "deletes a global spec by id, naming their api" => ("delete_spec",
+            new { spec_id = spec.ToString(), api = "zq-private-api" },
+            async db => !(await db.AiApiSpecs.AsNoTracking().SingleAsync(s => s.AiApiSpecId == spec)).IsActive),
+        "creates a skill with their skill as extra fields" => ("create_skill",
+            new { name = "new-guide", content = "# New", skill_id = w.MineSkill.AiPromptSkillId.ToString(), new_name = "zq-private-guide" },
+            db => db.AiPromptSkills.AsNoTracking().AnyAsync(s => s.Name == "new-guide" && s.IsActive)),
+        "creates a spec with their spec as an extra field" => ("create_spec",
+            new { api = "new-api", content = "openapi: 3.0.0", spec_id = w.MineSpec.AiApiSpecId.ToString() },
+            db => db.AiApiSpecs.AsNoTracking().AnyAsync(s => s.Api == "new-api" && s.IsActive)),
+        _ => throw new ArgumentOutOfRangeException(nameof(name)),
+    };
+
+    [Theory]
+    [InlineData("updates a global skill by id, naming their skill")]
+    [InlineData("deletes a global skill by id, naming their skill")]
+    [InlineData("deletes a global skill by name, with their skill as an extra field")]
+    [InlineData("updates a global spec by id, naming their api")]
+    [InlineData("deletes a global spec by id, naming their api")]
+    [InlineData("creates a skill with their skill as extra fields")]
+    [InlineData("creates a spec with their spec as an extra field")]
+    public async Task A_change_to_a_visible_record_stays_on_everyones_trail_whatever_else_the_arguments_name(string name)
+    {
+        var w = await WorldAsync();
+        await using var _ = w.Db;
+        var spec = new AiApiSpec
+        {
+            AiApiSpecId = Guid.NewGuid(), Api = "visible-api", Content = Spec("visible-op"), AuthType = "none", IsActive = true,
+        };
+        w.Db.AiApiSpecs.Add(spec);
+        await w.Db.SaveChangesAsync();
+        w.Db.ChangeTracker.Clear();
+        var skill = (await w.Db.AiPromptSkills.AsNoTracking().SingleAsync(s => s.Name == "global-guide")).AiPromptSkillId;
+        var (tool, args, changed) = VisibleChangeCase(w, skill, spec.AiApiSpecId, name);
+
+        var row = Assert.Single(await CallAsync(w, w.Owner, tool, args));
+
+        Assert.Contains("\"ok\":true", row.AfterJson);
+        Assert.True(await changed(w.Db));
+        Assert.Null(row.EntityId);
+        foreach (var reader in new[] { w.Other, w.Second, w.Owner })
+        {
+            var (_, events) = await TrailAsync(w.Db, reader);
+            Assert.Contains(row.AuditEventId, events);
+        }
+    }
+
+    // A corrected retry keeps the arguments it does not replace: one that changes a global skill stays on everyone's trail,
+    // though the first call's arguments also named the owner's own skill.
+    [Fact]
+    public async Task A_corrected_retry_that_changes_a_visible_record_stays_on_everyones_trail()
+    {
+        var w = await WorldAsync();
+        await using var _ = w.Db;
+        var global = (await w.Db.AiPromptSkills.AsNoTracking().SingleAsync(s => s.Name == "global-guide")).AiPromptSkillId;
+
+        var rows = await CallAsync(w, w.Owner, "update_skill",
+            new { skill_id = Guid.NewGuid().ToString(), name = "zq-private-guide", priority = 3 },
+            new FixPointingAt(new { skill_id = global.ToString() }));
+
+        Assert.Equal(2, rows.Count);
+        Assert.Contains("\"ok\":true", rows[1].AfterJson);
+        Assert.Contains(global.ToString(), rows[1].AfterJson);
+        Assert.Equal(3, (await w.Db.AiPromptSkills.AsNoTracking().SingleAsync(s => s.AiPromptSkillId == global)).Priority);
+        Assert.Equal(100, (await w.Db.AiPromptSkills.AsNoTracking().SingleAsync(s => s.AiPromptSkillId == w.MineSkill.AiPromptSkillId)).Priority);
+        Assert.All(rows, r => Assert.Null(r.EntityId));
+        var (_, events) = await TrailAsync(w.Db, w.Other);
+        Assert.All(rows, r => Assert.Contains(r.AuditEventId, events));
+    }
+
+    // A permission row applies to every target its key names by the guard's rule, where an MCP server's name matches
+    // without regard to case. A key stored for the owner's own "Splunk" that also names a shared "splunk" is about the
+    // shared one too, so its record stays on everyone's trail.
+    [Theory]
+    [InlineData("mcp:SPLUNK")]
+    [InlineData("mcp:Splunk")]
+    [InlineData("mcp:splunk")]
+    public async Task A_permission_key_that_also_names_a_shared_target_stays_on_everyones_trail(string key)
+    {
+        var w = await WorldAsync();
+        await using var _ = w.Db;
+        w.Db.McpServers.AddRange(Server("splunk", ConnectionVisibility.Shared, Guid.NewGuid()),
+            Server("Splunk", ConnectionVisibility.OwnerOnly, w.Owner.UserId));
+        await w.Db.SaveChangesAsync();
+        w.Db.ChangeTracker.Clear();
+
+        var row = Assert.Single(await CallAsync(w, w.Owner, "set_user_permissions", Permissions(w, key)));
+
+        Assert.Contains("\"ok\":true", row.AfterJson);
+        var stored = Assert.Single(await w.Db.UserToolPermissions.AsNoTracking().Where(p => p.UserId == w.Target).ToListAsync());
+        Assert.True(PermissionCatalog.SameTarget(stored.ToolDomain, "mcp:splunk"));
+        Assert.Null(row.EntityId);
+        foreach (var reader in new[] { w.Other, w.Second })
+        {
+            var (seen, events) = await TrailAsync(w.Db, reader);
+            Assert.Contains(row.AuditEventId, events);
+            Assert.Contains(key, seen);
+        }
+    }
+
+    // One call may restrict a user on the owner's own private targets and on targets everyone can see. The changes to the
+    // visible ones stay on everyone's trail, in an unkeyed row that holds only those entries; the whole call is recorded
+    // for the owner alone, keyed by their record. A call refused before anything changed is recorded for the owner alone.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task A_permission_call_mixing_the_callers_private_targets_with_visible_ones_keeps_the_visible_part_on_everyones_trail(
+        bool refused)
+    {
+        var w = await WorldAsync();
+        await using var _ = w.Db;
+        var keys = new List<string> { "integration:shared-billing", "integration:zq-private-billing", "mcp:shared-srv", "mcp:zq-private-srv" };
+        if (refused) keys.Add("integration:zq-absent-billing");
+
+        var rows = await CallAsync(w, w.Owner, "set_user_permissions", Permissions(w, keys.ToArray()));
+
+        var keyed = Assert.Single(rows, r => r.EntityId is not null);
+        Assert.Equal(w.Mine.IntegrationId, keyed.EntityId);
+        Assert.All(keys, k => Assert.Contains(k, keyed.AfterJson));
+        var stored = await w.Db.UserToolPermissions.AsNoTracking().Where(p => p.UserId == w.Target).Select(p => p.ToolDomain).ToListAsync();
+        AuditEvent? visible = null;
+        if (refused)
+        {
+            Assert.Single(rows);
+            Assert.Contains("\"ok\":false", keyed.AfterJson);
+            Assert.Empty(stored);
+        }
+        else
+        {
+            Assert.Equal(2, rows.Count);
+            Assert.Contains("\"ok\":true", keyed.AfterJson);
+            Assert.Equal(keys.Order(), stored.Order());
+            visible = Assert.Single(rows, r => r.EntityId is null);
+            Assert.Contains("\"ok\":true", visible.AfterJson);
+            Assert.Contains("integration:shared-billing", visible.AfterJson);
+            Assert.Contains("mcp:shared-srv", visible.AfterJson);
+            Assert.DoesNotContain("zq-", visible.AfterJson);
+        }
+
+        var (_, ownEvents) = await TrailAsync(w.Db, w.Owner);
+        Assert.All(rows, r => Assert.Contains(r.AuditEventId, ownEvents));
+        foreach (var reader in new[] { w.Other, w.Second })
+        {
+            var (seen, events) = await TrailAsync(w.Db, reader);
+            Assert.DoesNotContain(keyed.AuditEventId, events);
+            Assert.DoesNotContain("zq-", seen, StringComparison.OrdinalIgnoreCase);
+            Assert.DoesNotContain(w.Mine.IntegrationId.ToString(), seen);
+            if (visible is not null)
+            {
+                Assert.Contains(visible.AuditEventId, events);
+                Assert.Contains("mcp:shared-srv", seen);
+            }
+        }
+    }
+
+    // A skill update whose content is rejected changes nothing, though the validation record and the call's audit row are
+    // saved on the same context; the content is checked before a rename onto a taken name, as a create checks it.
+    [Theory]
+    [InlineData("renamed-guide")]
+    [InlineData("visible-guide")]
+    public async Task A_skill_update_rejected_for_its_content_changes_nothing(string newName)
+    {
+        var w = await WorldAsync();
+        await using var _ = w.Db;
+        w.Db.AiPromptSkills.Add(new AiPromptSkill
+        {
+            AiPromptSkillId = Guid.NewGuid(), Name = "visible-guide", Content = "# Visible", Priority = 100, IsActive = true,
+        });
+        await w.Db.SaveChangesAsync();
+        w.Db.ChangeTracker.Clear();
+        var global = (await w.Db.AiPromptSkills.AsNoTracking().SingleAsync(s => s.Name == "global-guide")).AiPromptSkillId;
+
+        var (answer, rows) = await RunAsync(w, w.Other, "update_skill", new { skill_id = global.ToString(), new_name = newName, content = "   " });
+
+        Assert.False(answer.Success);
+        Assert.StartsWith("skill failed security validation", answer.Result.GetProperty("error").GetString());
+        Assert.NotEmpty(rows);
+        var skill = await w.Db.AiPromptSkills.AsNoTracking().SingleAsync(s => s.AiPromptSkillId == global);
+        Assert.Equal(("global-guide", "# Global"), (skill.Name, skill.Content));
     }
 
     // A corrected retry is a call of its own: its record is keyed by what the corrected arguments name, for the caller. The

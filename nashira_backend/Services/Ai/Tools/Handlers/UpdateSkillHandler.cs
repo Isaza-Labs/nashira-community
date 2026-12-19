@@ -54,27 +54,29 @@ public sealed class UpdateSkillHandler : IToolHandler
         var row = await ResolveAsync(args, ct);
         if (row is null) return Err("skill not found (pass a valid skill_id or name)");
 
-        if (Str(args, "new_name")?.Trim() is { Length: > 0 } nn && nn != row.Name)
-        {
-            // Names are unique among live skills: a rename onto a taken name gets create_skill's answer, before anything
-            // changes, rather than failing when it is saved.
-            if (await _db.AiPromptSkills.AnyAsync(s => s.IsActive && s.Name == nn && s.AiPromptSkillId != row.AiPromptSkillId, ct))
-                return Err(CreateSkillHandler.NameTaken);
-            row.Name = nn;
-        }
+        // The tracked row is changed only once every check has passed: the validation record is saved on the shared
+        // context, and so is the audit row of a refused call, either of which would save a half-applied change with it.
+        var newName = Str(args, "new_name")?.Trim() is { Length: > 0 } nn && nn != row.Name ? nn : null;
+        string? content = null;
         if (args.TryGetProperty("content", out var cv) && cv.ValueKind == JsonValueKind.String)
         {
-            var content = cv.GetString() ?? string.Empty;
-            var result = _validator.ValidateSkill(row.Name, content);
-            await _recorder.RecordAsync(ValidationRecordEntity.KindSkill, row.Name, result, ct);
+            content = cv.GetString() ?? string.Empty;
+            var result = _validator.ValidateSkill(newName ?? row.Name, content);
+            await _recorder.RecordAsync(ValidationRecordEntity.KindSkill, newName ?? row.Name, result, ct);
             if (!result.Ok)
             {
                 var errors = string.Join("; ", result.Issues
                     .Where(i => i.Severity == TemplateSecurityValidator.Error).Select(i => i.Message));
                 return Err($"skill failed security validation: {errors}");
             }
-            row.Content = content;
         }
+        // Names are unique among live skills: a rename onto a taken name gets create_skill's answer, after the content
+        // check as there, rather than failing when it is saved.
+        if (newName is not null
+            && await _db.AiPromptSkills.AnyAsync(s => s.IsActive && s.Name == newName && s.AiPromptSkillId != row.AiPromptSkillId, ct))
+            return Err(CreateSkillHandler.NameTaken);
+        if (newName is not null) row.Name = newName;
+        if (content is not null) row.Content = content;
         if (Int(args, "priority") is { } p) row.Priority = p;
         if (args.TryGetProperty("is_active", out var ia) && ia.ValueKind is JsonValueKind.True or JsonValueKind.False)
             row.IsActive = ia.GetBoolean();

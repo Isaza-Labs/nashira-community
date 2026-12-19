@@ -1,4 +1,5 @@
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using Microsoft.EntityFrameworkCore;
 using nashira_backend.Data.Db;
 using nashira_backend.Data.Models;
@@ -16,8 +17,8 @@ namespace nashira_backend.Services.Ai.Tools;
 /// integration, the caller's owner-only hub connection (an MCP server by name, or an integration through one of its
 /// operations), or a permission key naming one of them. The row is keyed by that record's id, so the trail's readers
 /// (<see cref="Audit.AuditVisibility"/>) leave it out for everyone who cannot see the record, exactly as they leave out
-/// the record's own rows. Whether the call succeeded does not matter. A call that names no such record keeps its row
-/// unkeyed, as before.
+/// the record's own rows. Whether the call succeeded does not matter, except for a rename's new name and a permission
+/// call's other entries (below). A call that names no such record keeps its row unkeyed, as before.
 /// <para>
 /// Decided from what the caller can see, as the tools and the gate decide (T6): a record hidden from the caller
 /// (someone else's owner-only connection, or a spec or skill bound to one) is, for the caller, a record that does not
@@ -33,8 +34,16 @@ namespace nashira_backend.Services.Ai.Tools;
 /// connection missing for the caller. When the records cannot be looked up, the arguments and the error text are
 /// withheld altogether.
 /// </para>
+/// <para>
+/// A record counts only when the tool acts on it, decided exactly as its handler decides: a skill or spec tool by the
+/// id when it is a valid one, else by the name (a create by its name alone), and a rename's new name only when the
+/// rename is refused because a record holds it. Any other argument is text the caller wrote, so a call that changes a
+/// record other readers can see stays on their trail whatever else its arguments name. A permission entry counts only
+/// when every target the key it is stored under governs is the caller's own; when a call that succeeded also changed
+/// other entries, they are written in a second, unkeyed row (<see cref="SharedArguments"/>).
+/// </para>
 /// </summary>
-internal sealed record ToolAuditTarget(Guid? EntityId, bool Withheld, string? HiddenHolderError = null)
+internal sealed record ToolAuditTarget(Guid? EntityId, bool Withheld)
 {
     public const string WithheldMarker = "[withheld]";
 
@@ -46,6 +55,21 @@ internal sealed record ToolAuditTarget(Guid? EntityId, bool Withheld, string? Hi
 
     /// <summary>Keyed by a record the caller can see (a hub connection, or a spec or skill bound to one).</summary>
     public static ToolAuditTarget Keyed(Guid id) => new(id, false);
+
+    /// <summary>The tool's answer when a live record already holds the name a create or a rename asked for.</summary>
+    public string? TakenError { get; init; }
+
+    /// <summary>The record holding that name is hidden from the caller (and none the caller can see holds it).</summary>
+    public bool TakenByHidden { get; init; }
+
+    /// <summary>The caller's own record holding that name: it keys the row of a call refused for it.</summary>
+    public Guid? TakenKey { get; init; }
+
+    /// <summary>
+    /// The arguments of a second, unkeyed row for a call that succeeded: the permission entries other readers can see,
+    /// written apart from the caller's own entries.
+    /// </summary>
+    public JsonElement? SharedArguments { get; init; }
 
     private static readonly HashSet<string> SkillTools = new(StringComparer.Ordinal) { "create_skill", "update_skill", "delete_skill" };
     private static readonly HashSet<string> SpecTools = new(StringComparer.Ordinal) { "create_spec", "update_spec", "delete_spec" };
@@ -62,7 +86,12 @@ internal sealed record ToolAuditTarget(Guid? EntityId, bool Withheld, string? Hi
     /// True when the call's row is left off the trail: it was refused because a record hidden from the caller holds the
     /// name it asked for (the tool's "already exists" answer, with no record the caller can see holding the name).
     /// </summary>
-    public bool Omits(string? error) => HiddenHolderError is not null && string.Equals(error, HiddenHolderError, StringComparison.Ordinal);
+    public bool Omits(string? error) => TakenByHidden && Taken(error);
+
+    /// <summary>The record the row is keyed by, given how the call ended.</summary>
+    public Guid? KeyFor(string? error) => EntityId ?? (TakenKey is { } key && Taken(error) ? key : null);
+
+    private bool Taken(string? error) => TakenError is not null && string.Equals(error, TakenError, StringComparison.Ordinal);
 
     public static async Task<ToolAuditTarget> ResolveAsync(
         AppDbContext db, IApiSpecIndex? index, ICurrentUser user, string toolName, JsonElement args, CancellationToken ct)
@@ -87,73 +116,57 @@ internal sealed record ToolAuditTarget(Guid? EntityId, bool Withheld, string? Hi
 
         if (SkillTools.Contains(toolName))
         {
-            // The name a create or a rename takes. Only a live record holds a name.
-            var claimed = toolName == "create_skill" ? "name" : "new_name";
-            Guid? key = null;
-            string? holderError = null;
-            foreach (var (arg, value) in Strings(args, "skill_id", "name", "new_name"))
+            // The skill the handler acts on: create_skill's name; update_skill's and delete_skill's skill_id when it is a
+            // valid id, else their name (UpdateSkillHandler.ResolveAsync, DeleteSkillHandler).
+            var create = toolName == "create_skill";
+            var (id, name) = create ? (null, Text(args, "name")) : Identifier(args, "skill_id", "name");
+            var target = new ToolAuditTarget(null, false) { TakenError = CreateSkillHandler.NameTaken };
+            if (id is not null || name is not null)
             {
-                var text = value.Trim();
-                var skills = db.AiPromptSkills.AsNoTracking();
-                if (arg == "skill_id")
-                {
-                    if (!Guid.TryParse(text, out var id)) continue;
-                    skills = skills.Where(s => s.AiPromptSkillId == id);
-                }
-                else skills = skills.Where(s => s.Name == text);
-                var rows = await skills.Select(s => new Row(s.AiPromptSkillId, s.IntegrationId, s.IsActive)).ToListAsync(ct);
-                var named = Named(rows, hidden, liveOnly: arg == claimed, out var hiddenHolder);
-                key ??= named.FirstOrDefault(r => r.IntegrationId is { } iid && own.Contains(iid))?.Id;
-                if (arg == claimed && hiddenHolder) holderError = CreateSkillHandler.NameTaken;
+                var named = Named(await SkillRowsAsync(db, id, name, ct), hidden, liveOnly: create, out var hiddenHolder);
+                target = target with { EntityId = OwnKey(named, own), TakenByHidden = create && hiddenHolder };
             }
-            return new ToolAuditTarget(key, false, holderError);
+            // A rename's new name: the handler refuses it with create_skill's answer when a live skill holds it.
+            if (toolName == "update_skill" && Text(args, "new_name") is { } newName)
+            {
+                var named = Named(await SkillRowsAsync(db, null, newName, ct), hidden, liveOnly: true, out var hiddenHolder);
+                target = target with { TakenKey = OwnKey(named, own), TakenByHidden = hiddenHolder };
+            }
+            return target;
         }
 
         if (SpecTools.Contains(toolName))
         {
-            Guid? key = null;
-            string? holderError = null;
-            foreach (var (arg, value) in Strings(args, "spec_id", "api"))
-            {
-                var text = value.Trim();
-                var specs = db.AiApiSpecs.AsNoTracking();
-                if (arg == "spec_id")
-                {
-                    if (!Guid.TryParse(text, out var id)) continue;
-                    specs = specs.Where(s => s.AiApiSpecId == id);
-                }
-                else
-                {
-                    // create_spec stores the name lowercased; the other tools look it up exactly.
-                    var api = toolName == "create_spec" ? text.ToLowerInvariant() : text;
-                    specs = specs.Where(s => s.Api == api);
-                }
-                var rows = await specs.Select(s => new Row(s.AiApiSpecId, s.IntegrationId, s.IsActive)).ToListAsync(ct);
-                var claims = toolName == "create_spec";
-                var named = Named(rows, hidden, liveOnly: claims, out var hiddenHolder);
-                key ??= named.FirstOrDefault(r => r.IntegrationId is { } iid && own.Contains(iid))?.Id;
-                if (claims && hiddenHolder) holderError = CreateSpecHandler.ApiTaken;
-            }
-            return new ToolAuditTarget(key, false, holderError);
+            // The spec the handler acts on: create_spec's api, lowercased as it is stored; update_spec's and
+            // delete_spec's spec_id when it is a valid id, else their api, exactly (UpdateSpecHandler.ResolveAsync,
+            // DeleteSpecHandler).
+            var create = toolName == "create_spec";
+            var (id, api) = create ? (null, Text(args, "api")?.ToLowerInvariant()) : Identifier(args, "spec_id", "api");
+            var target = new ToolAuditTarget(null, false) { TakenError = CreateSpecHandler.ApiTaken };
+            if (id is null && api is null) return target;
+            var specs = db.AiApiSpecs.AsNoTracking();
+            specs = id is { } sid ? specs.Where(s => s.AiApiSpecId == sid) : specs.Where(s => s.Api == api);
+            var rows = await specs.Select(s => new Row(s.AiApiSpecId, s.IntegrationId, s.IsActive)).ToListAsync(ct);
+            var named = Named(rows, hidden, liveOnly: create, out var hiddenHolder);
+            return target with { EntityId = OwnKey(named, own), TakenByHidden = create && hiddenHolder };
         }
 
         if (toolName == PermissionTool)
         {
             if (!args.TryGetProperty("permissions", out var items) || items.ValueKind != JsonValueKind.Array) return None;
+            // What the handler may store under (the catalog it checks every entry against), and every target the caller
+            // can see, deleted ones included.
+            var known = await new PermissionCatalog(db, user).ListAsync(ct);
             var targets = await PermissionTargetsAsync(db, user, own, hidden, ct);
+            Guid? key = null;
+            var shared = new List<JsonElement>();
             foreach (var item in items.EnumerateArray())
             {
-                if (item.ValueKind != JsonValueKind.Object) continue;
-                foreach (var (_, value) in Strings(item, "tool_domain"))
-                {
-                    var requested = value.Trim();
-                    // Spelled exactly as a live target everyone can see: it names that one.
-                    if (targets.Any(t => t.Public && PermissionCatalog.SameSpelling(t.Key, requested))) continue;
-                    if (targets.FirstOrDefault(t => t.Own && PermissionCatalog.SameTarget(t.Key, requested)) is { } mine)
-                        return Keyed(mine.Id);
-                }
+                if (OwnPermissionTarget(item, known, targets) is { } mine) key ??= mine;
+                else shared.Add(item);
             }
-            return None;
+            if (key is null) return None;
+            return Keyed(key.Value) with { SharedArguments = shared.Count == 0 ? null : WithPermissions(args, shared) };
         }
 
         if (toolName == McpTool)
@@ -199,13 +212,14 @@ internal sealed record ToolAuditTarget(Guid? EntityId, bool Withheld, string? Hi
             .ToListAsync(ct);
         foreach (var s in ownSpecs.OrderBy(s => s.Api, StringComparer.Ordinal).ThenBy(s => s.AiApiSpecId))
         {
+            ct.ThrowIfCancellationRequested();
             bool defines;
             try
             {
                 defines = YamlSpecIndex.ParseOperations(s.Api, s.Content)
                     .Any(o => o.OperationId == operationId || YamlSpecIndex.FoldOperationId(o.OperationId) == folded);
             }
-            catch (Exception)
+            catch (Exception ex) when (ex is not OperationCanceledException)
             {
                 // A spec of the caller's own that cannot be read may define it: kept with the caller (fail closed).
                 defines = true;
@@ -229,11 +243,55 @@ internal sealed record ToolAuditTarget(Guid? EntityId, bool Withheld, string? Hi
         return visible;
     }
 
-    private sealed record PermissionTarget(string Key, Guid Id, bool Own, bool Public);
+    // The caller's own record among the ones a value names.
+    private static Guid? OwnKey(List<Row> named, HashSet<Guid> own) =>
+        named.FirstOrDefault(r => r.IntegrationId is { } iid && own.Contains(iid))?.Id;
+
+    private static Task<List<Row>> SkillRowsAsync(AppDbContext db, Guid? id, string? name, CancellationToken ct)
+    {
+        var skills = db.AiPromptSkills.AsNoTracking();
+        skills = id is { } sid ? skills.Where(s => s.AiPromptSkillId == sid) : skills.Where(s => s.Name == name);
+        return skills.Select(s => new Row(s.AiPromptSkillId, s.IntegrationId, s.IsActive)).ToListAsync(ct);
+    }
+
+    // How the skill and spec tools that take an id or a name pick their record: the id when it is a valid one (trimmed),
+    // else the name (trimmed); an id that is not one falls back to the name.
+    private static (Guid? Id, string? Name) Identifier(JsonElement args, string idArg, string nameArg)
+    {
+        if (Text(args, idArg) is { } raw && Guid.TryParse(raw, out var id)) return (id, null);
+        return (null, Text(args, nameArg));
+    }
+
+    private sealed record PermissionTarget(string Key, Guid Id, bool Own, bool IsActive);
+
+    // The caller's own target a permission entry is about, or null when the entry reaches anything else. The key is the
+    // one the handler stores (PermissionCatalog.StoredKey; a key it cannot store refuses the whole call, and is then
+    // compared as written). A stored row governs every target its key names by the guard's rule (SameTarget: an MCP
+    // server's or an integration's name without regard to case), so a key that also names a target other readers can
+    // see, say "mcp:SPLUNK" with a shared "splunk" and the caller's own "Splunk", is about that target too and is not
+    // the caller's own.
+    private static Guid? OwnPermissionTarget(JsonElement item, IReadOnlyList<PermissionResource> known, List<PermissionTarget> targets)
+    {
+        if (item.ValueKind != JsonValueKind.Object) return null;
+        var requested = (Str(item, "tool_domain") ?? string.Empty).Trim();
+        if (requested.Length == 0) return null;
+        var key = PermissionCatalog.StoredKey(known, requested) ?? requested;
+        var named = targets.Where(t => PermissionCatalog.SameTarget(t.Key, key)).ToList();
+        if (named.Count == 0 || named.Any(t => !t.Own)) return null;
+        return named.OrderBy(t => PermissionCatalog.SameSpelling(t.Key, key) ? 0 : 1)
+            .ThenBy(t => t.IsActive ? 0 : 1).ThenBy(t => t.Id).First().Id;
+    }
+
+    // The arguments with only the given permission entries.
+    private static JsonElement WithPermissions(JsonElement args, List<JsonElement> entries)
+    {
+        var copy = JsonNode.Parse(args.GetRawText())!.AsObject();
+        copy["permissions"] = new JsonArray(entries.Select(e => JsonNode.Parse(e.GetRawText())).ToArray());
+        return JsonSerializer.SerializeToElement(copy);
+    }
 
     // Every target a permission key can name that the caller can see (deleted ones included): integrations by slug, MCP
-    // servers by name, specs by their API. Own: the caller's owner-only hub connection, or a spec bound to one. Public:
-    // live and not the caller's own.
+    // servers by name, specs by their API. Own: the caller's owner-only hub connection, or a spec bound to one.
     private static async Task<List<PermissionTarget>> PermissionTargetsAsync(
         AppDbContext db, ICurrentUser user, HashSet<Guid> own, HashSet<Guid> hidden, CancellationToken ct)
     {
@@ -249,7 +307,7 @@ internal sealed record ToolAuditTarget(Guid? EntityId, bool Withheld, string? Hi
         foreach (var i in integrations.Where(i => !hidden.Contains(i.IntegrationId)))
         {
             var isOwn = own.Contains(i.IntegrationId);
-            result.Add(new(PermissionCatalog.IntegrationPrefix + i.Slug, i.IntegrationId, isOwn, i.IsActive && !isOwn));
+            result.Add(new(PermissionCatalog.IntegrationPrefix + i.Slug, i.IntegrationId, isOwn, i.IsActive));
         }
         foreach (var s in servers)
         {
@@ -258,12 +316,12 @@ internal sealed record ToolAuditTarget(Guid? EntityId, bool Withheld, string? Hi
                     s.Visibility, s.TrustState, s.Origin, s.Enabled), user))
                 continue;
             var isOwn = isHub && s.Visibility != ConnectionVisibility.Shared;
-            result.Add(new(PermissionCatalog.McpPrefix + s.Name, s.McpServerId, isOwn, s.IsActive && !isOwn));
+            result.Add(new(PermissionCatalog.McpPrefix + s.Name, s.McpServerId, isOwn, s.IsActive));
         }
         foreach (var s in specs.Where(s => s.IntegrationId is not { } iid || !hidden.Contains(iid)))
         {
             var isOwn = s.IntegrationId is { } iid && own.Contains(iid);
-            result.Add(new(PermissionCatalog.ApiPrefix + s.Api, s.AiApiSpecId, isOwn, s.IsActive && !isOwn));
+            result.Add(new(PermissionCatalog.ApiPrefix + s.Api, s.AiApiSpecId, isOwn, s.IsActive));
         }
         return result;
     }
@@ -271,12 +329,8 @@ internal sealed record ToolAuditTarget(Guid? EntityId, bool Withheld, string? Hi
     private static string? Str(JsonElement obj, string key) =>
         obj.TryGetProperty(key, out var v) && v.ValueKind == JsonValueKind.String ? v.GetString() : null;
 
-    private static IEnumerable<(string Key, string Value)> Strings(JsonElement obj, params string[] keys)
-    {
-        foreach (var key in keys)
-            if (Str(obj, key) is { } s && s.Trim().Length > 0)
-                yield return (key, s);
-    }
+    // A string argument as the handlers read it: trimmed, and null when missing or blank.
+    private static string? Text(JsonElement obj, string key) => Str(obj, key)?.Trim() is { Length: > 0 } s ? s : null;
 
     /// <summary>The arguments as the row keeps them: as written, or everything withheld.</summary>
     public JsonElement Arguments(JsonElement args) => Withheld ? JsonSerializer.SerializeToElement(WithheldMarker) : args;

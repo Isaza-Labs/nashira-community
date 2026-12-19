@@ -20,9 +20,9 @@ namespace nashira_backend.Services.Audit;
 /// </para>
 /// <para>
 /// The rule hides rows by key, so a writer whose row is about something hidden keys it by that thing: a chat tool's
-/// "agent.tool" row by the caller's own owner-only connection, skill, spec or permission target its arguments name
+/// "agent.tool" row by the caller's own owner-only connection, skill, spec or permission target the call acts on
 /// (ToolAuditTarget; a record hidden from the caller is a missing one there, so a call naming it is recorded as a call
-/// naming nothing), an approval mismatch by the approval or else the call's connection, a skill import by each skill.
+/// naming nothing; a change to records other readers can see stays unkeyed), an approval mismatch by the approval or else the call's connection, a skill import by each skill.
 /// A row with no entity id is shown to every reader.
 /// </para>
 /// <para>
