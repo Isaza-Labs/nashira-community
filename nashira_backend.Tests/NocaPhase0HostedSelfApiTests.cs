@@ -47,8 +47,9 @@ namespace nashira_backend.Tests;
 // authentication, role policies, exception handling and MVC filters Program.cs configures (ApiAuthentication, the
 // global ActingForOthersFilter, DomainExceptionHandler) and the real controllers. A trigger-fired run goes through the
 // job worker's own path (the trigger creator bound, RunAuthority armed and lowered per author), into a subflow another
-// user last saved, to a step that calls this API with the session token. A run acting for others is refused that token
-// before anything is sent; one that is not reaches the API through the bearer pipeline as the trigger's creator. And a
+// user last saved, to a real rest_call step (RestCallSnippetHandler and RestOperationExecutor) running a seeded na_*
+// operation on this API with the session token. A run acting for others is refused that token before anything is
+// sent; one that is not reaches the API through the bearer pipeline as the trigger's creator. And a
 // token that carries the acts_for_others claim (one minted before the refusal) changes nothing and reads nothing
 // personal on any authoring, trigger or personal route, while an untainted token for the same user passes.
 public sealed class NocaPhase0HostedSelfApiTests(NocaPhase0HostedSelfApiTests.HostedApi api)
@@ -59,8 +60,11 @@ public sealed class NocaPhase0HostedSelfApiTests(NocaPhase0HostedSelfApiTests.Ho
     [Fact]
     public async Task A_run_acting_for_others_is_refused_the_session_token_before_its_self_api_call_is_sent()
     {
-        var (parent, trigger) = await api.SeedChainAsync(childAuthor: api.Bob, call: new SelfApiCall("POST",
-            $"/api/workflows/{{parent}}/triggers", """{"name":"escalate","type":"webhook"}"""));
+        // The real rest_call step running the seeded na_triggers operation, authenticated by the spec's session reference.
+        var (parent, trigger) = await api.SeedChainAsync(childAuthor: api.Bob, parent => new
+        {
+            operation_id = "triggers_create", path_params = new { workflowId = parent }, body = new { name = "escalate", type = "webhook" },
+        });
         var triggersBefore = await api.ReadAsync(db => db.WorkflowTriggers.CountAsync(t => t.WorkflowId == parent));
         var requestsBefore = api.Requests;
 
@@ -70,10 +74,9 @@ public sealed class NocaPhase0HostedSelfApiTests(NocaPhase0HostedSelfApiTests.Ho
         var child = await api.ReadAsync(db => db.WorkflowRuns.SingleAsync(r => r.ParentRunId == run.WorkflowRunId));
         var call = await api.ReadAsync(db => db.StepRuns.SingleAsync(s => s.WorkflowRunId == child.WorkflowRunId && s.NodeId == "call"));
         Assert.Equal(SecretResolver.AccessDeniedCode, call.ErrorCode);
-        // Nothing reached the API, and no trigger was stamped with the creator's id. (Responses are told apart by the
-        // run that made them: the fixture is shared, and another test's run may have answered before this one.)
+        // Nothing reached the API (the tests of this class run one at a time, so the host's request count is this
+        // run's), and no trigger was stamped with the creator's id.
         Assert.Equal(requestsBefore, api.Requests);
-        Assert.Empty(api.SelfApiResponsesOf(child.WorkflowRunId));
         Assert.Equal(triggersBefore, await api.ReadAsync(db => db.WorkflowTriggers.CountAsync(t => t.WorkflowId == parent)));
         Assert.Contains(SecretResolver.ActingForOthersSessionCode, api.Trace.All());
 
@@ -89,21 +92,23 @@ public sealed class NocaPhase0HostedSelfApiTests(NocaPhase0HostedSelfApiTests.Ho
     public async Task A_run_by_one_author_reaches_the_api_as_the_trigger_creator_through_the_bearer_pipeline()
     {
         await api.SeedConversationAsync(api.Alice);
-        var (parent, trigger) = await api.SeedChainAsync(childAuthor: api.Alice, call: new SelfApiCall("GET", "/api/ai/conversations", null));
+        var (parent, trigger) = await api.SeedChainAsync(childAuthor: api.Alice, _ => new { operation_id = "aimeta_listConversations" });
         var requestsBefore = api.Requests;
 
         var run = await api.FireAsync(parent, trigger);
 
         Assert.Equal("completed", run.Status);
         Assert.True(api.Requests > requestsBefore);
+        // This run's own step (the fixture is shared): the rest_call step's output, which a session reference does
+        // not withhold.
         var child = await api.ReadAsync(db => db.WorkflowRuns.SingleAsync(r => r.ParentRunId == run.WorkflowRunId));
-        var (path, status, body) = Assert.Single(api.SelfApiResponsesOf(child.WorkflowRunId).Select(r => (r.Path, r.Status, r.Body)));
-        Assert.Equal("/api/ai/conversations", path);
-        Assert.Equal(HttpStatusCode.OK, status);
+        var call = await api.ReadAsync(db => db.StepRuns.SingleAsync(s => s.WorkflowRunId == child.WorkflowRunId && s.NodeId == "call"));
+        using var output = JsonDocument.Parse(call.OutputJson!);
+        Assert.Equal(200, output.RootElement.GetProperty("status_code").GetInt32());
         // The creator's own conversations: the request was authenticated as them, not acting for others.
         var own = await api.ReadAsync(db => db.AIConversations.CountAsync(c => c.UserId == api.Alice && c.IsActive));
         Assert.True(own > 0);
-        Assert.Equal(own, JsonDocument.Parse(body).RootElement.GetProperty("total").GetInt32());
+        Assert.Equal(own, output.RootElement.GetProperty("body").GetProperty("total").GetInt32());
     }
 
     // ═══ B1. a token acting for others changes nothing and reads nothing personal ═══
@@ -137,6 +142,7 @@ public sealed class NocaPhase0HostedSelfApiTests(NocaPhase0HostedSelfApiTests.Ho
         // Personal reads.
         { "GET", "/api/auth/me" },
         { "GET", "/api/profiles/users/me/profile" },
+        { "GET", "/api/navigation-permissions/me" },
     };
 
     // An admin-role token, so a refusal is the filter's and never the route's role policy. The untainted control for
@@ -225,6 +231,9 @@ public sealed class NocaPhase0HostedSelfApiTests(NocaPhase0HostedSelfApiTests.Ho
 
         Assert.Equal(HttpStatusCode.Forbidden, (await api.GetAsync("/api/profiles/users/me/profile", tainted)).Status);
         Assert.Equal(HttpStatusCode.OK, (await api.GetAsync("/api/profiles/users/me/profile", untainted)).Status);
+        // The navigation areas the user's own settings show them (R5-SF5).
+        Assert.Equal(HttpStatusCode.Forbidden, (await api.GetAsync("/api/navigation-permissions/me", tainted)).Status);
+        Assert.Equal(HttpStatusCode.OK, (await api.GetAsync("/api/navigation-permissions/me", untainted)).Status);
 
         static IEnumerable<Guid> Ids(JsonElement list, string id) => list.GetProperty("items").EnumerateArray().Select(i => i.GetProperty(id).GetGuid());
         var (_, themes) = await api.GetAsync("/api/themes", tainted);
@@ -259,10 +268,6 @@ public sealed class NocaPhase0HostedSelfApiTests(NocaPhase0HostedSelfApiTests.Ho
 
     // ─── the host ─────────────────────────────────────────────────────────────
 
-    public sealed record SelfApiCall(string Method, string Path, string? Body);
-
-    public sealed record SelfApiResponse(Guid? RunId, string Path, HttpStatusCode Status, string Body);
-
     public sealed class HostedApi : IAsyncLifetime
     {
         public const HttpStatusCode Reached = (HttpStatusCode)299;
@@ -280,7 +285,7 @@ public sealed class NocaPhase0HostedSelfApiTests(NocaPhase0HostedSelfApiTests.Ho
             typeof(WorkflowController), typeof(WorkflowTriggerController), typeof(SnippetController),
             typeof(AiConversationsController), typeof(ApprovalsController), typeof(IntegrationController),
             typeof(AiApiSpecController), typeof(AiPromptSkillController), typeof(ThemeController),
-            typeof(ProfilesController), typeof(AuthController),
+            typeof(ProfilesController), typeof(AuthController), typeof(NavigationPermissionsController),
         ];
 
         private WebApplication _app = null!;
@@ -290,13 +295,6 @@ public sealed class NocaPhase0HostedSelfApiTests(NocaPhase0HostedSelfApiTests.Ho
         public Uri BaseAddress { get; private set; } = null!;
         public int Requests => Volatile.Read(ref _requests);
         internal CapturingTrace Trace { get; } = new();
-        private readonly List<SelfApiResponse> _selfApiResponses = [];
-
-        /// <summary>What the self-API calls made by the run <paramref name="runId"/> were answered.</summary>
-        public IReadOnlyList<SelfApiResponse> SelfApiResponsesOf(Guid runId)
-        {
-            lock (_selfApiResponses) return _selfApiResponses.Where(r => r.RunId == runId).ToList();
-        }
         public Guid Alice { get; } = Guid.NewGuid();
         public Guid Bob { get; } = Guid.NewGuid();
         public Guid SelfApiSnippet { get; } = Guid.NewGuid();
@@ -324,14 +322,23 @@ public sealed class NocaPhase0HostedSelfApiTests(NocaPhase0HostedSelfApiTests.Ho
             s.AddScoped<IAuditLogger, AuditLogger>();
             s.AddSingleton(TimeProvider.System);
             s.AddScoped<CallApprovalService>();
+            s.AddScoped<Services.Navigation.NavigationPermissionService>();
             s.AddSingleton(new IntegrationsOptions { Hub = true });
             s.AddSingleton(Configuration.Modules.ModuleSelection.Parse(null));
-            s.AddSingleton(Proxy<Services.Ai.Specs.IApiSpecIndex>());
+            // The real spec index over the seeded na_* specs, and the REST executor a rest_call step runs them with:
+            // a self-call goes to this host (Ai:SelfBaseUrl, set once the port is known) over loopback.
+            s.AddSingleton<Services.Ai.Specs.IApiSpecIndex>(sp => new Services.Ai.Specs.YamlSpecIndex(
+                sp.GetRequiredService<IServiceScopeFactory>(), sp.GetRequiredService<Configuration.Modules.ModuleSelection>(),
+                NullLogger<Services.Ai.Specs.YamlSpecIndex>.Instance));
+            s.AddSingleton<Services.Net.IUrlGuard>(new Security.Integrations.PermissiveGuard());
+            s.AddSingleton<IHttpClientFactory>(new LoopbackClients());
+            s.AddSingleton<Services.Integration.IIntegrationAuthApplier>(new RedirectRefusalMappingTests.NoAuth());
+            s.AddScoped<Services.Ai.RestExecutor.IRestOperationExecutor, Services.Ai.RestExecutor.RestOperationExecutor>();
             s.AddSingleton(Proxy<Services.Ai.Loader.ITemplateSecurityValidator>());
             s.AddSingleton(Proxy<Services.Ai.Loader.IValidationRecorder>());
             s.AddSingleton(Proxy<Services.Ai.Skills.ISkillPromptLoader>());
             // The run: the job worker's scope, as Program.cs registers what it uses.
-            s.AddSingleton<ISnippetHandlerRegistry>(new Registry(this));
+            s.AddSingleton<ISnippetHandlerRegistry>(new Registry());
             s.AddScoped<WorkflowExecutionScope>();
             s.AddScoped<IVariableResolver, VariableResolver>();
             s.AddScoped<IConditionEvaluator, ConditionEvaluator>();
@@ -373,6 +380,14 @@ public sealed class NocaPhase0HostedSelfApiTests(NocaPhase0HostedSelfApiTests.Ho
             await _app.StartAsync();
             var address = _app.Services.GetRequiredService<IServer>().Features.Get<IServerAddressesFeature>()!.Addresses.First();
             BaseAddress = new Uri(address);
+            _app.Configuration[Services.Ai.RestExecutor.RestOperationExecutor.SelfBaseUrlKey] = address.TrimEnd('/');
+            // The shipped na_* specs, seeded as start-up seeds them, and indexed.
+            var index = _app.Services.GetRequiredService<Services.Ai.Specs.IApiSpecIndex>();
+            await Services.Ai.Seed.BuiltinSpecSeeder.SeedAsync(_app.Services.GetRequiredService<IServiceScopeFactory>(),
+                new BackendEnvironment(), index, Configuration.Modules.ModuleSelection.Parse(null), NullLogger<HostedApi>.Instance);
+            await index.ReloadAsync();
+            Assert.NotNull(index.GetByOperationId("triggers_create"));
+            Assert.NotNull(index.GetByOperationId("aimeta_listConversations"));
 
             await SeedAsync(db =>
             {
@@ -380,7 +395,7 @@ public sealed class NocaPhase0HostedSelfApiTests(NocaPhase0HostedSelfApiTests.Ho
                 db.Users.Add(new User { UserId = Bob, Username = "bob", Email = "bob@example.test", Role = "operator", PasswordHash = "x" });
                 db.Snippets.Add(new Snippet
                 {
-                    SnippetId = SelfApiSnippet, Name = "self-api", Slug = "self-api", Type = SelfApiHandler.TypeName,
+                    SnippetId = SelfApiSnippet, Name = "self-api", Slug = "self-api", Type = Snippet.TypeRestCall,
                     CreatedBy = Alice, UpdatedBy = Alice,
                 });
             });
@@ -415,18 +430,13 @@ public sealed class NocaPhase0HostedSelfApiTests(NocaPhase0HostedSelfApiTests.Ho
         }
 
         // A parent workflow (and a trigger on it) saved by Alice, calling a subflow last saved by `childAuthor` whose
-        // one step makes the self-API call. "{parent}" in the call's path is the parent's id.
-        public async Task<(Guid Parent, Guid Trigger)> SeedChainAsync(Guid childAuthor, SelfApiCall call)
+        // one step is a rest_call with the given input (given the parent's id), on a seeded na_* operation.
+        public async Task<(Guid Parent, Guid Trigger)> SeedChainAsync(Guid childAuthor, Func<Guid, object> restCall)
         {
             var parent = Guid.NewGuid();
             var child = Guid.NewGuid();
             var trigger = Guid.NewGuid();
-            var overrides = JsonSerializer.Serialize(new
-            {
-                method = call.Method,
-                path = call.Path.Replace("{parent}", parent.ToString()),
-                body = call.Body,
-            });
+            var overrides = JsonSerializer.Serialize(restCall(parent));
             await SeedAsync(db =>
             {
                 db.Workflows.Add(Workflow(child, "child", childAuthor,
@@ -529,7 +539,7 @@ public sealed class NocaPhase0HostedSelfApiTests(NocaPhase0HostedSelfApiTests.Ho
         // approval, an integration, a spec and a skill), so a refusal is never a missing row's 404.
         public async Task<string> RouteAsync(string template)
         {
-            var (workflow, trigger) = await SeedChainAsync(Alice, new SelfApiCall("GET", "/api/auth/me", null));
+            var (workflow, trigger) = await SeedChainAsync(Alice, _ => new { operation_id = "aimeta_listConversations" });
             var (ownedSpec, _, ownedSkill, _) = await SeedOwnedSpecAndSkillAsync(Alice);
             var integration = await ReadAsync(db => db.AiApiSpecs.Where(x => x.AiApiSpecId == ownedSpec).Select(x => x.IntegrationId!.Value).SingleAsync());
             return template
@@ -570,25 +580,6 @@ public sealed class NocaPhase0HostedSelfApiTests(NocaPhase0HostedSelfApiTests.Ho
             return (response.StatusCode, text.Length == 0 ? default : JsonDocument.Parse(text).RootElement.Clone());
         }
 
-        // The step's self-API call: the session reference resolved in the step's own scope (the job's, so the bound
-        // trigger creator as RunAuthority left it), then a request to this host carrying it.
-        internal async Task<SnippetResult> CallAsync(ISecretResolver secrets, Guid? runId, JsonElement input, CancellationToken ct)
-        {
-            var token = await secrets.SubstituteAsync(SecretResolver.SessionJwtRef, allowSessionRefs: true, ct);
-            var path = input.GetProperty("path").GetString()!;
-            using var request = new HttpRequestMessage(new HttpMethod(input.GetProperty("method").GetString()!), new Uri(BaseAddress, path));
-            request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token);
-            if (input.TryGetProperty("body", out var body) && body.ValueKind == JsonValueKind.String)
-                request.Content = new StringContent(body.GetString()!, Encoding.UTF8, "application/json");
-            using var response = await _client.SendAsync(request, ct);
-            var text = await response.Content.ReadAsStringAsync(ct);
-            lock (_selfApiResponses) _selfApiResponses.Add(new SelfApiResponse(runId, path, response.StatusCode, text));
-            var code = (int)response.StatusCode;
-            return response.IsSuccessStatusCode
-                ? SnippetResult.Ok(new { status = code }, StepChange.Unchanged)
-                : SnippetResult.Fail($"HTTP {code}", "http_" + code);
-        }
-
         private static T Proxy<T>() where T : class => DispatchProxy.Create<T, Nothing>();
 
         private sealed class OnlyControllers : IApplicationFeatureProvider<ControllerFeature>
@@ -615,21 +606,41 @@ public sealed class NocaPhase0HostedSelfApiTests(NocaPhase0HostedSelfApiTests.Ho
             public void OnResourceExecuted(ResourceExecutedContext context) { }
         }
 
-        private sealed class Registry(HostedApi host) : ISnippetHandlerRegistry
+        // The real rest_call handler, with the step scope's executor and resolver (the job's scope: the bound trigger
+        // creator as RunAuthority left it).
+        private sealed class Registry : ISnippetHandlerRegistry
         {
-            public IReadOnlyCollection<string> KnownTypes => [SelfApiHandler.TypeName];
+            public IReadOnlyCollection<string> KnownTypes => [Snippet.TypeRestCall];
 
-            public ISnippetHandler? Resolve(string type, IServiceProvider scope) =>
-                type == SelfApiHandler.TypeName ? new SelfApiHandler(host, scope.GetRequiredService<ISecretResolver>()) : null;
+            public ISnippetHandler? Resolve(string type, IServiceProvider scope) => type == Snippet.TypeRestCall
+                ? new Services.Worker.Handlers.RestCallSnippetHandler(scope.GetRequiredService<Services.Ai.RestExecutor.IRestOperationExecutor>(),
+                    scope.GetRequiredService<Services.Net.IUrlGuard>(), scope.GetRequiredService<ISecretResolver>(),
+                    scope.GetRequiredService<IHttpClientFactory>())
+                : null;
         }
 
-        private sealed class SelfApiHandler(HostedApi host, ISecretResolver secrets) : ISnippetHandler
+        // Every named client is a plain one: the executor's self-call client reaches this host on loopback.
+        private sealed class LoopbackClients : IHttpClientFactory
         {
-            public const string TypeName = "self_api_call";
+            public HttpClient CreateClient(string name) => new();
+        }
 
-            public string Type => TypeName;
+        // Where the shipped Specs/na_*.yaml are: the backend project's directory, found from the test output.
+        private sealed class BackendEnvironment : IWebHostEnvironment
+        {
+            public BackendEnvironment()
+            {
+                var dir = new DirectoryInfo(AppContext.BaseDirectory);
+                while (dir is not null && !File.Exists(Path.Combine(dir.FullName, "nashira.slnx"))) dir = dir.Parent;
+                ContentRootPath = WebRootPath = Path.Combine(dir?.FullName ?? throw new InvalidOperationException("no repository root"), "nashira_backend");
+            }
 
-            public Task<SnippetResult> ExecuteAsync(SnippetRequest request, CancellationToken ct) => host.CallAsync(secrets, request.WorkflowRunId, request.Input, ct);
+            public string WebRootPath { get; set; }
+            public Microsoft.Extensions.FileProviders.IFileProvider WebRootFileProvider { get; set; } = new Microsoft.Extensions.FileProviders.NullFileProvider();
+            public string ApplicationName { get; set; } = "nashira_backend";
+            public Microsoft.Extensions.FileProviders.IFileProvider ContentRootFileProvider { get; set; } = new Microsoft.Extensions.FileProviders.NullFileProvider();
+            public string ContentRootPath { get; set; }
+            public string EnvironmentName { get; set; } = "Testing";
         }
     }
 }

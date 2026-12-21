@@ -31,6 +31,7 @@ public class NavigationPermissionsController : ControllerBase
     }
 
     [HttpGet("me")]
+    [PersonalRead]
     public async Task<ActionResult<IEnumerable<NavigationVisibilityItem>>> GetMine(
         CancellationToken ct)
     {

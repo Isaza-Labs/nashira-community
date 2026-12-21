@@ -337,7 +337,16 @@ closed. **Read the compatibility notes before upgrading.**
   Its retry eligibility is the handler's, unchanged: `integration_action` (and a `rest_call`
   to a raw URL) marks a 429 or 5xx retryable, a `rest_call` running a catalogued operation
   only a 5xx; it is attempted again only when the snippet's retry policy allows it (by
-  default it does not). A host refusal keeps its code: `secret_access_denied`,
+  default it does not). A failed OAuth grant is not an answer of the API: `integration_action`
+  reports it as `auth_failed`, retryable (a token endpoint's 4xx included). In a catalogued
+  `rest_call` a token request that times out reports a retryable `rest_error`, and any other
+  grant failure ends the step as a handler failure (`exception`), not retryable. Withheld,
+  each reports `output_redacted` with its eligibility unchanged. A `per_device` step
+  withholds each device's result on its own, and withholding never turns a success into a
+  failure: a withheld device that succeeded keeps `success: true` (null `error_code`,
+  `[redacted]` output), one that failed reports `output_redacted`. The node fails with
+  `device_failures`, not retryable and naming the devices that failed, only when at least
+  one device's run failed. A host refusal keeps its code: `secret_access_denied`,
   and the egress refusals `egress_refused` and `redirect_refused`. A linked credential that an
   inline `auth_config` value overrides, or that the method in use does not send, is not
   decrypted and does not withhold the step's output.

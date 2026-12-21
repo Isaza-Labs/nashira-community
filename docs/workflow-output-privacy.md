@@ -28,11 +28,37 @@ handler:
   any 5xx retryable.
 - A `rest_call` step that runs a catalogued operation marks only a 5xx retryable; its 429
   is not.
-- Any other 4xx is not retryable.
+- Any other 4xx from the API being called is not retryable.
+
+These are the API's own answers. An OAuth client-credentials grant that fails before the
+API is called is not one of them:
+- In `integration_action` it reports `auth_failed` and is retryable, whatever the token
+  endpoint answered (a 4xx included). Withheld, it reports `output_redacted` and stays
+  retryable.
+- In a `rest_call` that runs a catalogued operation, a token request that runs out of
+  time reports `rest_error`, which is retryable (a timeout, like the API call's own). A
+  grant that fails in any other way (the token endpoint answers an error, or its answer
+  holds no token) is not caught by the executor: it ends the step as a handler failure
+  (`exception`), which is not retryable. Withheld, either reports `output_redacted`, with
+  its eligibility unchanged.
+- In both, a token endpoint that redirects (`redirect_refused`) or whose address is
+  refused (`egress_refused`) is final, and keeps its code.
 
 Eligibility is not a retry by itself: a retryable failure is attempted again only when
 the snippet's retry policy allows another attempt and the step is idempotent. The default
 policy makes one attempt, so by default nothing is retried.
+
+A snippet that runs once per device (`target_mode: per_device`) applies all of this to
+each device on its own: each device's run is withheld, or not, by what that run
+received, and its entry in the aggregated output (`devices[i]`) carries the result.
+Withholding never changes whether a run succeeded. A withheld run that succeeded keeps
+`success: true` with a null `error_code` and its `output` `[redacted]`; a withheld run
+that failed has `error_code` `output_redacted` (or its kept host code), and `error` and
+`output` `[redacted]`. The node fails only when at least one device's run failed: it then
+reports `device_failures`, which is not retryable (each device's own attempts were made
+under the retry policy already), its error names the devices that failed, and the
+aggregate's `total` and `failed` counts stay visible. When every device's run succeeded,
+withheld or not, the node succeeds with `failed: 0`.
 
 Successful resolution of stored material through `ISecretResolver` marks the current
 execution as sensitive, including credential usernames/client IDs stored in clear. So

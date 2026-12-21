@@ -94,9 +94,11 @@ public sealed class SshCommandPolicy : ISshCommandPolicy
     private static readonly Regex DoPrefix = R(@"^\s*(?:(?:do|run|sudo)\s+)+");
 
     // A POSIX shell joins a line that ends in a backslash with the next one ("rel\<newline>oad" runs reload), and
-    // removes quotes and backslash escapes from a word ("re'lo'ad", "re\load"). Those readings are classified too.
+    // removes quotes and backslash escapes from a word ("re'lo'ad", "re\load"). Those readings are classified too. Spaces
+    // or tabs between the backslash and the line break count as a continuation too: a client that strips trailing
+    // whitespace from each line it sends (as SSH automation libraries do) turns "rel\ " into "rel\".
     private static readonly Regex LineContinuation = new(
-        "\\\\(?:\r\n|[\r\n\v\f\u0085\u2028\u2029])", RegexOptions.Compiled | RegexOptions.CultureInvariant);
+        "\\\\[ \\t]*(?:\r\n|[\r\n\v\f\u0085\u2028\u2029])", RegexOptions.Compiled | RegexOptions.CultureInvariant);
     private static readonly Regex ShellQuoting = new("[\\\\'\"]", RegexOptions.Compiled | RegexOptions.CultureInvariant);
 
     public string Classify(string command)
@@ -139,11 +141,14 @@ public sealed class SshCommandPolicy : ISshCommandPolicy
 
     private static string StripDo(string segment) => DoPrefix.Replace(segment, string.Empty, 1);
 
-    // Words that run the command after them (do, run, sudo, env, exec, command, nohup, builtin), sudo's and env's options
-    // (with the argument an option takes: "sudo -u root format …"), environment assignments ("FOO=1 delete …") and the
-    // grouping or negation a shell reads before a command ("(delete …)", "{ delete …; }", "! delete …"): read past, as
-    // many as there are (no count bounds it, so no number of them hides the command), to the command that runs. One
-    // forward scan, linear in the segment; never throws.
+    // Words that run the command after them (do, run, sudo, env, exec, command, nohup, builtin, time, nice, setsid,
+    // timeout), with the options each takes and their arguments ("sudo -u root format …", "exec -c format …"),
+    // environment assignments ("FOO=1 delete …", "FOO=\"a b\" delete …"), redirections ("</dev/null format …",
+    // "2> /dev/null delete …") and the grouping or negation a shell reads before a command ("(delete …)",
+    // "{ delete …; }", "! delete …"): read past, as many as there are (no count bounds it, so no number of them hides the
+    // command), to the command that runs. Words are read as a shell reads them, through quotes ("sudo -p \"a b\" …" is one
+    // option argument). The command word itself is read without its directory ("/sbin/format" is format). One forward
+    // scan, linear in the segment; never throws.
     private static string CommandPosition(string segment)
     {
         var i = 0;
@@ -158,32 +163,89 @@ public sealed class SshCommandPolicy : ISshCommandPolicy
             }
             var end = WordEnd(segment, i);
             var word = segment.AsSpan(i, end - i);
-            if (IsAssignment(word) || IsWrapper(word))
+            if (IsAssignment(word))
             {
                 i = end;
                 continue;
             }
-            if (word.Equals("sudo", StringComparison.OrdinalIgnoreCase))
+            if (IsRedirection(word, out var needsTarget))
             {
-                i = SkipOptions(segment, end, SudoArgumentOptions, SudoLongArgumentOptions);
+                i = needsTarget ? WordEnd(segment, SkipSpace(segment, end)) : end;
                 continue;
             }
-            if (word.Equals("env", StringComparison.OrdinalIgnoreCase))
+            var name = Basename(word);
+            // "command -v x" and "command -V x" look x up (print where it is, or what it is) and run nothing: the
+            // segment is that lookup, classified as itself (an unknown command, so a mutation at most), never as x.
+            // "command -p x" and a bare "command x" run x, and are read past as before.
+            if (name.Equals("command", StringComparison.OrdinalIgnoreCase) && CommandLooksUp(segment, end))
+                return segment[i..];
+            if (WrapperOptions(name) is { } options)
             {
-                i = SkipOptions(segment, end, EnvArgumentOptions, EnvLongArgumentOptions);
+                i = SkipOptions(segment, end, options.Short, options.Long);
+                // timeout's duration comes before the command it runs.
+                if (name.Equals("timeout", StringComparison.OrdinalIgnoreCase)) i = WordEnd(segment, SkipSpace(segment, i));
                 continue;
             }
-            return segment[i..];
+            return name.Length == word.Length ? segment[i..] : string.Concat(name, segment.AsSpan(end));
         }
     }
 
-    private static readonly string[] Wrappers = ["do", "run", "exec", "command", "nohup", "builtin"];
-
-    private static bool IsWrapper(ReadOnlySpan<char> word)
+    // Whether the options of "command" from `i` (up to the first word that is not one, or "--") include -v or -V.
+    private static bool CommandLooksUp(string s, int i)
     {
+        while (true)
+        {
+            i = SkipSpace(s, i);
+            if (i >= s.Length || s[i] != '-') return false;
+            var end = WordEnd(s, i);
+            var word = s.AsSpan(i, end - i);
+            if (word.SequenceEqual("--")) return false;
+            if (!word.StartsWith("--") && (word.IndexOf('v') > 0 || word.IndexOf('V') > 0)) return true;
+            i = end;
+        }
+    }
+
+    private static readonly HashSet<string> NoLongArguments = new(StringComparer.Ordinal);
+
+    // The short options that take an argument, and the long ones, of each word that runs the command after it; null
+    // for any other word. sudo: -u user, -g group, -h host, -p prompt, -C fd, -D dir, -r role, -t type, -T timeout,
+    // -U user, -R dir. env: -u name, -C dir (its -S takes the command as its argument, read as the rest of the
+    // segment). exec: -a name. nice: -n adjustment. timeout: -s signal, -k duration.
+    private static (string Short, HashSet<string> Long)? WrapperOptions(ReadOnlySpan<char> name)
+    {
+        if (name.Equals("sudo", StringComparison.OrdinalIgnoreCase)) return (SudoArgumentOptions, SudoLongArgumentOptions);
+        if (name.Equals("env", StringComparison.OrdinalIgnoreCase)) return (EnvArgumentOptions, EnvLongArgumentOptions);
+        if (name.Equals("exec", StringComparison.OrdinalIgnoreCase)) return ("a", NoLongArguments);
+        if (name.Equals("nice", StringComparison.OrdinalIgnoreCase)) return ("n", NiceLongArgumentOptions);
+        if (name.Equals("timeout", StringComparison.OrdinalIgnoreCase)) return ("sk", TimeoutLongArgumentOptions);
         foreach (var w in Wrappers)
-            if (word.Equals(w, StringComparison.OrdinalIgnoreCase)) return true;
-        return false;
+            if (name.Equals(w, StringComparison.OrdinalIgnoreCase)) return (string.Empty, NoLongArguments);
+        return null;
+    }
+
+    private static readonly string[] Wrappers = ["do", "run", "command", "nohup", "builtin", "time", "setsid"];
+    private static readonly HashSet<string> NiceLongArgumentOptions = new(StringComparer.Ordinal) { "--adjustment" };
+    private static readonly HashSet<string> TimeoutLongArgumentOptions = new(StringComparer.Ordinal) { "--signal", "--kill-after" };
+
+    // A word that is a redirection: an optional file descriptor number, then an operator (<, >, >>, <>, >&, <&, >|, &>,
+    // &>>, <<, <<<) and its target, attached or (needsTarget) the next word.
+    private static bool IsRedirection(ReadOnlySpan<char> word, out bool needsTarget)
+    {
+        needsTarget = false;
+        var k = 0;
+        while (k < word.Length && char.IsAsciiDigit(word[k])) k++;
+        if (k >= word.Length || !(word[k] is '<' or '>' || (word[k] == '&' && k + 1 < word.Length && word[k + 1] == '>'))) return false;
+        while (k < word.Length && word[k] is '<' or '>' or '&' or '|') k++;
+        // "<&3", ">&-": a descriptor to duplicate or close is the whole target.
+        needsTarget = k == word.Length;
+        return true;
+    }
+
+    // The word without a directory in front of it, as a shell runs "/sbin/format" as format.
+    private static ReadOnlySpan<char> Basename(ReadOnlySpan<char> word)
+    {
+        var slash = word.LastIndexOf('/');
+        return slash >= 0 && slash < word.Length - 1 ? word[(slash + 1)..] : word;
     }
 
     // NAME=value, NAME a shell variable name.
@@ -242,9 +304,35 @@ public sealed class SshCommandPolicy : ISshCommandPolicy
         return i;
     }
 
+    // The end of the shell word at `i`: whitespace ends it only outside quotes; a quote left open runs to the end, and a
+    // backslash escapes the character after it (inside double quotes too). Linear; never throws.
     private static int WordEnd(string s, int i)
     {
-        while (i < s.Length && !char.IsWhiteSpace(s[i])) i++;
+        while (i < s.Length && !char.IsWhiteSpace(s[i]))
+        {
+            switch (s[i])
+            {
+                case '\\':
+                    i = Math.Min(i + 2, s.Length);
+                    continue;
+                case '\'':
+                {
+                    var close = s.IndexOf('\'', i + 1);
+                    i = close < 0 ? s.Length : close + 1;
+                    continue;
+                }
+                case '"':
+                {
+                    var k = i + 1;
+                    while (k < s.Length && s[k] != '"') k += s[k] == '\\' ? 2 : 1;
+                    i = Math.Min(k + 1, s.Length);
+                    continue;
+                }
+                default:
+                    i++;
+                    continue;
+            }
+        }
         return i;
     }
 
@@ -293,11 +381,15 @@ public sealed class SshCommandPolicy : ISshCommandPolicy
         return new CommandPolicyDecision(blocked.Count == 0, intents, blocked);
     }
 
+    // Spaces and tabs after the backslashes are read past: a client that strips trailing whitespace from each command it
+    // sends turns "rel\ " into "rel\", which the shell then joins with the next command.
     private static bool EndsInContinuation(string? command)
     {
         if (string.IsNullOrEmpty(command)) return false;
+        var k = command.Length - 1;
+        while (k >= 0 && command[k] is ' ' or '\t') k--;
         var run = 0;
-        for (var k = command.Length - 1; k >= 0 && command[k] == '\\'; k--) run++;
+        for (; k >= 0 && command[k] == '\\'; k--) run++;
         return run % 2 == 1;
     }
 }

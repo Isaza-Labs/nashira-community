@@ -254,7 +254,10 @@ public sealed class RestOperationExecutor : IRestOperationExecutor
         // fallback above, or an admin who typed our own address into the spec — both
         // are legitimately self-calls, so the test is on the resolved origin.
         var isSelfCall = usedSelfBaseUrl || IsSameOrigin(baseUrl, _selfBaseUrl);
-        if (isSelfCall) baseUrl = StripTrailingApiSegment(baseUrl);
+        // Normalized exactly once on each path: the configured fallback already was (ResolveSelfBaseUrl), so only a base
+        // URL a spec or integration supplied is. A second pass would drop another trailing /api from a proxy prefix
+        // (https://host/proxy/api/api would lose /proxy/api, not just its last /api).
+        if (isSelfCall && !usedSelfBaseUrl) baseUrl = StripTrailingApiSegment(baseUrl);
 
         // Whichever row supplied the URL supplies its TLS policy too — pairing a
         // spec's verify_ssl with an integration's host would be arbitrary. The self
@@ -734,14 +737,18 @@ public sealed class RestOperationExecutor : IRestOperationExecutor
     // would be https://host/api/api/workflows and a 404 that names nothing useful.
     // Only the path is normalized: a query (or fragment) is set aside and put back unchanged, so "https://host/api?x=1"
     // is "https://host?x=1" (CombineUrl then puts the operation path ahead of that query).
+    // Only the path after the authority is looked at: a host that is named "api" (https://api?x=1, https://api/api) is
+    // the authority, never a segment to drop, so normalizing is idempotent and never reaches into the host.
     internal static string StripTrailingApiSegment(string url)
     {
         var split = url.IndexOfAny(['?', '#']);
-        var (path, rest) = split >= 0 ? (url[..split], url[split..]) : (url, string.Empty);
-        var value = path.TrimEnd('/');
-        return (value.EndsWith("/api", StringComparison.OrdinalIgnoreCase)
-            ? value[..^4].TrimEnd('/')
-            : value) + rest;
+        var (head, rest) = split >= 0 ? (url[..split], url[split..]) : (url, string.Empty);
+        var scheme = head.IndexOf("://", StringComparison.Ordinal);
+        var pathAt = scheme >= 0 ? head.IndexOf('/', scheme + 3) : 0;
+        if (pathAt < 0) return url; // scheme and authority only: no path to normalize
+        var path = head[pathAt..].TrimEnd('/');
+        if (path.EndsWith("/api", StringComparison.OrdinalIgnoreCase)) path = path[..^4].TrimEnd('/');
+        return head[..pathAt] + path + rest;
     }
 
     // Scheme + host + port. Path is deliberately not compared: a proxy-prefixed self URL

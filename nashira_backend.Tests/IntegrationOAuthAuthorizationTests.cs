@@ -71,8 +71,11 @@ public class IntegrationOAuthAuthorizationTests
         using var h = new Harness();
         await h.SeedAsync(Config.StoredSecretRef);
 
-        var (_, firstUse) = await h.ApplyAsync("admin");
-        var (header, cachedUse) = await h.ApplyAsync("admin");
+        // The same administrator twice: a token derived from stored secrets is cached for the caller that resolved
+        // it (R5-SF2), not shared with another administrator.
+        var admin = Guid.NewGuid();
+        var (_, firstUse) = await h.ApplyAsync("admin", admin);
+        var (header, cachedUse) = await h.ApplyAsync("admin", admin);
 
         Assert.True(firstUse);
         Assert.Equal(1, h.TokenRequests);
@@ -387,16 +390,20 @@ public class IntegrationOAuthAuthorizationTests
             var service = _root.GetRequiredService<IIntegrationOAuthTokenService>();
             var cache = type.GetField("_cache", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!
                 .GetValue(service)!;
-            cache.GetType().GetProperty("Item")!.SetValue(cache, entry, [_integrationId]);
+            // The shared entry of literal settings (the cache's key for them: no caller audience).
+            var keyType = type.GetNestedType("CacheKey", System.Reflection.BindingFlags.NonPublic);
+            Assert.NotNull(keyType);
+            var key = Activator.CreateInstance(keyType!, _integrationId, (Guid?)null, false);
+            cache.GetType().GetProperty("Item")!.SetValue(cache, entry, [key]);
         }
 
-        // Applies the integration's auth as a caller with the given role on a scope of its
-        // own. Returns the Authorization header and whether the execution was marked.
-        public async Task<(string? Header, bool Marked)> ApplyAsync(string? role)
+        // Applies the integration's auth as a caller with the given role (a new user each time unless `userId` says
+        // which) on a scope of its own. Returns the Authorization header and whether the execution was marked.
+        public async Task<(string? Header, bool Marked)> ApplyAsync(string? role, Guid? userId = null)
         {
             using var scope = _root.CreateScope();
             if (role is not null)
-                scope.ServiceProvider.GetRequiredService<MutableCurrentUser>().Bind(Guid.NewGuid(), "test", [role]);
+                scope.ServiceProvider.GetRequiredService<MutableCurrentUser>().Bind(userId ?? Guid.NewGuid(), "test", [role]);
             var db = scope.ServiceProvider.GetRequiredService<AppDbContext>();
             var integration = await db.Integrations.AsNoTracking().SingleAsync(i => i.IntegrationId == _integrationId);
             using var marker = new SecretResolutionScope();

@@ -263,12 +263,15 @@ internal static class NocaPhase0
         }
 
         /// <param name="secrets">The resolver the executor (and the integration's auth applier) uses; the rig's own by default.</param>
-        public RestOperationExecutor Executor(ISecretResolver? secrets = null) => new(
+        /// <param name="selfBaseUrl">The configured Ai:SelfBaseUrl; unset (the default address) when null.</param>
+        public RestOperationExecutor Executor(ISecretResolver? secrets = null, string? selfBaseUrl = null) => new(
             Db, new Index(_operations), secrets ?? Secrets, new RedirectRefusalMappingTests.AllowAllGuard(), User, Http,
             _realIntegrationAuth
                 ? new IntegrationAuthApplier(secrets ?? Secrets, OAuth, Db, Protector, User, Logs.For<IntegrationAuthApplier>())
                 : new RedirectRefusalMappingTests.NoAuth(),
-            new ConfigurationBuilder().Build(), Logs.For<RestOperationExecutor>());
+            new ConfigurationBuilder().AddInMemoryCollection(selfBaseUrl is null ? [] :
+                [KeyValuePair.Create<string, string?>(RestOperationExecutor.SelfBaseUrlKey, selfBaseUrl)]).Build(),
+            Logs.For<RestOperationExecutor>());
 
         public void Dispose() => Db.Dispose();
 

@@ -163,7 +163,9 @@ public partial class NocaPhase0PrReviewFixTests
                 AssertNoValue(text, $"{where} ({tool}, {how})");
                 Assert.Contains(ToolTelemetry.RedactedMarker, text);
             }
-        if (ArgsPreview.TryForApproval(args, out var preview)) AssertNoValue(preview, $"the approval preview ({how})");
+        // An approval card is always produced, never skipped: the material is redacted in it.
+        Assert.True(ArgsPreview.TryForApproval(args, out var preview), $"no approval preview ({how})");
+        AssertNoValue(preview, $"the approval preview ({how})");
     }
 
     [Theory]
@@ -195,7 +197,9 @@ public partial class NocaPhase0PrReviewFixTests
             foreach (var (where, text) in RecordedSurfaces(args, tool))
                 AssertNoValue(text, $"{where} ({tool}, {how})");
         Assert.Contains(ToolTelemetry.RedactedMarker, ToolTelemetry.RedactedArguments(args).GetRawText());
-        if (ArgsPreview.TryForApproval(args, out var preview)) AssertNoValue(preview, $"the approval preview ({how})");
+        // An approval card is always produced, never skipped: the material is redacted in it.
+        Assert.True(ArgsPreview.TryForApproval(args, out var preview), $"no approval preview ({how})");
+        AssertNoValue(preview, $"the approval preview ({how})");
     }
 
     // Within the limits the records' own walk reads the name: in a JSON string, and as a property name of the arguments.

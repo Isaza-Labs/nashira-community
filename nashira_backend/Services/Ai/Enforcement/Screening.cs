@@ -1570,8 +1570,26 @@ public static class TruncatedText
     private static readonly Regex OpenValue = new(@"""(?<key>[^""\\]{1,64})""\s*:\s*(?<value>""(?:[^""\\]|\\.)*\\?)\z", RegexOptions.None, Limit);
     private static readonly Regex OpenEscapedValue = new(@"\\""(?<key>[^""\\]{1,64})\\""\s*:\s*(?<value>\\""(?:(?!\\"").)*)\z", RegexOptions.Singleline, Limit);
 
-    // A URL whose authority (where a user:password@ sits) the cut left unfinished.
-    private static readonly Regex OpenAuthority = new(@"[A-Za-z][A-Za-z0-9+.\-]*://[^/\s?#]*\z", RegexOptions.None, Limit);
+    /// <summary>
+    /// Where a URL whose authority (where a user:password@ sits) the cut left unfinished starts at the end of
+    /// <paramref name="s"/>, or -1: the leftmost match of <c>[A-Za-z][A-Za-z0-9+.\-]*://[^/\s?#]*\z</c>, found with one
+    /// backward scan. It was that pattern, which rescanned the scheme from every start position: quadratic on a long run
+    /// of letters (about 120 ms for 8,000 of them), so under load it ran past its timeout and an ordinary text body was
+    /// withheld as if it could not be read. This is linear, with nothing to time out.
+    /// </summary>
+    internal static int OpenAuthorityStart(string s)
+    {
+        // The authority runs to the end without a "/", so its "://" is the last one in the text.
+        var sep = s.LastIndexOf("://", StringComparison.Ordinal);
+        if (sep <= 0) return -1;
+        for (var k = sep + 3; k < s.Length; k++)
+            if (s[k] is '/' or '?' or '#' || char.IsWhiteSpace(s[k])) return -1;
+        // The scheme: the run of scheme characters before it, from its first letter.
+        var start = sep;
+        while (start > 0 && (char.IsAsciiLetterOrDigit(s[start - 1]) || s[start - 1] is '+' or '.' or '-')) start--;
+        while (start < sep && !char.IsAsciiLetter(s[start])) start++;
+        return start < sep ? start : -1;
+    }
 
     // An escape the cut left unfinished at the end of a JSON string: a lone backslash, \u with fewer than four digits,
     // or a high surrogate whose low half is gone.
@@ -1650,7 +1668,7 @@ public static class TruncatedText
         s = s[..end];
         if (OpenValue.Match(s) is { Success: true } v && SecretRedaction.SensitiveName(v.Groups["key"].Value)) s = s[..v.Groups["value"].Index];
         if (OpenEscapedValue.Match(s) is { Success: true } e && SecretRedaction.SensitiveName(e.Groups["key"].Value)) s = s[..e.Groups["value"].Index];
-        if (OpenAuthority.Match(s) is { Success: true } u) s = s[..u.Index];
+        if (OpenAuthorityStart(s) is var u and >= 0) s = s[..u];
         var key = s.LastIndexOf("PRIVATE KEY-----", StringComparison.Ordinal);
         if (key >= 0 && s.IndexOf("-----END", key, StringComparison.Ordinal) < 0)
         {
