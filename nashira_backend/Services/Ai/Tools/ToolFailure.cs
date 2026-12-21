@@ -37,6 +37,10 @@ public static class ToolFailure
         // A device session whose output was withheld (it still held credential material after masking): the commands
         // already ran on the device, so a retry would run them again.
         Worker.Handlers.SshSnippetHandler.OutputWithheldCode,
+        // A device credential that could not be decrypted, and a device the run's environment may not reach: no other
+        // arguments change either answer (the key ring, the device's settings), and nothing was sent to the device.
+        Worker.Handlers.SshSnippetHandler.DecryptFailedCode,
+        Worker.Handlers.SshSnippetHandler.EnvironmentDeniedCode,
     };
 
     public static bool IsFinalCode(string? code) => code is not null && FinalCodes.Contains(code);

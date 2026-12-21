@@ -47,7 +47,10 @@ namespace nashira_backend.Services.Worker.Handlers;
 // an ssh step is never auto-retried and never counted reversible.
 public sealed partial class SshSnippetHandler : ISnippetHandler
 {
-    [GeneratedRegex(@"^\s*\$\{secret:[^}]+\}\s*$", RegexOptions.Compiled)]
+    // The shape of a reference, in any case as the resolver's grammar reads it (SecretResolver: "${SECRET:…}" is the
+    // marker it resolves): a mixed-case reference reaches the checks below (SecretResolver.IsSecretReference, the
+    // credential source, the allowed hosts) instead of being refused here as a plain value.
+    [GeneratedRegex(@"^\s*\$\{secret:[^}]+\}\s*$", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
     private static partial Regex SecretReference();
 
     private readonly AppDbContext _db;
@@ -449,6 +452,12 @@ public sealed partial class SshSnippetHandler : ISnippetHandler
     /// <summary>The code for a payload reference to a secret source that has no host scope.</summary>
     public const string UnscopedSecretSourceCode = "secret_source_refused";
 
+    /// <summary>A stored device credential that could not be decrypted (fixed text; nothing connected).</summary>
+    public const string DecryptFailedCode = "decrypt_failed";
+
+    /// <summary>A device the run's environment may not reach (DeviceEnvironmentPolicy; nothing connected).</summary>
+    public const string EnvironmentDeniedCode = "environment_denied";
+
     // The payload's secret references, in order, each in an accepted form (no lookup yet). A secret-bearing key
     // holds a ${secret:credential:…} reference or nothing — a plain value is refused: store it as a credential.
     // `username` is not secret material, so a plain value is fine, but a reference there presents that credential
@@ -569,7 +578,7 @@ public sealed partial class SshSnippetHandler : ISnippetHandler
     {
         var canonical = $"${{secret:credential:{reference.CredentialId}:{reference.Field}}}";
         var resolved = await _secrets.SubstituteAsync(canonical, ct);
-        if (resolved.Contains("${secret:", StringComparison.Ordinal))
+        if (resolved.Contains("${secret:", StringComparison.OrdinalIgnoreCase))
             throw new SecretInputException($"`{key}` references a secret that does not resolve: {reference.Marker}",
                 "secret_unresolved");
         return resolved;

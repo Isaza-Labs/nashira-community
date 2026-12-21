@@ -255,12 +255,15 @@ public static class ArgScreening
     /// string), screened as every other route that writes one is: true (refuse) unless it is a JSON object the
     /// screening can read in which every material slot (an <c>auth_config</c>'s <c>value</c>, a secret-named member,
     /// at any depth) holds nothing, null or stored-secret references (with at most one scheme word before them, as
-    /// "Bearer ${secret:…}"), and no string anywhere is credential-shaped. A model can point a spec at a secret an
-    /// administrator stored; it cannot author the secret. Empty or absent: false. Never throws on its input.
+    /// "Bearer ${secret:…}"), no <c>prefix</c> holds more than one scheme word, and no string anywhere is
+    /// credential-shaped. A model can point a spec at a secret an administrator stored; it cannot author the secret.
+    /// Absent (null): false. Empty or whitespace is not a JSON object either: true, so a blank string never replaces
+    /// (and so clears) a stored auth_config. Never throws on its input.
     /// </summary>
     public static bool SpecAuthConfigCarriesMaterial(string? authConfig)
     {
-        if (string.IsNullOrWhiteSpace(authConfig)) return false;
+        if (authConfig is null) return false;
+        if (string.IsNullOrWhiteSpace(authConfig)) return true;
         // The executor reads a stored auth_config with the parser's defaults (RestOperationExecutor.ParseAuthConfig: no
         // comments, no trailing commas) and runs one it cannot read as anonymous. Both handlers store the string as
         // sent, so one only the lenient embedded-JSON reader accepts is refused: what is stored is what the executor
@@ -287,9 +290,14 @@ public static class ArgScreening
                 case JsonValueKind.Object:
                     foreach (var p in e.EnumerateObject())
                     {
+                        // A member's value is one deeper, material slot or not: both meet the depth bound at the same
+                        // level (a material leaf is not read past it while an ordinary one is refused there).
+                        if (ArgumentText.PastDepth(depth + 1)) return true;
+                        if (SensitiveValue(p.Name)) return true;
+                        // A prefix (token auth: sent before the credential) holds nothing or one scheme word.
+                        if (SecretRedaction.AuthConfigPrefixIsMaterial(p.Name, p.Value)) return true;
                         var material = SecretRedaction.AuthContainerMemberIsMaterial(SecretRedaction.AuthContainer.AuthConfig, p.Name)
                                        || SecretRedaction.SensitiveName(p.Name);
-                        if (SensitiveValue(p.Name)) return true;
                         if (material ? !OnlyReferences(p.Value) : Carries(p.Value, depth + 1)) return true;
                     }
                     return false;
@@ -460,7 +468,7 @@ public static class ArgScreening
     }
 
     // Every name and string of a parsed document decodes (the parser bounds its depth, so the walk is bounded too).
-    private static bool Decodes(JsonElement root)
+    internal static bool Decodes(JsonElement root)
     {
         try
         {
@@ -653,6 +661,10 @@ public static class ArgScreening
     internal static LooseRead ReadLoosely(
         string text, int depth, Func<string, bool> secretName, Func<string, int, bool> valueChanges)
     {
+        // What looking past the whitespace and comments after the quoted runs may cost, for both passes together. An
+        // ordinary document is read in about one scan per pass; text built so that many runs look past the same long
+        // comments would make that quadratic, and is withheld (Inconclusive) once the budget is spent.
+        var budget = new TriviaBudget(4L * text.Length + 1024);
         // Pass 1: tokenized as the parser tokenizes.
         var i = 0;
         while (i < text.Length)
@@ -689,7 +701,8 @@ public static class ArgScreening
                 end++;
             }
             if (end >= text.Length) return LooseRead.Inconclusive;
-            if (LooseRun(text, i, end, escaped, strict: true, depth, secretName, valueChanges)) return LooseRead.Material;
+            if (LooseRun(text, i, end, escaped, strict: true, depth, secretName, valueChanges, budget))
+                return budget.Spent ? LooseRead.Inconclusive : LooseRead.Material;
             i = end + 1;
         }
 
@@ -708,8 +721,8 @@ public static class ArgScreening
             }
             if (c == '"' && backslashes % 2 == 0)
             {
-                if (open >= 0 && LooseRun(text, open, k, escapedSinceOpen, strict: false, depth, secretName, valueChanges))
-                    return LooseRead.Material;
+                if (open >= 0 && LooseRun(text, open, k, escapedSinceOpen, strict: false, depth, secretName, valueChanges, budget))
+                    return budget.Spent ? LooseRead.Inconclusive : LooseRead.Material;
                 open = k;
                 escapedSinceOpen = false;
             }
@@ -719,10 +732,12 @@ public static class ArgScreening
     }
 
     // The quoted run text[start..end] (both quotes included) read as a JSON string and checked as a name (followed by a
-    // colon) or a value. One that does not decode is material when `strict`, and passed over otherwise.
+    // colon, past any whitespace and // or /* */ comments, as the parser reads "name" /* c */ : value) or a value. One
+    // that does not decode is material when `strict`, and passed over otherwise. A block comment left open after the run
+    // (what follows cannot be told) is material when `strict`; so is a read past its budget, always.
     private static bool LooseRun(
         string text, int start, int end, bool escaped, bool strict, int depth,
-        Func<string, bool> secretName, Func<string, int, bool> valueChanges)
+        Func<string, bool> secretName, Func<string, int, bool> valueChanges, TriviaBudget budget)
     {
         string? decoded;
         try
@@ -734,13 +749,70 @@ public static class ArgScreening
             decoded = null;
         }
         if (decoded is null) return strict;
-        var k = end + 1;
-        while (k < text.Length && char.IsWhiteSpace(text[k])) k++;
+        var k = SkipTrivia(text, end + 1, budget);
+        if (k == TriviaSpent) return true;
+        if (k == TriviaLeftOpen)
+        {
+            if (strict) return true;
+            k = text.Length;
+        }
         if (k < text.Length && text[k] == ':')
             return secretName(decoded) || SecretRedaction.SensitiveName(decoded)
                    || SecretRedaction.AuthContainerOf(decoded) != SecretRedaction.AuthContainer.None
                    || SensitiveValue(decoded);
         return (escaped || JsonShaped(decoded)) && valueChanges(decoded, depth + 1);
+    }
+
+    private const int TriviaLeftOpen = -1;
+    private const int TriviaSpent = -2;
+
+    // What the tolerant read may still spend on looking past whitespace and comments (ReadLoosely).
+    private sealed class TriviaBudget(long remaining)
+    {
+        public bool Spent { get; private set; }
+
+        public bool Take(long cost)
+        {
+            remaining -= cost;
+            if (remaining < 0) Spent = true;
+            return !Spent;
+        }
+    }
+
+    // The index of the first character at or after `k` that is neither whitespace nor inside a // line or /* */ block
+    // comment, as the parser skips them (text.Length at the end). TriviaLeftOpen: a block comment is never closed.
+    // TriviaSpent: the budget ran out. Never throws.
+    private static int SkipTrivia(string text, int k, TriviaBudget budget)
+    {
+        var from = k;
+        while (k < text.Length)
+        {
+            var c = text[k];
+            if (char.IsWhiteSpace(c))
+            {
+                k++;
+                continue;
+            }
+            if (c != '/' || k + 1 >= text.Length) break;
+            if (text[k + 1] == '/')
+            {
+                var eol = text.AsSpan(k + 2).IndexOfAny('\n', '\r');
+                var next = eol < 0 ? text.Length : k + 3 + eol;
+                if (!budget.Take(next - k)) return TriviaSpent;
+                k = next;
+                continue;
+            }
+            if (text[k + 1] == '*')
+            {
+                var close = text.AsSpan(k + 2).IndexOf("*/".AsSpan(), StringComparison.Ordinal);
+                if (!budget.Take(close < 0 ? text.Length - k : close + 4)) return TriviaSpent;
+                if (close < 0) return TriviaLeftOpen;
+                k += close + 4;
+                continue;
+            }
+            break;
+        }
+        return budget.Take(k - from + 1) ? k : TriviaSpent;
     }
 
     // The keys of a workflow node's config_overrides that name a stored row by NAME (NodeReferences): their value is a
@@ -827,7 +899,7 @@ public static class ArgScreening
         }
         if (container.ValueKind != JsonValueKind.Object) return false;
         foreach (var m in container.EnumerateObject())
-            if (CarriesText(m.Value) && SecretRedaction.AuthContainerMemberIsMaterial(kind, m.Name)) return true;
+            if (CarriesText(m.Value) && SecretRedaction.AuthContainerMemberIsMaterial(kind, m.Name, m.Value)) return true;
         return false;
 
         static bool CarriesText(JsonElement v) =>
@@ -1305,6 +1377,38 @@ public static class SecretRedaction
         AuthContainer.Headers => SensitiveName(member) || CredentialRequestHeaderName(member),
         _ => false,
     };
+
+    /// <summary>
+    /// <see cref="AuthContainerMemberIsMaterial(AuthContainer, string)"/> with the member's value: an
+    /// <c>auth_config</c>'s <c>prefix</c> (token auth sends it before the credential, as one header value) is
+    /// configuration only while it is null, blank or a single scheme word ("Token", "Bearer"); anything else in it is
+    /// sent as part of the credential, and is material.
+    /// </summary>
+    public static bool AuthContainerMemberIsMaterial(AuthContainer container, string member, JsonElement value) =>
+        AuthContainerMemberIsMaterial(container, member)
+        || container == AuthContainer.AuthConfig && AuthConfigPrefixIsMaterial(member, value);
+
+    // One scheme word, whitespace around it: what an auth_config's prefix may hold besides nothing.
+    private static readonly Regex SchemeWord = new(@"^\s*[A-Za-z][A-Za-z0-9-]{0,31}\s*\z", RegexOptions.CultureInvariant, Limit);
+
+    /// <summary>True when <paramref name="member"/> is an auth_config's <c>prefix</c> holding more than nothing or one scheme word.</summary>
+    public static bool AuthConfigPrefixIsMaterial(string member, JsonElement value)
+    {
+        if (Normalize(member) != "prefix") return false;
+        if (value.ValueKind is JsonValueKind.Null or JsonValueKind.Undefined) return false;
+        if (value.ValueKind != JsonValueKind.String) return true;
+        string text;
+        try { text = value.GetString()!; }
+        catch (InvalidOperationException) { return true; }
+        try
+        {
+            return !(string.IsNullOrWhiteSpace(text) || SchemeWord.IsMatch(text));
+        }
+        catch (RegexMatchTimeoutException)
+        {
+            return true;
+        }
+    }
 
     // Header names that carry credentials: Authorization itself, and any name that says it holds a key, token, secret,
     // session, cookie, password, signature or credential (X-API-Key, PRIVATE-TOKEN, X-Vault-Token, …).

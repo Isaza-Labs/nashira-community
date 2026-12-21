@@ -97,7 +97,8 @@ public sealed class DeviceConnectHandler : IToolHandler
         {
             _logger.LogWarning("device.environment.refused device={Device} environment={Environment}",
                 device.DeviceName, _execScope.Environment);
-            return Err(refusal);
+            // Coded and final (ToolFailure): only the device's settings change the answer, so it is not corrected.
+            return Coded(refusal, Worker.Handlers.SshSnippetHandler.EnvironmentDeniedCode);
         }
 
         if (device.CredentialId is null)
@@ -150,7 +151,8 @@ public sealed class DeviceConnectHandler : IToolHandler
         catch (Exception ex)
         {
             _logger.LogError(ex, "ssh.credential.decrypt_failed credential={Cred}", credential.Name);
-            return Err("failed to decrypt the device credential");
+            // Coded and final (ToolFailure): a key-ring problem no other arguments fix; nothing connected.
+            return Coded("failed to decrypt the device credential", Worker.Handlers.SshSnippetHandler.DecryptFailedCode);
         }
 
         var request = new SshRunRequest
@@ -275,4 +277,7 @@ public sealed class DeviceConnectHandler : IToolHandler
             ? v.GetBoolean() : def;
 
     private static JsonElement Err(string message) => JsonSerializer.SerializeToElement(new { error = message });
+
+    private static JsonElement Coded(string message, string code) =>
+        JsonSerializer.SerializeToElement(new { error = message, error_code = code });
 }

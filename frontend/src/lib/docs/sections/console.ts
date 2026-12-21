@@ -312,7 +312,7 @@ export const consoleScreens: DocSection[] = [
 				kind: 'values',
 				title: 'The settings (default)',
 				rows: [
-					{ value: 'Ssh:AllowDestructiveCommands', desc: '`false`. When off, commands that erase or reload a device are refused before they reach it, whatever the workflow says. A command that holds a control character other than a tab or a line break, or a destructive command after a line break, `;`, `&&`, `||` or Cisco\'s `do`, counts as destructive. Fleet module.' },
+					{ value: 'Ssh:AllowDestructiveCommands', desc: '`false`. When off, commands that erase or reload a device are refused before they reach it, whatever the workflow says. A command that holds a control character other than a tab or a line break, or a destructive command after a line break, `;`, `&`, `&&`, `||`, `$(`, a backtick, Cisco\'s `do`, `run` or `sudo`, counts as destructive; so does one a shell would join or unquote into one (`rel\\<newline>oad`, `de\'le\'te`), and an IOS abbreviation of a destructive verb (`wr er`, `del`, `relo`). Fleet module.' },
 					{ value: 'Python:PackageProvisioningEnabled', desc: '`true`. Whether approved pip packages are installed, and whether Python environments are built; turning it off leaves them pending rather than failing them. Automation module.' },
 					{ value: 'Python:PipInstallTimeoutSeconds', desc: '`300`. How long one install may take; values below 30 count as 30. Automation module.' },
 					{ value: 'Git:MaxFileBytes', desc: '`5242880` (5 MB). Files above this are not read into memory by the git browser. Git module.' }

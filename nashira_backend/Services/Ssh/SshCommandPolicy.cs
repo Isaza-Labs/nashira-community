@@ -33,6 +33,16 @@ public sealed class SshCommandPolicy : ISshCommandPolicy
         R(@"^\s*(erase|delete|format)\b"),
         R(@"clear\s+config"),
         R(@"factory[\s-]?reset|\bzeroize\b"),
+        // Cisco IOS takes any unambiguous abbreviation of a keyword: "wr er" is write erase, "del" delete, "era" erase,
+        // "form" format, "relo" reload. Only these destructive verbs are matched by their prefixes, so "show …" and the
+        // other read verbs keep their intent. An abbreviation is a command only in command position: at the start of a
+        // segment (each line and each inline-separated command, with do/run/sudo already read past). Elsewhere it is an
+        // argument (a file name, "dir flash:relo.txt") or a pipe filter's pattern ("show logging | include RELO"): what
+        // follows an IOS "|" is a filter, not a command, and a POSIX shell expands no abbreviation (its "relo" is not
+        // reload). The full words stay matched anywhere, as above.
+        R(@"^\s*wr(?:i(?:te?)?)?\s+er(?:a(?:se?)?)?\b"),
+        R(@"^\s*(?:del(?:e(?:te?)?)?|era(?:se?)?|form(?:at?)?)\b"),
+        R(@"^\s*relo(?:ad?)?\b"),
     ];
 
     private static readonly Regex[] MutationPatterns =
@@ -70,11 +80,21 @@ public sealed class SshCommandPolicy : ISshCommandPolicy
     // forms and escapes), so no one reading of quotes is safe for every target. A separator inside a quoted pattern
     // splits too, which can only make a command more severe: `show logging | include "a; b"` counts as a mutation, and
     // `show logging | include "x; reload"` as destructive (refused unless destructive commands are allowed).
-    private static readonly Regex InlineSeparators = new(@";|&&|\|\|", RegexOptions.Compiled | RegexOptions.CultureInvariant);
+    // A single "&" (a POSIX shell runs what precedes it in the background and goes on with what follows) is one too,
+    // as is the start of a command substitution ("$(" and a backtick): the command inside it runs, whatever the
+    // command around it is, so it is classified as a command of its own.
+    private static readonly Regex InlineSeparators = new(@";|&+|\|\||\$\(|`", RegexOptions.Compiled | RegexOptions.CultureInvariant);
 
-    // Cisco's "do" runs an exec command from configuration mode: "do delete flash:vlan.dat" deletes, so the prefix
-    // (repeated or not) is read past before the command after it is classified.
-    private static readonly Regex DoPrefix = R(@"^\s*(?:do\s+)+");
+    // Prefixes that run the command after them: Cisco's "do" (an exec command from configuration mode: "do delete
+    // flash:vlan.dat" deletes), Junos' "run", and "sudo". Read past (repeated, mixed or not) before the command after
+    // them is classified.
+    private static readonly Regex DoPrefix = R(@"^\s*(?:(?:do|run|sudo)\s+)+");
+
+    // A POSIX shell joins a line that ends in a backslash with the next one ("rel\<newline>oad" runs reload), and
+    // removes quotes and backslash escapes from a word ("re'lo'ad", "re\load"). Those readings are classified too.
+    private static readonly Regex LineContinuation = new(
+        "\\\\(?:\r\n|[\r\n\v\f\u0085\u2028\u2029])", RegexOptions.Compiled | RegexOptions.CultureInvariant);
+    private static readonly Regex ShellQuoting = new("[\\\\'\"]", RegexOptions.Compiled | RegexOptions.CultureInvariant);
 
     public string Classify(string command)
     {
@@ -84,6 +104,22 @@ public sealed class SshCommandPolicy : ISshCommandPolicy
         // the device runs is then not the text that was classified ("show version^Udelete /force flash:vlan.dat" runs
         // the delete). C0, DEL and C1 alike: refused as destructive, whatever the rest of the text says.
         if (HasControlCharacter(c)) return Destructive;
+        // The text as written, and as a POSIX shell reads it (continuation lines joined, then quotes and escapes
+        // removed): the most severe reading decides, so a spelling only a shell undoes cannot lower the intent.
+        var joined = LineContinuation.Replace(c, string.Empty);
+        var worst = ClassifyText(c);
+        foreach (var reading in new[] { joined, ShellQuoting.Replace(joined, string.Empty) })
+        {
+            if (worst == Destructive) break;
+            if (string.Equals(reading, c, StringComparison.Ordinal)) continue;
+            var intent = ClassifyText(reading);
+            if (intent == Destructive || intent == Mutation && worst == Read) worst = intent;
+        }
+        return worst;
+    }
+
+    private static string ClassifyText(string c)
+    {
         var segments = c.Split(LineBreaks).SelectMany(l => InlineSeparators.Split(l)).Select(StripDo).ToList();
         if (segments.Any(l => ClassifyLine(l) == Destructive)) return Destructive;
         // Blank lines (a trailing newline) add nothing; a command that is nothing but line breaks is still unknown.

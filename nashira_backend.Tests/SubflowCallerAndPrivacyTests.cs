@@ -70,6 +70,28 @@ public class SubflowCallerAndPrivacyTests
         Assert.Equal(Denied, child.ErrorCode);
     }
 
+    // A parent acting for others (it reached content another user wrote) hands that on to the child's scope: the
+    // child's caller acts for others too, and so does a self-API request authenticated with the session token the
+    // child lends. A parent that does not is the control.
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task A_child_run_and_its_self_api_token_keep_acting_for_others(bool parentActsForOthers)
+    {
+        using var h = new Harness();
+        var parent = await h.SeedProbeChainAsync();
+
+        var result = await h.RunAsync(parent, role: "admin", actsForOthers: parentActsForOthers);
+
+        Assert.Equal("completed", result.Status);
+        // The child's probe step, wherever the subflow's output nests it.
+        using var probe = JsonDocument.Parse(Step(result, "sub").Output!);
+        var seen = FindProbe(probe.RootElement) ?? throw new Xunit.Sdk.XunitException("no probe output: " + Step(result, "sub").Output);
+        Assert.Equal(parentActsForOthers, seen.GetProperty("acts_for_others").GetBoolean());
+        Assert.Equal(parentActsForOthers, seen.GetProperty("loopback_acts_for_others").GetBoolean());
+        Assert.Equal(!parentActsForOthers, seen.GetProperty("loopback_owner_identity").GetBoolean());
+    }
+
     // ─── redact_output on the subflow node ────────────────────────────────────
 
     [Fact]
@@ -139,6 +161,23 @@ public class SubflowCallerAndPrivacyTests
 
     // ─── plumbing ─────────────────────────────────────────────────────────────
 
+    private static JsonElement? FindProbe(JsonElement e)
+    {
+        if (e.ValueKind == JsonValueKind.Object)
+        {
+            if (e.TryGetProperty("probe", out var p) && p.ValueKind == JsonValueKind.Object && p.TryGetProperty("acts_for_others", out _))
+                return p;
+            foreach (var m in e.EnumerateObject())
+                if (FindProbe(m.Value) is { } found) return found;
+        }
+        else if (e.ValueKind == JsonValueKind.Array)
+        {
+            foreach (var item in e.EnumerateArray())
+                if (FindProbe(item) is { } found) return found;
+        }
+        return null;
+    }
+
     private static NodeExecution Step(WorkflowRunResult result, string nodeId) =>
         result.Steps.Single(s => s.NodeId == nodeId);
 
@@ -171,6 +210,8 @@ public class SubflowCallerAndPrivacyTests
             { SnippetId = Guid.NewGuid(), Name = "plain", Slug = "plain", Type = "plain", IsActive = true };
         private readonly Snippet _fail = new()
             { SnippetId = Guid.NewGuid(), Name = "fail", Slug = "fail", Type = "fail", IsActive = true };
+        private readonly Snippet _probe = new()
+            { SnippetId = Guid.NewGuid(), Name = "probe", Slug = "probe", Type = "probe", IsActive = true };
 
         public Harness()
         {
@@ -217,7 +258,7 @@ public class SubflowCallerAndPrivacyTests
             var db = scope.ServiceProvider.GetRequiredService<AppDbContext>();
             if (!_baseSeeded)
             {
-                db.Snippets.AddRange(_useSecret, _plain, _fail);
+                db.Snippets.AddRange(_useSecret, _plain, _fail, _probe);
                 db.Secrets.Add(new Secret
                     { SecretId = Guid.NewGuid(), Name = "example-secret", EncryptedValue = Encoding.UTF8.GetBytes(StoredValue) });
                 _baseSeeded = true;
@@ -253,6 +294,18 @@ public class SubflowCallerAndPrivacyTests
             return parent;
         }
 
+        public async Task<Guid> SeedProbeChainAsync()
+        {
+            var parent = Guid.NewGuid();
+            var child = Guid.NewGuid();
+            await SeedAsync(db =>
+            {
+                db.Workflows.Add(Workflow(child, "child", [Start(), TaskNode("probe", _probe.SnippetId)], ["start", "probe"]));
+                db.Workflows.Add(Workflow(parent, "parent", [Start(), Sub(child, "")], ["start", "sub"]));
+            });
+            return parent;
+        }
+
         public async Task<Guid> SeedFailingChainAsync(string subflowOverrides)
         {
             var parent = Guid.NewGuid();
@@ -267,12 +320,14 @@ public class SubflowCallerAndPrivacyTests
 
         // Runs the parent on a scope of its own with the given caller bound, the way a
         // background worker would: no HTTP context, only the scope's mutable user.
-        public async Task<WorkflowRunResult> RunAsync(Guid workflowId, string? role)
+        public async Task<WorkflowRunResult> RunAsync(Guid workflowId, string? role, bool actsForOthers = false)
         {
             using var scope = _root.CreateScope();
             var sp = scope.ServiceProvider;
             if (role is not null)
                 sp.GetRequiredService<MutableCurrentUser>().Bind(Guid.NewGuid(), "test", [role]);
+            // What RunAuthority does once a triggered run reaches content another user wrote.
+            if (actsForOthers) sp.GetRequiredService<MutableCurrentUser>().MarkActingForOthers();
             var db = sp.GetRequiredService<AppDbContext>();
             var wf = await db.Workflows.FirstAsync(w => w.WorkflowId == workflowId);
             var (_, result) = await sp.GetRequiredService<WorkflowRunService>().RunDetailedAsync(wf, null, [], default);
@@ -290,11 +345,12 @@ public class SubflowCallerAndPrivacyTests
 
     private sealed class Registry : ISnippetHandlerRegistry
     {
-        public IReadOnlyCollection<string> KnownTypes => ["use_secret", "plain", "fail"];
+        public IReadOnlyCollection<string> KnownTypes => ["use_secret", "plain", "fail", "probe"];
 
         public ISnippetHandler? Resolve(string type, IServiceProvider scope) => type switch
         {
             "use_secret" => new UseSecretHandler(scope.GetRequiredService<ISecretResolver>()),
+            "probe" => new ProbeHandler(scope.GetRequiredService<ICurrentUser>(), scope.GetRequiredService<ISecretResolver>()),
             "plain" => new PlainHandler(),
             "fail" => new FailHandler(),
             _ => null,
@@ -310,6 +366,40 @@ public class SubflowCallerAndPrivacyTests
         {
             var value = await secrets.SubstituteAsync("${secret:secret:example-secret:value}", ct);
             return SnippetResult.Ok(new { value }, StepChange.Unchanged);
+        }
+    }
+
+    // Reports what the step's scope says about its caller, and about the caller a self-API request authenticated with
+    // the session token this scope lends would get (validated as the API's bearer authentication validates it). Only
+    // booleans leave the step, never the token.
+    private sealed class ProbeHandler(ICurrentUser user, ISecretResolver secrets) : ISnippetHandler
+    {
+        public string Type => "probe";
+
+        public async Task<SnippetResult> ExecuteAsync(SnippetRequest request, CancellationToken ct)
+        {
+            var token = await secrets.SubstituteAsync(SecretResolver.SessionJwtRef, allowSessionRefs: true, ct);
+            var validated = await new Microsoft.IdentityModel.JsonWebTokens.JsonWebTokenHandler { MapInboundClaims = true }.ValidateTokenAsync(
+                token, new Microsoft.IdentityModel.Tokens.TokenValidationParameters
+                {
+                    ValidIssuer = "nashira", ValidAudience = "nashira",
+                    IssuerSigningKey = new Microsoft.IdentityModel.Tokens.SymmetricSecurityKey(
+                        Encoding.UTF8.GetBytes("test-signing-key-that-is-long-enough-for-hmac-256")),
+                });
+            if (!validated.IsValid) return SnippetResult.Fail("the session token did not validate", "probe_failed");
+            var loopback = new CurrentUser(new HttpContextAccessor
+            {
+                HttpContext = new DefaultHttpContext { User = new System.Security.Claims.ClaimsPrincipal(validated.ClaimsIdentity) },
+            });
+            return SnippetResult.Ok(new
+            {
+                probe = new
+                {
+                    acts_for_others = user.ActsForOthers,
+                    loopback_acts_for_others = loopback.ActsForOthers,
+                    loopback_owner_identity = nashira_backend.Services.Ai.Enforcement.ConnectionAccess.OwnerIdentity(loopback) is not null,
+                },
+            }, StepChange.Unchanged);
         }
     }
 

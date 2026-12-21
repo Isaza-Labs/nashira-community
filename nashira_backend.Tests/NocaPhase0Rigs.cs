@@ -53,6 +53,17 @@ internal static class NocaPhase0
     public const string KeyAuthPrivateKey =
         "-----BEGIN OPENSSH PRIVATE KEY-----\n" + KeyAuthPrivateKeySentinel + "\n-----END OPENSSH PRIVATE KEY-----";
 
+    /// <summary>
+    /// The request's query as sent, split into its parameters in order, each name and value percent-decoded (a "+" is
+    /// a plus sign, as a URI component reads it): two parameters where one was sent are told apart.
+    /// </summary>
+    public static List<KeyValuePair<string, string>> QueryPairs(Uri uri) =>
+        uri.Query.TrimStart('?') is { Length: > 0 } query
+            ? query.Split('&').Select(p => p.IndexOf('=') is var eq and >= 0
+                ? KeyValuePair.Create(Uri.UnescapeDataString(p[..eq]), Uri.UnescapeDataString(p[(eq + 1)..]))
+                : KeyValuePair.Create(Uri.UnescapeDataString(p), string.Empty)).ToList()
+            : [];
+
     public static void AssertNoCanary(string? text, string where) =>
         Assert.False((text ?? string.Empty).Contains(Canary, StringComparison.Ordinal), $"the canary leaked into {where}: {text}");
 

@@ -315,6 +315,11 @@ public sealed class IntegrationAuthApplier : IIntegrationAuthApplier
                         integration.Name, credentialId);
 
                 auth = IntegrationCredentialAuth.Merge(auth, credential, _protector);
+                // The linked credential's material was decrypted from the credential store for this request (its
+                // password, token or API key, or the client secret an OAuth grant is made with): stored material, which
+                // taints the execution as a resolved secret reference does, so a step that sends it has its output
+                // withheld like any other step that used a stored secret.
+                SecretResolutionScope.MarkResolved();
             }
         }
 

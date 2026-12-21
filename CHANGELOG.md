@@ -53,14 +53,25 @@ closed. **Read the compatibility notes before upgrading.**
   self-correction. So are a command the SSH command policy blocks (`policy_blocked`) and a
   session whose output was withheld because it still held its credential after masking
   (`output_withheld`, the commands already ran): `device_connect` now reports both as
-  `error_code`. The SSH command policy also reads a command the way a device's line editor or
+  `error_code`, and so are a device credential that could not be decrypted (`decrypt_failed`)
+  and a device the run's environment may not reach (`environment_denied`), both decided before
+  anything connects. The SSH command policy also reads a command the way a device's line editor or
   shell does: a control character other than a tab or a line break (`^H`, `^U`, `^Z`, ESC,
   DEL, a C1 control) makes the whole command destructive; `;`, `&&` and `||` separate commands
   like a line break does (`show version; delete /force flash:vlan.dat` is destructive); and
   Cisco's `do` prefix is read past (`do delete flash:vlan.dat` is destructive, `do show …` is
-  still a read). *Compatibility:* the split does not read quotes, on purpose (device CLIs and
-  shells quote differently): a read command with `;`, `&&` or `||` inside a quoted search
-  pattern is classified by each part, so `show logging | include "a; b"` counts as a mutation
+  still a read), as are `run` and `sudo`. A single `&`, `$(` and a backtick separate commands
+  too (the command inside a substitution is classified on its own); the command is also
+  classified as a POSIX shell reads it, with `\`-newline continuations joined and quotes and
+  backslash escapes removed (`rel\<newline>oad`, `de'le'te`), the most severe reading deciding;
+  and the IOS abbreviations of the destructive verbs count (`wr er`, `del`, `era`, `form`,
+  `relo`) in command position: at the start of a line or of a separated command, after any
+  `do`, `run` or `sudo`. A file name or a pipe filter's pattern that looks like one
+  (`dir flash:relo.txt`, `show logging | include RELO`) leaves a read a read. Read commands
+  (`show …`, `display …`, `dir`) keep their intent.
+  *Compatibility:* the split does not read quotes, on purpose (device CLIs and shells quote
+  differently): a read command with `;`, `&`, `&&`, `||`, `$(` or a backtick inside a quoted
+  search pattern is classified by each part, so `show logging | include "a; b"` counts as a mutation
   and `show logging | include "x; reload"` is refused as destructive. Write such a search
   pattern without the separator.
 - **Ansible steps run isolated and verified.** The `ansible-playbook` process gets an explicit
@@ -223,7 +234,12 @@ closed. **Read the compatibility notes before upgrading.**
   `${secret:…}` references (one scheme word before them, as `Token ${secret:…}`, is kept; a
   word after a reference or between two is refused), with no credential-shaped string anywhere,
   written as plain JSON (no comments or trailing commas: the executor parses the stored string
-  with the parser's defaults, and one it could not read would run as anonymous); a `base_url`
+  with the parser's defaults, and one it could not read would run as anonymous). Its `prefix`
+  (token auth sends it before the credential) may hold nothing or one scheme word (`Token`,
+  `Bearer`); anything else is refused, and redacted wherever the conversation records show an
+  `auth_config`. A material slot and an ordinary member meet the same depth bound. An empty or
+  whitespace-only `auth_config` is refused rather than stored: omit it (or send null) to keep
+  the stored one, which `update_spec` used to overwrite with the blank string; a `base_url`
   may not carry user information or a key in its query except as a `${secret:…}` reference.
   *Compatibility:* store the secret first and reference it; a literal credential in a spec now
   has to be entered by an Admin.
@@ -255,7 +271,10 @@ closed. **Read the compatibility notes before upgrading.**
   in it) is read again tolerantly for the same things, so an escaped secret name or an
   `auth_config` further on still withholds it whole, whichever way a stray quote pairs the
   quoted runs; comments are skipped as the parser skips them. A read that cannot finish (a
-  quoted run or a `/* */` comment left open) withholds it whole too. A large log or text that
+  quoted run or a `/* */` comment left open) withholds it whole too. A `//` or `/* */` comment
+  between a name and its colon (`"password" /* c */ : …`) is read past as the parser reads
+  it, so the name is still found; a read whose look past comments grows past a linear budget
+  withholds the string whole. A large log or text that
   quotes nothing secret is still shown. The two credential patterns that read the most text (a
   `key=value` secret, a long token run) are compiled, so redacting a megabyte of ordinary text
   stays well inside their time limit instead of falling back to withholding it.
@@ -268,6 +287,38 @@ closed. **Read the compatibility notes before upgrading.**
   calls exceed 128,000), and the tool record replayed to later turns keeps 120.
   Every tool call is replayed to the model with its arguments redacted this way, whatever the
   tool, and the result a conversation keeps for later turns is screened before it is cut.
+- **A run acting for others stays so in subflows and self-API calls.** A triggered run that
+  reached content another user wrote (it no longer uses the trigger creator's owner-only
+  connections or personal grants) hands that on to every subflow it calls, and the session
+  token it lends to a self-API call (`${secret:session:current:jwt}`) carries an
+  `acts_for_others` claim, so the API request authenticated with it is restricted the same way.
+  Such a run never lends the request's own bearer either; it mints one that says so.
+- **A spec base URL with a query.** The operation path now follows the base URL's path and its
+  query is kept as a query: `https://api.example.test/v1?api_key=…` with `/status` sends
+  `/v1/status?api_key=…` (it used to send `/v1?api_key=…/status`). The operation path's own
+  query and the call's query parameters are added after it; a base URL's fragment is dropped.
+  A `${secret:…}` reference in the base URL's query is sent percent-encoded, so a value with
+  `+`, `&`, `=`, `%` or a space arrives as that one parameter's value. A reference that is
+  meant to supply several `key=value` pairs at once is now sent as one encoded value:
+  reference each value on its own. A self-API base URL ending in `/api` loses that segment
+  from its path only, with its query kept (`…/api?x=1` sends `/api/workflows?x=1`, not
+  `/api/api/workflows?x=1`).
+- **A response that cannot be decoded is withheld.** A REST or `integration_action` response
+  body holding an escaped unpaired surrogate (`\ud800`, which the JSON parser accepts but no
+  string can hold) is replaced by a `withheld` note instead of failing the step; the HTTP status
+  and the step's outcome stay as the upstream answered.
+- **`integration_action` masks what it sent.** The credential, OAuth token and resolved
+  `${secret:…}` values a step's request carried are masked out of the response body (whole or
+  cut at the read or text cap) and headers, in every form an upstream echoes them in, as the
+  REST executor masks them. A step whose integration uses a linked credential now counts as a
+  step that used a stored secret, so its output is withheld like any such step's (its error
+  code stays visible).
+- **`${secret:…}` references are matched in any case wherever the resolver reads them.** The
+  resolver's quick checks ignore case as its grammar and the spec validation do, so a
+  `${SECRET:…}` that passes validation is resolved, not sent as written. An `ssh` step's
+  `username`, `password`, `private_key`, `key_passphrase` and `enable_secret` accept the same
+  spellings. An inventory source's `token_secret_ref` keeps its lowercase-only grammar: a
+  mixed-case reference there is refused when it is saved.
 - **Baseline snippet descriptions are refreshed on upgrade.** The REST and Ansible baselines'
   description (and the Ansible baseline's input schema) are replaced on start-up while they are
   still exactly the text an earlier build shipped, which described a `${secret:…}` in a step's

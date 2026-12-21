@@ -105,7 +105,7 @@ public sealed class IntegrationOAuthTokenService : IIntegrationOAuthTokenService
         || ReferencesStoredSecret(auth.ClientSecret);
 
     private static bool ReferencesStoredSecret(string? value) =>
-        value is not null && value.Contains("${secret:", StringComparison.Ordinal);
+        value is not null && value.Contains("${secret:", StringComparison.OrdinalIgnoreCase);
 
     private async Task<(string Token, Provenance Provenance)> GetOrGrantAsync(
         IntegrationEntity integration, IntegrationAuthConfig auth, ICurrentUser caller,

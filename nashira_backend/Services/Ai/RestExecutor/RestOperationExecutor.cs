@@ -248,7 +248,7 @@ public sealed class RestOperationExecutor : IRestOperationExecutor
         var baseUrlSecrets = new List<string>();
         var baseUrl = usedSelfBaseUrl
             ? rawBaseUrl
-            : await SecretResolver.SubstituteRecordingAsync(_secrets, rawBaseUrl, allowSessionRefs: false, baseUrlSecrets, cts.Token);
+            : await SecretResolver.SubstituteUrlRecordingAsync(_secrets, rawBaseUrl, allowSessionRefs: false, baseUrlSecrets, cts.Token);
 
         // Whether this request lands on Nashira itself. Two ways to get there: the
         // fallback above, or an admin who typed our own address into the spec — both
@@ -470,9 +470,7 @@ public sealed class RestOperationExecutor : IRestOperationExecutor
                     operationId, (int)resp.StatusCode, msg.Headers.Authorization!.Scheme);
             }
 
-            var responseBody = truncated
-                ? JsonSerializer.SerializeToElement(new { raw = (kept ?? string.Empty) + TruncatedMarker })
-                : TryParseJson(raw);
+            var responseBody = truncated ? CutBody(kept) : TryParseJson(raw);
             return new RestExecutionResult
             {
                 Method = op.Method,
@@ -734,12 +732,16 @@ public sealed class RestOperationExecutor : IRestOperationExecutor
     // unlike flow-weaver's, which lean on a relative `servers: - url: /api`. Anyone
     // reading "base URL of the API" naturally writes https://host/api, and the result
     // would be https://host/api/api/workflows and a 404 that names nothing useful.
+    // Only the path is normalized: a query (or fragment) is set aside and put back unchanged, so "https://host/api?x=1"
+    // is "https://host?x=1" (CombineUrl then puts the operation path ahead of that query).
     internal static string StripTrailingApiSegment(string url)
     {
-        var value = url.TrimEnd('/');
-        return value.EndsWith("/api", StringComparison.OrdinalIgnoreCase)
+        var split = url.IndexOfAny(['?', '#']);
+        var (path, rest) = split >= 0 ? (url[..split], url[split..]) : (url, string.Empty);
+        var value = path.TrimEnd('/');
+        return (value.EndsWith("/api", StringComparison.OrdinalIgnoreCase)
             ? value[..^4].TrimEnd('/')
-            : value;
+            : value) + rest;
     }
 
     // Scheme + host + port. Path is deliberately not compared: a proxy-prefixed self URL
@@ -771,12 +773,27 @@ public sealed class RestOperationExecutor : IRestOperationExecutor
         && string.Equals(ua.IdnHost.TrimEnd('.'), ub.IdnHost.TrimEnd('.'), StringComparison.OrdinalIgnoreCase)
         && ua.Port == ub.Port;
 
-    private static string CombineUrl(string baseUrl, string path, List<KeyValuePair<string, string>> query)
+    // The base URL's path, then the operation's path; then the base URL's own query (a key an administrator put there),
+    // the operation path's query, and the call's query parameters, in that order, joined by "&". A base URL with a
+    // query keeps it on the request instead of having the operation path appended inside it
+    // ("/v1?api_key=…" + "/status" is "/v1/status?api_key=…", not "/v1?api_key=…/status"). A base URL's fragment is
+    // never sent, and no path is put after it.
+    internal static string CombineUrl(string baseUrl, string path, List<KeyValuePair<string, string>> query)
     {
-        var joined = baseUrl.TrimEnd('/') + (path.StartsWith('/') ? path : "/" + path);
-        if (query.Count == 0) return joined;
-        var qs = string.Join("&", query.Select(kv => $"{Uri.EscapeDataString(kv.Key)}={Uri.EscapeDataString(kv.Value)}"));
-        return joined.Contains('?', StringComparison.Ordinal) ? joined + "&" + qs : joined + "?" + qs;
+        var (basePath, baseQuery) = SplitQuery(StripFragment(baseUrl));
+        var (opPath, opQuery) = SplitQuery(path);
+        var joined = basePath.TrimEnd('/') + (opPath.StartsWith('/') ? opPath : "/" + opPath);
+        var parts = new List<string>(3);
+        if (baseQuery.Trim('&').Length > 0) parts.Add(baseQuery.Trim('&'));
+        if (opQuery.Trim('&').Length > 0) parts.Add(opQuery.Trim('&'));
+        if (query.Count > 0)
+            parts.Add(string.Join("&", query.Select(kv => $"{Uri.EscapeDataString(kv.Key)}={Uri.EscapeDataString(kv.Value)}")));
+        return parts.Count == 0 ? joined : joined + "?" + string.Join("&", parts);
+
+        static string StripFragment(string url) => url.IndexOf('#') is var hash and >= 0 ? url[..hash] : url;
+
+        static (string Path, string Query) SplitQuery(string url) =>
+            url.IndexOf('?') is var q and >= 0 ? (url[..q], url[(q + 1)..]) : (url, string.Empty);
     }
 
     internal const string TruncatedMarker = "…[truncated]";
@@ -849,15 +866,51 @@ public sealed class RestOperationExecutor : IRestOperationExecutor
     /// credential-length material (<see cref="SecretRedactor.EchoedNameMinLength"/>) is not a collision but the
     /// secret echoed: that body is withheld whole rather than renamed or passed on.
     /// </summary>
+    /// <remarks>
+    /// A body holding a name or string that does not decode (an escaped unpaired surrogate such as <c>\ud800</c>, which
+    /// the parser accepts and reading the text then refuses) cannot be masked, so it is withheld whole
+    /// (<see cref="UndecodableBody"/>): checked before the masking reads it, and any decoding failure the masking still
+    /// meets is answered the same way. Never an exception: the response's status and outcome stand as received.
+    /// </remarks>
     internal static JsonElement RedactedBody(JsonElement body, IReadOnlyCollection<string> secrets)
     {
-        if (SecretRedactor.NameEchoesSecret(body, secrets))
-            return JsonSerializer.SerializeToElement(new
-            {
-                withheld = "the response carried the request's credential in a property name; it is not returned",
-            });
-        return SecretRedactor.RedactValues(body, secrets);
+        try
+        {
+            if (!ArgScreening.Decodes(body)) return UndecodableBody();
+            if (SecretRedactor.NameEchoesSecret(body, secrets))
+                return JsonSerializer.SerializeToElement(new
+                {
+                    withheld = "the response carried the request's credential in a property name; it is not returned",
+                });
+            return SecretRedactor.RedactValues(body, secrets);
+        }
+        catch (Exception ex) when (ex is InvalidOperationException or ArgumentException)
+        {
+            return UndecodableBody();
+        }
     }
+
+    /// <summary>
+    /// A cut body as text in the <c>{ raw }</c> wrapper, marked as cut; withheld (<see cref="UndecodableBody"/>) when its
+    /// text cannot be written as JSON (an unpaired surrogate), never an exception.
+    /// </summary>
+    internal static JsonElement CutBody(string? kept)
+    {
+        try
+        {
+            return JsonSerializer.SerializeToElement(new { raw = (kept ?? string.Empty) + TruncatedMarker });
+        }
+        catch (Exception ex) when (ex is InvalidOperationException or ArgumentException)
+        {
+            return UndecodableBody();
+        }
+    }
+
+    internal const string UndecodableWithheld =
+        "the response held text that cannot be decoded (an unpaired surrogate escape); it is not returned";
+
+    internal static JsonElement UndecodableBody() =>
+        JsonSerializer.SerializeToElement(new { withheld = UndecodableWithheld });
 
     private static JsonElement TryParseJson(string raw)
     {

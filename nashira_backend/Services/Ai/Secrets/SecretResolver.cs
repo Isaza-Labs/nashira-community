@@ -26,8 +26,11 @@ public sealed partial class SecretResolver : ISecretResolver
     // ${secret:<source>:<id|name>:<field>}
     // Square-bracket syntax is not supported: it keeps the grammar to one shape, and
     // every reference the platform stores is written by this codebase.
+    // Case-insensitive here, in every fast-path check below ("${secret:" with OrdinalIgnoreCase) and in the validation
+    // that admits a reference where a secret may stand (ArgScreening.ReferencesOnly): a "${SECRET:…}" the validation
+    // accepts is the marker resolved here, never one sent on unresolved.
     [GeneratedRegex(@"\$\{secret:(?<source>[a-z_]+):(?<idOrName>[^:}]+):(?<field>[^}]+)\}",
-        RegexOptions.IgnoreCase)]
+        RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
     private static partial Regex TokenRegex();
 
     /// <summary>
@@ -43,7 +46,7 @@ public sealed partial class SecretResolver : ISecretResolver
     /// </summary>
     public static IReadOnlyList<SecretReference> References(string? text)
     {
-        if (string.IsNullOrEmpty(text) || !text.Contains("${secret:", StringComparison.Ordinal))
+        if (string.IsNullOrEmpty(text) || !text.Contains("${secret:", StringComparison.OrdinalIgnoreCase))
             return [];
         var found = new List<SecretReference>();
         foreach (Match m in TokenRegex().Matches(text))
@@ -216,7 +219,7 @@ public sealed partial class SecretResolver : ISecretResolver
 
     public async Task<string> SubstituteAsync(string template, bool allowSessionRefs, CancellationToken ct)
     {
-        if (string.IsNullOrEmpty(template) || !template.Contains("${secret:", StringComparison.Ordinal))
+        if (string.IsNullOrEmpty(template) || !template.Contains("${secret:", StringComparison.OrdinalIgnoreCase))
             return template;
 
         // Regex.Replace cannot await, so matches are extracted, resolved in sequence and
@@ -251,13 +254,33 @@ public sealed partial class SecretResolver : ISecretResolver
     /// differently (a rotation in between). The template's literal text (configuration, not a secret) is not
     /// recorded, and neither is a marker left unresolved (left literal).
     /// </summary>
-    public static async Task<string> SubstituteRecordingAsync(
-        ISecretResolver resolver, string template, bool allowSessionRefs, ICollection<string> resolved, CancellationToken ct)
+    public static Task<string> SubstituteRecordingAsync(
+        ISecretResolver resolver, string template, bool allowSessionRefs, ICollection<string> resolved, CancellationToken ct) =>
+        SubstituteRecordingCoreAsync(resolver, template, allowSessionRefs, resolved, escapeInQuery: false, ct);
+
+    /// <summary>
+    /// <see cref="SubstituteRecordingAsync"/> for a URL template: a marker written after the template's first <c>?</c>
+    /// (in its query) has its value percent-encoded as a URI component, so a value with characters the query reserves
+    /// (<c>+</c>, <c>&amp;</c>, <c>=</c>, <c>%</c>, a space) arrives as the one value it is instead of being read as
+    /// other parameters or decoded into something else. A marker before the <c>?</c> (host, path) is substituted as
+    /// written. What is recorded is the value itself; its percent-encoded form is one of the forms masked
+    /// (<see cref="SecretRedactor.EncodedForms"/>).
+    /// </summary>
+    public static Task<string> SubstituteUrlRecordingAsync(
+        ISecretResolver resolver, string template, bool allowSessionRefs, ICollection<string> resolved, CancellationToken ct) =>
+        SubstituteRecordingCoreAsync(resolver, template, allowSessionRefs, resolved, escapeInQuery: true, ct);
+
+    private static async Task<string> SubstituteRecordingCoreAsync(
+        ISecretResolver resolver, string template, bool allowSessionRefs, ICollection<string> resolved, bool escapeInQuery,
+        CancellationToken ct)
     {
-        if (string.IsNullOrEmpty(template) || !template.Contains("${secret:", StringComparison.Ordinal))
+        if (string.IsNullOrEmpty(template) || !template.Contains("${secret:", StringComparison.OrdinalIgnoreCase))
             return template;
         var matches = TokenRegex().Matches(template);
         if (matches.Count == 0) return template;
+        // The query starts at the template's first '?' outside a marker (a marker is resolved to a value, never read
+        // for structure).
+        var queryStart = escapeInQuery ? FirstOutside(template, '?', matches) : -1;
 
         var sb = new StringBuilder(template.Length);
         var cursor = 0;
@@ -266,13 +289,27 @@ public sealed partial class SecretResolver : ISecretResolver
             sb.Append(template, cursor, m.Index - cursor);
             // The marker alone: the resolver substitutes it as it would inside the template (unresolved: left as is).
             var value = await resolver.SubstituteAsync(m.Value, allowSessionRefs, ct);
-            if (!string.IsNullOrEmpty(value) && !string.Equals(value, m.Value, StringComparison.Ordinal))
+            var substituted = !string.IsNullOrEmpty(value) && !string.Equals(value, m.Value, StringComparison.Ordinal);
+            if (substituted)
                 resolved.Add(value);
-            sb.Append(value);
+            // A marker left unresolved stays literal (and is refused downstream as unresolved); only a value is encoded.
+            sb.Append(substituted && queryStart >= 0 && m.Index > queryStart ? Uri.EscapeDataString(value) : value);
             cursor = m.Index + m.Length;
         }
         sb.Append(template, cursor, template.Length - cursor);
         return sb.ToString();
+
+        static int FirstOutside(string text, char c, MatchCollection markers)
+        {
+            for (var i = text.IndexOf(c); i >= 0; i = text.IndexOf(c, i + 1))
+            {
+                var inside = false;
+                foreach (Match marker in markers)
+                    if (i >= marker.Index && i < marker.Index + marker.Length) { inside = true; break; }
+                if (!inside) return i;
+            }
+            return -1;
+        }
     }
 
     // ─── per-source lookups ─────────────────────────────────────────────
@@ -389,7 +426,7 @@ public sealed partial class SecretResolver : ISecretResolver
             JsonValueKind.Number or JsonValueKind.True or JsonValueKind.False => node.GetRawText(),
             _ => null,
         };
-        if (raw is null || !raw.Contains("${secret:", StringComparison.Ordinal)) return raw;
+        if (raw is null || !raw.Contains("${secret:", StringComparison.OrdinalIgnoreCase)) return raw;
 
         // Session markers are never reachable through a stored config: the request that
         // is being authenticated is not necessarily the one whose bearer would be lent.
@@ -420,7 +457,8 @@ public sealed partial class SecretResolver : ISecretResolver
         if (!string.Equals(field, SessionField, StringComparison.OrdinalIgnoreCase)) return null;
 
         var header = _http.HttpContext?.Request.Headers.Authorization.ToString();
-        if (!string.IsNullOrWhiteSpace(header))
+        // A caller acting for others never lends a bearer that may not say so: a fresh token is minted that does.
+        if (!string.IsNullOrWhiteSpace(header) && !_user.ActsForOthers)
         {
             const string prefix = "Bearer ";
             if (!header.StartsWith(prefix, StringComparison.OrdinalIgnoreCase)) return null;
@@ -437,6 +475,8 @@ public sealed partial class SecretResolver : ISecretResolver
         catch (InvalidOperationException) { return null; }
         if (userId == Guid.Empty) return null;
 
-        return _jwt.CreateAccessToken(userId, _user.Username ?? string.Empty, _user.Roles, out _);
+        // A run acting for others (content another user wrote) lends a token that says so: the self-API request it
+        // authenticates then resolves ICurrentUser with ActsForOthers too, and reaches nothing personal to the user.
+        return _jwt.CreateAccessToken(userId, _user.Username ?? string.Empty, _user.Roles, _user.ActsForOthers, out _);
     }
 }

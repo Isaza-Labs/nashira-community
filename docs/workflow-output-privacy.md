@@ -17,7 +17,9 @@ replaced, so a withheld step reports `output_redacted` for those failures.
 Successful resolution of stored material through `ISecretResolver` marks the current
 execution as sensitive, including credential usernames/client IDs stored in clear. So
 does an OAuth access token that was derived from stored secrets or whose provenance is
-unknown. The entire output of a marked step is replaced by `[redacted]` before run
+unknown, and so does an integration's linked credential once it is applied to a request
+(its password, token or API key, or the client secret an OAuth grant is made with, read
+from the credential store). The entire output of a marked step is replaced by `[redacted]` before run
 persistence or downstream template resolution. The same applies to Python's direct
 handler path. Reverse/base64, split strings, numeric encodings, property names, printed
 text and exceptions do not bypass this boundary. Non-secret sibling steps retain their
@@ -52,6 +54,7 @@ reusing it, whether it is obtained now or was already held in memory, requires a
 Admin, and a step that used it has its output withheld like any other step that
 received resolved secret material. Operators and Viewers get `secret_access_denied`,
 which is final and not retried. Integrations whose OAuth settings are literal values
-or come from a linked credential keep their authorization; their token requests no
+or come from a linked credential keep their authorization (a step that used a linked
+credential still has its output withheld); their token requests no
 longer follow redirects, so a token endpoint that redirects fails with `redirect_refused`
 and has to be configured with its final URL.

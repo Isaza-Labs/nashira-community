@@ -309,9 +309,30 @@ internal static class SecretRedactor
         var uri = Uri.EscapeDataString(secret);
         yield return uri;
         yield return LowerHex(uri);
+        // The percent-encoded value as a URI shows it (Uri.ToString(), the request line an upstream echoes): the escapes
+        // whose character changes no meaning there (a space, a non-ASCII letter) shown decoded, the reserved ones kept
+        // ("a b%2Fc%2Bd"). A value resolved into a request's query is sent encoded, so this is how its echo reads.
+        if (ShownInQuery(uri) is { } shown && !string.Equals(shown, uri, StringComparison.Ordinal))
+        {
+            yield return shown;
+            yield return LowerHex(shown);
+        }
         var form1 = System.Net.WebUtility.UrlEncode(secret);
         yield return form1;
         yield return LowerHex(form1);
+    }
+
+    // Null when no URI can hold it (past the length a URI may have): the other forms still stand.
+    private static string? ShownInQuery(string escaped)
+    {
+        try
+        {
+            return new Uri("http://h/?" + escaped).GetComponents(UriComponents.Query, UriFormat.SafeUnescaped);
+        }
+        catch (Exception ex) when (ex is UriFormatException or ArgumentException or InvalidOperationException)
+        {
+            return null;
+        }
     }
 
     // + → +: every \uXXXX escape of a JSON-escaped form with lower-case hex digits. Escapes are read in pairs,

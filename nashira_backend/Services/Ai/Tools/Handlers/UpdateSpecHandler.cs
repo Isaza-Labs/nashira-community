@@ -23,7 +23,7 @@ public sealed class UpdateSpecHandler : IToolHandler
           "content":{"type":"string","description":"Replacement OpenAPI 3.x YAML"},
           "base_url":{"type":"string"},
           "auth_type":{"type":"string","enum":["none","token","bearer","basic","header"]},
-          "auth_config":{"type":"string","description":"JSON auth config; values may hold ${secret:secret:<name>:value} refs"},
+          "auth_config":{"type":"string","description":"JSON auth config object; values may hold ${secret:secret:<name>:value} refs. Omit it (or pass null) to keep the stored one; a blank string is refused"},
           "verify_ssl":{"type":"boolean"}
         },"additionalProperties":false}
         """).RootElement.Clone();

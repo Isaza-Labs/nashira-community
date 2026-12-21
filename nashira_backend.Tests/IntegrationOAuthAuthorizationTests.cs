@@ -139,8 +139,10 @@ public class IntegrationOAuthAuthorizationTests
         Assert.Equal($"Bearer {Token}", warm);
         Assert.Equal(1, h.TokenRequests);
         Assert.Equal(ExpectedCredentials, h.LastTokenRequestCredentials);
-        Assert.False(coldMarked);
-        Assert.False(warmMarked);
+        // Usable by an operator, but the client secret was read from the credential store: the execution is marked,
+        // so a step that used it has its output withheld like any step that used stored material.
+        Assert.True(coldMarked);
+        Assert.True(warmMarked);
     }
 
     // ---- fail closed when the origin of a cached token is not (or no longer) known ------

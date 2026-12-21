@@ -152,7 +152,11 @@ public sealed class IntegrationActionSnippetHandler : ISnippetHandler
             return SnippetResult.Fail($"action '{action.Name}' is disabled on '{integration.Name}'", "disabled");
 
         // Build the URL from the catalogued path.
-        var baseUrl = (await _secrets.SubstituteAsync(integration.BaseUrl ?? string.Empty, ct)).TrimEnd('/');
+        // Each reference resolved once; what it resolved to is recorded on the request below, so a response that echoes
+        // the request line has it masked.
+        var baseUrlSecrets = new List<string>();
+        var baseUrl = (await SecretResolver.SubstituteRecordingAsync(
+            _secrets, integration.BaseUrl ?? string.Empty, allowSessionRefs: false, baseUrlSecrets, ct)).TrimEnd('/');
         if (baseUrl.Length == 0)
             return SnippetResult.Fail($"integration '{integration.Name}' has no base_url", "not_configured");
 
@@ -187,13 +191,16 @@ public sealed class IntegrationActionSnippetHandler : ISnippetHandler
 
         using var message = new HttpRequestMessage(new HttpMethod(action.Method), url);
         message.Headers.TryAddWithoutValidation("Accept", "application/json");
+        foreach (var value in baseUrlSecrets) AppliedAuthMaterial.RecordUrlValue(message, value);
 
         if (input.TryGetProperty("body", out var body)
             && body.ValueKind is JsonValueKind.Object or JsonValueKind.Array)
         {
             // Resolve refs in the body too: a payload may legitimately carry a
             // ${secret:...} for a field the API expects.
-            var text = await _secrets.SubstituteAsync(body.GetRawText(), ct);
+            var bodySecrets = new List<string>();
+            var text = await SecretResolver.SubstituteRecordingAsync(_secrets, body.GetRawText(), allowSessionRefs: false, bodySecrets, ct);
+            AppliedAuthMaterial.RecordAll(message, bodySecrets);
             message.Content = new StringContent(text, Encoding.UTF8, "application/json");
         }
 
@@ -254,7 +261,16 @@ public sealed class IntegrationActionSnippetHandler : ISnippetHandler
             // cut-back (TruncatedText), and the rest is withheld; it is then screened as every result is.
             using var response = await client.SendGuardedAsync(message, HttpCompletionOption.ResponseHeadersRead, cts.Token, ct);
             var (raw, truncated) = await Ai.RestExecutor.RestOperationExecutor.ReadBoundedAsync(response.Content, ResultScreening.MaxResultChars, cts.Token);
-            var kept = truncated && TruncatedText.Textual(response.Content.Headers.ContentType?.MediaType) ? TruncatedText.SafePrefix(raw) : null;
+            // What was attached to authenticate the request (the integration's credential under any header name, an
+            // OAuth token, resolved references in the base URL and body, credential-named static headers), masked out
+            // of the response as the REST executor masks it: on the whole cut text before it is cut back (an ending
+            // that starts one of those values is dropped), and in the body and headers in every form an upstream can
+            // echo it in. A step that used no stored material is not withheld, so this is what keeps it out.
+            var applied = Ai.RestExecutor.RestOperationExecutor.AppliedSecretMaterial(message);
+            var echoForms = SecretRedactor.EchoForms(applied);
+            var kept = truncated && TruncatedText.Textual(response.Content.Headers.ContentType?.MediaType)
+                ? Ai.RestExecutor.RestOperationExecutor.CutBack(SecretRedactor.RedactCut(raw, applied), applied)
+                : null;
             var code = (int)response.StatusCode;
             var ok = code is >= 200 and < 400;
 
@@ -272,10 +288,12 @@ public sealed class IntegrationActionSnippetHandler : ISnippetHandler
                     method = action.Method,
                     status_code = code,
                     success = ok,
-                    body = truncated
-                        ? JsonSerializer.SerializeToElement(new { raw = (kept ?? string.Empty) + Ai.RestExecutor.RestOperationExecutor.TruncatedMarker })
-                        : TryParse(raw),
-                    headers = ResponseHeaders(response),
+                    // A body that does not decode (an escaped unpaired surrogate) is withheld whole by RedactedBody,
+                    // never thrown: the step keeps the HTTP outcome it got.
+                    body = Ai.RestExecutor.RestOperationExecutor.RedactedBody(truncated
+                        ? Ai.RestExecutor.RestOperationExecutor.CutBody(kept)
+                        : TryParse(raw, applied), echoForms),
+                    headers = ResponseHeaders(response, echoForms),
                 }),
                 Error = ok ? string.Empty : $"HTTP {code}",
                 ErrorCode = ok ? null : "http_" + code,
@@ -411,15 +429,15 @@ public sealed class IntegrationActionSnippetHandler : ISnippetHandler
     }
 
     // The contract's portable output carries the response headers beside the body.
-    private static Dictionary<string, string> ResponseHeaders(HttpResponseMessage response)
+    private static Dictionary<string, string> ResponseHeaders(HttpResponseMessage response, IReadOnlyCollection<string> echoForms)
     {
         var headers = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-        foreach (var h in response.Headers) headers[h.Key] = string.Join(", ", h.Value);
-        foreach (var h in response.Content.Headers) headers[h.Key] = string.Join(", ", h.Value);
+        foreach (var h in response.Headers) headers[h.Key] = SecretRedactor.Redact(string.Join(", ", h.Value), echoForms) ?? string.Empty;
+        foreach (var h in response.Content.Headers) headers[h.Key] = SecretRedactor.Redact(string.Join(", ", h.Value), echoForms) ?? string.Empty;
         return headers;
     }
 
-    private static JsonElement TryParse(string raw)
+    private static JsonElement TryParse(string raw, IReadOnlyCollection<string> applied)
     {
         if (string.IsNullOrWhiteSpace(raw)) return JsonSerializer.SerializeToElement(new { });
         try
@@ -432,7 +450,11 @@ public sealed class IntegrationActionSnippetHandler : ISnippetHandler
             // Not JSON (an HTML error page, a plain-text body). Keep it addressable
             // instead of discarding the only diagnostic the upstream gave. Capped through the shared cut-back, never a
             // raw slice: a cut through a secret leaves nothing of it for the screening that follows to miss.
-            var (text, cut) = TruncatedText.Capped(raw, MaxTextChars);
+            // Text past the cap has the request's material masked BEFORE it is capped, and the capped text cut back
+            // again, so the cap cannot leave the start of an echoed credential that no longer matches it whole. (Text
+            // within the cap is masked whole with the rest of the body.)
+            var (text, cut) = TruncatedText.Capped(raw.Length > MaxTextChars ? SecretRedactor.RedactCut(raw, applied) : raw, MaxTextChars);
+            if (cut) text = Ai.RestExecutor.RestOperationExecutor.CutBack(text, applied) ?? string.Empty;
             return JsonSerializer.SerializeToElement(new { text = cut ? text + Ai.RestExecutor.RestOperationExecutor.TruncatedMarker : text });
         }
     }

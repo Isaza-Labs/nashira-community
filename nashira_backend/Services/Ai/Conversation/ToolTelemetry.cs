@@ -181,7 +181,7 @@ public static class ToolTelemetry
                 foreach (var p in el.EnumerateObject())
                 {
                     var material = SecretArgumentNames.Contains(p.Name)
-                                   || Enforcement.SecretRedaction.AuthContainerMemberIsMaterial(container, p.Name)
+                                   || Enforcement.SecretRedaction.AuthContainerMemberIsMaterial(container, p.Name, p.Value)
                                    && p.Value.ValueKind is not (JsonValueKind.Null or JsonValueKind.True or JsonValueKind.False);
                     // A name that is itself credential-shaped is not kept either (numbered, so the object stays valid).
                     var name = p.Name;

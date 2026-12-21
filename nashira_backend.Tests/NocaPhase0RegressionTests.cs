@@ -559,14 +559,13 @@ public class NocaPhase0RegressionTests
         AssertBaseUrlEchoMasked(rig, result);
     }
 
-    // A secret reference in the base URL's query. This fixture tests RESPONSE MASKING ONLY: CombineUrl appends the
-    // operation path after the whole base URL (a joining rule older than this work), so the request goes to the base
-    // URL's own path with the operation path at the end of its query (`/api?key=<value>/echo`), and that is asserted as
-    // it is, separately, rather than taken for a well-formed operation URL.
+    // A secret reference in the base URL's query: the operation path follows the base URL's path and the reference
+    // stays in the query (`/api/echo?key=<value>`) as exactly one parameter whose decoded value is the secret whole
+    // (the URL canary's "+", "&", "=" and "%" included), and every echoed form is masked.
     [Theory]
-    [InlineData("https://203.0.113.20/api?key=${secret:secret:noca-url-canary:value}", false)]
-    [InlineData("https://203.0.113.30/api?key=${secret:secret:noca-canary:value}", true)]
-    public async Task Rest_a_secret_in_the_configured_base_url_query_is_masked_in_the_echo(string baseUrl, bool linked)
+    [InlineData("https://203.0.113.20/api?key=${secret:secret:noca-url-canary:value}", false, UrlCanary)]
+    [InlineData("https://203.0.113.30/api?key=${secret:secret:noca-canary:value}", true, Canary)]
+    public async Task Rest_a_secret_in_the_configured_base_url_query_is_masked_in_the_echo(string baseUrl, bool linked, string value)
     {
         using var rig = BaseUrlRig(baseUrl, linked);
 
@@ -574,10 +573,8 @@ public class NocaPhase0RegressionTests
 
         Assert.True(result.Success, result.Error);
         var sent = rig.Http.LastRequestUri!;
-        Assert.Equal("/api", sent.AbsolutePath);
-        Assert.StartsWith("?key=", sent.Query);
-        Assert.EndsWith("/echo", sent.Query);
-        Assert.Contains(Canary, Uri.UnescapeDataString(sent.Query));
+        Assert.Equal("/api/echo", sent.AbsolutePath);
+        Assert.Equal([KeyValuePair.Create("key", value)], QueryPairs(sent));
         AssertBaseUrlEchoMasked(rig, result);
     }
 
