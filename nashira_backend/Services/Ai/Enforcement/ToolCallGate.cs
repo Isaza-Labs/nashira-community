@@ -421,6 +421,12 @@ public sealed class ToolCallGate : IToolCallGate
         // verdict is recorded by check and category only; a refusal means no approval can be minted.
         var verdict = ArgScreening.Check(canonical, c.Kind == ConnectionKind.Mcp ? entry!.InputSchemaJson : null, decision.Tier!,
             await ConnectionHostAsync(c, ct));
+        // An API operation's parts are screened for secret authoring as every other execute_operation origin is
+        // (ArgScreening.CheckOperationArguments): a secret-named field, or an auth container's material, carrying a value
+        // is refused before an approval can be minted. The executor checks it again, with the write-only fields of the
+        // path a self-call reaches.
+        if (!verdict.Refuse && c.Kind == ConnectionKind.Api && ArgScreening.SecretNamedFieldsCarryValue(canonical))
+            verdict = ArgVerdict.Refused("credential", "secret_field");
         if (verdict.Label is not null)
         {
             try

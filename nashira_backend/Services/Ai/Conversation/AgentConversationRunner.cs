@@ -87,23 +87,16 @@ public sealed class AgentConversationRunner
             .ToList());
 
     /// <summary>
-    /// A tool call as the next round's history replays it to the model. A human_only call (secret authoring) is
-    /// refused by the dispatcher before anything runs and its arguments are secret material by definition, so it is
-    /// replayed with them redacted — as the turn's records and the ToolRunRecord of later turns carry it — rather than
-    /// handed back to the model verbatim. An <c>execute_operation</c> call is replayed redacted the same way: it is
-    /// the model's route to the self-API's secret writes, whose write-only fields (a secret's <c>value</c>, a
-    /// channel's <c>webhook_url</c>, …) the executor refuses and every record redacts. Every other call is replayed
-    /// as made.
+    /// A tool call as the next round's history replays it to the model: always with its arguments redacted, as the
+    /// turn's records and the ToolRunRecord of later turns carry them. Secret-named values (a human_only tool's
+    /// material, an <c>execute_operation</c>'s write-only fields, any secret-named argument of any other tool, a tool
+    /// the model made up included) and credential-shaped values are replaced; everything else is replayed as made.
     /// </summary>
-    internal static ToolCallResult ReplayedCall(ToolCallResult call) =>
-        Permissions.PermissionClassifier.IsHumanOnly(call.Name)
-        || string.Equals(call.Name, "execute_operation", StringComparison.OrdinalIgnoreCase)
-            ? new ToolCallResult
-            {
-                Id = call.Id, Name = call.Name, Arguments = ToolTelemetry.RedactedArguments(call.Arguments),
-                ThoughtSignature = call.ThoughtSignature,
-            }
-            : call;
+    internal static ToolCallResult ReplayedCall(ToolCallResult call) => new()
+    {
+        Id = call.Id, Name = call.Name, Arguments = ToolTelemetry.RedactedArguments(call.Arguments),
+        ThoughtSignature = call.ThoughtSignature,
+    };
 
     public async Task RunAsync(AgentTurnRequest request, IAgentEventSink sink, CancellationToken ct)
     {

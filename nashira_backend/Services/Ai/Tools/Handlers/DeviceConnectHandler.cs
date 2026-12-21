@@ -111,6 +111,8 @@ public sealed class DeviceConnectHandler : IToolHandler
             {
                 error = CredentialScope.OutOfScopeMessage(credential.Name, device.DeviceName),
                 error_kind = CredentialScope.OutOfScopeCode,
+                // Final (ToolFailure): the dispatcher neither corrects nor re-runs it.
+                error_code = CredentialScope.OutOfScopeCode,
             });
         }
         // SSH understands password/key material only — a token/api_key/oauth2
@@ -169,11 +171,13 @@ public sealed class DeviceConnectHandler : IToolHandler
         // failed), so a short password that collides with one must not rename it. And untrusted values only: the
         // status identifiers this backend writes (error_kind, device, …: SshRunOutcome.ControlledFields) are kept, so
         // a password "auth_failed" cannot rewrite the failure's classification.
+        // Inside a command's `parsed` output the names are the device's too, so there they are masked like values; a
+        // result in which a name still holds the material after that is withheld (SecretRedactor.RedactSshEnvelope).
         string[] material = [.. new[] { password, privateKey, keyPassphrase }.OfType<string>()];
         if (!outcome.Ok || outcome.Result is null)
         {
             _logger.LogWarning("ssh.exec.failed device={Device} kind={Kind}", device.DeviceName, outcome.ErrorKind);
-            return SecretRedactor.RedactValues(JsonSerializer.SerializeToElement(new
+            return Masked(JsonSerializer.SerializeToElement(new
             {
                 error = outcome.Error ?? "SSH execution failed",
                 error_kind = outcome.ErrorKind,
@@ -182,7 +186,7 @@ public sealed class DeviceConnectHandler : IToolHandler
                 python_environment = outcome.PythonEnvironment,
                 ssh_env_fallback = outcome.SshEnvFallback,
                 ssh_env_fallback_error = outcome.SshEnvFallbackError,
-            }), material, SshRunOutcome.ControlledFields);
+            }));
         }
 
         var result = outcome.Result;
@@ -198,7 +202,7 @@ public sealed class DeviceConnectHandler : IToolHandler
             parsed = structured ? r.Parsed : null,
         });
 
-        return SecretRedactor.RedactValues(JsonSerializer.SerializeToElement(new
+        return Masked(JsonSerializer.SerializeToElement(new
         {
             device = device.DeviceName,
             host = device.IpAddress,
@@ -211,7 +215,21 @@ public sealed class DeviceConnectHandler : IToolHandler
             python_environment = outcome.PythonEnvironment,
             ssh_env_fallback = outcome.SshEnvFallback,
             ssh_env_fallback_error = outcome.SshEnvFallbackError,
-        }), material, SshRunOutcome.ControlledFields);
+        }));
+
+        JsonElement Masked(JsonElement envelope)
+        {
+            if (material.Length == 0) return envelope;
+            if (SecretRedactor.RedactSshEnvelope(envelope, material, SshRunOutcome.ControlledFields) is { } masked) return masked;
+            _logger.LogWarning("ssh.exec.output_withheld device={Device}", device.DeviceName);
+            return JsonSerializer.SerializeToElement(new
+            {
+                error = Worker.Handlers.SshSnippetHandler.OutputWithheldMessage,
+                error_kind = Worker.Handlers.SshSnippetHandler.OutputWithheldCode,
+                device = device.DeviceName,
+                host = device.IpAddress,
+            });
+        }
     }
 
     // Trust-on-first-use: pin the SSH host key the first time we see it so later

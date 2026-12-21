@@ -153,6 +153,9 @@ public sealed partial class SshSnippetHandler : ISnippetHandler
         // nowhere else.
         string? username = Str(input, "username");
         string? password = null, privateKey = null, keyPassphrase = null, enableSecret = null;
+        // A username that came from a stored credential reference is masked out of the output like the material
+        // (from 4 characters: a shorter one would mask ordinary words); a literal one stays readable.
+        string? referencedUsername = null;
         try
         {
             var references = new List<(string Key, CheckedReference Reference)>();
@@ -164,7 +167,7 @@ public sealed partial class SshSnippetHandler : ISnippetHandler
                 var value = await ResolveCheckedAsync(key, reference, ct);
                 switch (key)
                 {
-                    case "username": username = value; break;
+                    case "username": username = referencedUsername = value; break;
                     case "password": password = value; break;
                     case "private_key": privateKey = value; break;
                     case "key_passphrase": keyPassphrase = value; break;
@@ -251,9 +254,14 @@ public sealed partial class SshSnippetHandler : ISnippetHandler
 
         if (enableSecret is null && Bool(input, "enable", false)) enableSecret = password;
 
-        string[] material = [.. new[] { password, privateKey, keyPassphrase, enableSecret }.OfType<string>()];
+        string[] material =
+        [
+            .. new[] { password, privateKey, keyPassphrase, enableSecret }.OfType<string>(),
+            .. referencedUsername is { Length: >= 4 } ? new[] { referencedUsername } : [],
+        ];
         var result = await RunAsync(input, device, commands, setupCommands, username!, password, privateKey, keyPassphrase,
-            enableSecret, material, ct);
+            enableSecret, material, usernameIsMaterial: referencedUsername is { Length: >= 4 } && string.Equals(username, referencedUsername, StringComparison.Ordinal),
+            ct);
         // The material this session presented, masked out of everything the step reports: a device that echoes its
         // login must not put a decrypted credential into the run record (NOCA Phase 0). A step that resolved a
         // payload reference is withheld whole by the node executor as well. Only string values are masked: the
@@ -263,13 +271,40 @@ public sealed partial class SshSnippetHandler : ISnippetHandler
         // step's ErrorCode; device output, command echoes and error text are what is masked. The one-line summaries in
         // Error and Logs were masked whole inside RunAsync, before a line was picked and cut (Summarize): a value cut
         // at the 200-character mark is no longer one this exact-value mask can find.
-        return material.Length == 0 ? result : new SnippetResult
+        // Inside a command's `parsed` output the property names are the device's too (a "<password> : failed" line parses
+        // into a property named by the password), so there names are masked like values; and a result in which a name
+        // still holds the material after that is withheld (failed, output replaced), never delivered.
+        if (material.Length == 0) return result;
+        var output = result.Output.ValueKind == JsonValueKind.Undefined
+            ? result.Output
+            : SecretRedactor.RedactSshEnvelope(result.Output, material, SshRunOutcome.ControlledFields);
+        if (output is null)
+        {
+            _logger.LogWarning("workflow.ssh.output_withheld device={Device}", device.DeviceName);
+            return new SnippetResult
+            {
+                Success = false,
+                Change = result.Change,
+                Retryable = false,
+                ErrorCode = OutputWithheldCode,
+                Output = JsonSerializer.SerializeToElement(new
+                {
+                    device = device.DeviceName,
+                    host = device.IpAddress,
+                    error = OutputWithheldMessage,
+                    error_kind = OutputWithheldCode,
+                }),
+                Error = OutputWithheldMessage,
+                Logs = SecretRedactor.Redact(result.Logs, material),
+            };
+        }
+        return new SnippetResult
         {
             Success = result.Success,
             Change = result.Change,
             Retryable = result.Retryable,
             ErrorCode = result.ErrorCode,
-            Output = SecretRedactor.RedactValues(result.Output, material, SshRunOutcome.ControlledFields),
+            Output = output.Value,
             Error = SecretRedactor.Redact(result.Error, material) ?? string.Empty,
             Logs = SecretRedactor.Redact(result.Logs, material),
         };
@@ -277,7 +312,7 @@ public sealed partial class SshSnippetHandler : ISnippetHandler
 
     private async Task<SnippetResult> RunAsync(JsonElement input, Device device, List<string> commands,
         List<string>? setupCommands, string username, string? password, string? privateKey, string? keyPassphrase,
-        string? enableSecret, IReadOnlyCollection<string> material, CancellationToken ct)
+        string? enableSecret, IReadOnlyCollection<string> material, bool usernameIsMaterial, CancellationToken ct)
     {
 
         var outcome = await _runner.RunAsync(new SshRunRequest
@@ -306,6 +341,7 @@ public sealed partial class SshSnippetHandler : ISnippetHandler
             DirectExec = NullableBool(input, "direct_exec"),
             ExpectedFingerprint = device.ExpectedSshHostKeyFingerprint,
             PythonEnvironmentId = device.PythonEnvironmentId,
+            UsernameIsMaterial = usernameIsMaterial,
         }, ct);
 
         if (!outcome.Ok || outcome.Result is null)
@@ -402,6 +438,11 @@ public sealed partial class SshSnippetHandler : ISnippetHandler
         public string Code { get; } = code;
     }
 
+    /// <summary>The code (and fixed text) of a session whose output still held its credential after masking.</summary>
+    public const string OutputWithheldCode = "output_withheld";
+    public const string OutputWithheldMessage =
+        "The device output was withheld: it echoed the session's credential in a way that could not be masked.";
+
     /// <summary>The code for a payload reference to a secret source that has no host scope.</summary>
     public const string UnscopedSecretSourceCode = "secret_source_refused";
 
@@ -484,8 +525,39 @@ public sealed partial class SshSnippetHandler : ISnippetHandler
                 CredentialScope.OutOfScopeMessage(row.Name, device.DeviceName), CredentialScope.OutOfScopeCode);
         }
 
-        return new CheckedReference(marker, row.CredentialId, reference.Field.Trim());
+        // The field, checked on the row as stored — without decrypting anything: one the credential has no such field
+        // for, or holds nothing in, fails here, so no reference in the payload is resolved before every one is known
+        // to resolve. `username` presents a login name, never secret material: a reference there names the username
+        // field and nothing else (a password resolved into `username` would be sent, logged and echoed as a name).
+        var field = reference.Field.Trim();
+        if (string.Equals(key, "username", StringComparison.Ordinal)
+            && !string.Equals(field, "username", StringComparison.OrdinalIgnoreCase))
+        {
+            _logger.LogWarning("workflow.ssh.username_reference_refused device={Device}", device.DeviceName);
+            throw new SecretInputException(
+                "`username` may only reference a credential's username field (${secret:credential:<name>:username})",
+                "bad_input");
+        }
+        if (!StoredFieldPresent(row, field))
+            throw new SecretInputException($"`{key}` references a secret that does not resolve: {marker}",
+                "secret_unresolved");
+
+        return new CheckedReference(marker, row.CredentialId, field);
     }
+
+    // Whether the credential carries something in the field a reference names, read from the stored (encrypted) columns
+    // without decrypting them. The names are SecretResolver's credential fields; any other name resolves to nothing.
+    internal static bool StoredFieldPresent(Credential row, string field) => field.ToLowerInvariant() switch
+    {
+        "username" => !string.IsNullOrEmpty(row.Username),
+        "password" => row.EncryptedPassword is { Length: > 0 },
+        "private_key" or "privatekey" => row.EncryptedPrivateKey is { Length: > 0 },
+        "passphrase" or "key_passphrase" => row.EncryptedKeyPassphrase is { Length: > 0 },
+        "token" or "api_key" or "apikey" => row.EncryptedToken is { Length: > 0 },
+        "client_secret" or "clientsecret" => row.EncryptedClientSecret is { Length: > 0 },
+        "client_id" or "clientid" => !string.IsNullOrEmpty(row.ClientId),
+        _ => false,
+    };
 
     // The resolve half: the value is read by the checked row's id, so the row that was checked is the row that is
     // read. The reference must resolve, too — an unresolved marker sent as a password is a guaranteed auth failure

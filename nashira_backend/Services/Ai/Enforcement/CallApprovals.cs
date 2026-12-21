@@ -614,7 +614,13 @@ public static class CredentialShapes
         new(@"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b", Linear, Limit),
         new(@"\bgh[pousr]_[A-Za-z0-9]{20,}", Linear, Limit),
         new(@"\bxox[abprs]-[A-Za-z0-9-]{10,}", Linear, Limit),
-        new(@"-----BEGIN [A-Z ]*PRIVATE KEY-----", Linear, Limit),
+        // A private key's whole PEM block, header through END line: Redact replaces all of it, not just the armor (the
+        // body is the key). With no END line, the header and every following line that is key body (base64 or
+        // base64url, optionally indented) or an encrypted key's Proc-Type/DEK-Info header; text on the header's own
+        // line, and the first line that is not key body, are kept. The lazy run stops at the first END line, so each
+        // attempt is linear; the laziness and the lookahead need the backtracking engine.
+        new(@"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----(?:[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----|(?:(?:\r\n|\n|\r)[ \t]*(?:(?:Proc-Type|DEK-Info):[^\r\n]*|[A-Za-z0-9+/=_\-]*)[ \t]*(?=[\r\n]|\z))*)",
+            System.Text.RegularExpressions.RegexOptions.None, Limit),
         new(@"(?i)\b(?:bearer|basic)\s+[A-Za-z0-9._~+/=-]{12,}", Linear, Limit),
         new(@"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}", Linear, Limit),
         new(@"\bsk-[A-Za-z0-9]{20,}", Linear, Limit),

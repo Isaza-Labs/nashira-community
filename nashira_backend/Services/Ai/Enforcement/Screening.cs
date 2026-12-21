@@ -138,13 +138,13 @@ public static class ArgScreening
         JsonElement pathParams, JsonElement queryParams, JsonElement body, bool selfCall,
         OperationBody bodyShape = OperationBody.Opaque, IReadOnlySet<string>? writeOnlyFields = null)
     {
-        if (SecretNamedField(pathParams) || SecretNamedField(queryParams)) return ArgVerdict.Refused("credential", "secret_field");
+        if (SecretNamedField(pathParams, PartDepth) || SecretNamedField(queryParams, PartDepth)) return ArgVerdict.Refused("credential", "secret_field");
         var workflowDefinition = selfCall && bodyShape == OperationBody.WorkflowDefinition;
-        if (workflowDefinition ? SecretNamedFieldInWorkflowDefinition(body) : SecretNamedField(body))
+        if (workflowDefinition ? SecretNamedFieldInWorkflowDefinition(body) : SecretNamedField(body, PartDepth))
             return ArgVerdict.Refused("credential", "secret_field");
         if (writeOnlyFields is { Count: > 0 }
-            && (WriteOnlyFieldCarriesValue(pathParams, writeOnlyFields, 0) || WriteOnlyFieldCarriesValue(queryParams, writeOnlyFields, 0)
-                || WriteOnlyFieldCarriesValue(body, writeOnlyFields, 0)))
+            && (WriteOnlyFieldCarriesValue(pathParams, writeOnlyFields, PartDepth) || WriteOnlyFieldCarriesValue(queryParams, writeOnlyFields, PartDepth)
+                || WriteOnlyFieldCarriesValue(body, writeOnlyFields, PartDepth)))
             return ArgVerdict.Refused("credential", "secret_field");
 
         // The value checks of Check that need no destination: credential shapes and ${secret:…} references.
@@ -180,7 +180,7 @@ public static class ArgScreening
     // array is refused from the model whatever a given controller would make of it.
     private static bool WriteOnlyFieldCarriesValue(JsonElement e, IReadOnlySet<string> fields, int depth)
     {
-        if (depth > 64) return true;
+        if (depth > MaxDepth) return true;
         switch (e.ValueKind)
         {
             case JsonValueKind.Object:
@@ -194,11 +194,282 @@ public static class ArgScreening
                 foreach (var item in e.EnumerateArray())
                     if (WriteOnlyFieldCarriesValue(item, fields, depth + 1)) return true;
                 return false;
+            case JsonValueKind.String:
+                // A JSON object or array sent as a string (auth_config and headers accept either form): screened as
+                // what the controller will parse it into; one past the inspection limits fails closed.
+                return EmbeddedJson(e, depth, out var inner) switch
+                {
+                    Embedded.Parsed or Embedded.Undecodable => WriteOnlyFieldCarriesValue(inner, fields, depth + 1),
+                    Embedded.PastLimits => true,
+                    _ => false,
+                };
             default:
                 return false;
         }
 
         static bool HasValue(JsonElement v) => v.ValueKind is not (JsonValueKind.Null or JsonValueKind.Undefined);
+    }
+
+    /// <summary>
+    /// A request's parts carry a value in one of <paramref name="writeOnlyFields"/> (at any depth, stringified JSON
+    /// included). The executor uses it on its own for a self-call it learns the resolved path of (a write-only field is
+    /// refused on that path whatever the spec's template said) and for a hub-gated self-call.
+    /// </summary>
+    public static bool WriteOnlyFieldsCarryValue(JsonElement pathParams, JsonElement queryParams, JsonElement body, IReadOnlySet<string> writeOnlyFields) =>
+        writeOnlyFields.Count > 0
+        && (WriteOnlyFieldCarriesValue(pathParams, writeOnlyFields, PartDepth) || WriteOnlyFieldCarriesValue(queryParams, writeOnlyFields, PartDepth)
+            || WriteOnlyFieldCarriesValue(body, writeOnlyFields, PartDepth));
+
+    /// <summary>A request's parts carry a value in a secret-named field (the <see cref="CheckOperationArguments"/> rule, opaque body).</summary>
+    public static bool SecretNamedFieldsCarryValue(JsonElement pathParams, JsonElement queryParams, JsonElement body) =>
+        SecretNamedField(pathParams, PartDepth) || SecretNamedField(queryParams, PartDepth) || SecretNamedField(body, PartDepth);
+
+    /// <summary>
+    /// The same rule over a whole argument object — a hub call's canonical arguments: an operation's parts wrapper
+    /// (<c>{ path_params, query_params, body }</c>, which puts the parts at depth 1 as above) or an action's arguments —
+    /// counted from depth 0.
+    /// </summary>
+    public static bool SecretNamedFieldsCarryValue(JsonElement arguments) => SecretNamedField(arguments, 0);
+
+    /// <summary>
+    /// The depth budget of every walk that looks for material in a call's arguments: this screening, and the
+    /// conversation records (<c>ToolTelemetry</c>), which count it the same way — from the tool call's argument object
+    /// (depth 0), each object member or array item one deeper, and a JSON document in a string continuing from the
+    /// string's own depth (its root one deeper). A node past it is refused here and withheld there.
+    /// </summary>
+    internal const int MaxDepth = 64;
+
+    // An operation's parts (path_params, query_params, body) are members of execute_operation's argument object, so
+    // they sit at depth 1: the depth the records count them at, and the depth Canonical (below) gives them.
+    private const int PartDepth = 1;
+
+    // Embedded JSON bigger than this is not parsed. Not every controller caps what it stores (an API spec's auth_config is
+    // stored as sent), so a string past it that may be a JSON object or array is not taken for text: it fails closed.
+    internal const int MaxEmbeddedJsonChars = 1 << 20;
+
+    /// <summary>
+    /// What a string argument is to the screening and to the conversation records (<c>ToolTelemetry</c>), which read it
+    /// through the same inspection so the two never disagree about what a string holds. Text: not a JSON object or array.
+    /// Parsed: one, read through. Undecodable: one, read through, but holding an escaped unpaired surrogate in a name or
+    /// string (<c>\ud800</c>), which the parser accepts and decoding then refuses; it is handed on with each such escape
+    /// read as U+FFFD, so what it holds can still be inspected. PastLimits: one that cannot be inspected.
+    /// </summary>
+    internal enum Embedded { Text, Parsed, Undecodable, PastLimits }
+
+    private static Embedded EmbeddedJson(JsonElement e, int depth, out JsonElement inner)
+    {
+        inner = default;
+        if (e.ValueKind != JsonValueKind.String || e.GetString() is not { } text) return Embedded.Text;
+        return InspectEmbeddedJson(text, depth, out inner);
+    }
+
+    /// <summary>
+    /// A string holding a JSON object or array, parsed (depth-bounded) into <paramref name="inner"/>; <paramref name="depth"/>
+    /// is the string's own depth in the outer document. Text: the string is not one (it does not start with { or [, or
+    /// does not parse even without the depth bound). PastLimits: it may be one, but inspecting it is past a limit — longer
+    /// than <see cref="MaxEmbeddedJsonChars"/> UTF-16 characters once trimmed, nested past MaxDepth counted from the outer
+    /// document, or nested past the parser's own MaxDepth — which every caller that looks for material fails closed on,
+    /// rather than reading as text a document the controller would parse.
+    /// </summary>
+    internal static Embedded InspectEmbeddedJson(string text, int depth, out JsonElement inner)
+    {
+        inner = default;
+        var trimmed = text.AsSpan().Trim();
+        if (trimmed.Length < 2 || trimmed[0] is not ('{' or '[')) return Embedded.Text;
+        if (trimmed.Length > MaxEmbeddedJsonChars) return Embedded.PastLimits;
+        if (depth + 1 > MaxDepth) return Embedded.PastLimits;
+        try
+        {
+            inner = ParseEmbedded(text);
+        }
+        catch (JsonException)
+        {
+            // Malformed text, or a document nested past the parser's bound: only the second is a document the
+            // controller may still read. Telling them apart only needs a reader with no depth bound to get through it
+            // (a reader keeps no recursion, so its depth costs nothing but a bit per level).
+            return ParsesPastTheBound(text) ? Embedded.PastLimits : Embedded.Text;
+        }
+        if (Decodes(inner)) return Embedded.Parsed;
+        try
+        {
+            inner = ParseEmbedded(WithoutUnpairedSurrogateEscapes(text));
+            return Embedded.Undecodable;
+        }
+        catch (JsonException)
+        {
+            inner = default;
+            return Embedded.PastLimits;
+        }
+    }
+
+    private static JsonElement ParseEmbedded(string text)
+    {
+        using var doc = JsonDocument.Parse(text, new JsonDocumentOptions
+        {
+            MaxDepth = MaxDepth,
+            AllowTrailingCommas = true,
+            CommentHandling = JsonCommentHandling.Skip,
+        });
+        return doc.RootElement.Clone();
+    }
+
+    // Every name and string of a parsed document decodes (the parser bounds its depth, so the walk is bounded too).
+    private static bool Decodes(JsonElement root)
+    {
+        try
+        {
+            Walk(root);
+            return true;
+        }
+        catch (InvalidOperationException)
+        {
+            return false;
+        }
+
+        static void Walk(JsonElement e)
+        {
+            switch (e.ValueKind)
+            {
+                case JsonValueKind.Object:
+                    foreach (var p in e.EnumerateObject())
+                    {
+                        _ = p.Name;
+                        Walk(p.Value);
+                    }
+                    break;
+                case JsonValueKind.Array:
+                    foreach (var v in e.EnumerateArray()) Walk(v);
+                    break;
+                case JsonValueKind.String:
+                    _ = e.GetString();
+                    break;
+            }
+        }
+    }
+
+    // The text with every escaped surrogate that is not half of an escaped pair written as \uFFFD instead. Escapes are
+    // read in pairs from the left (\\ is one), so an escaped backslash followed by "ud800" is left alone.
+    private static string WithoutUnpairedSurrogateEscapes(string text)
+    {
+        var sb = new StringBuilder(text.Length);
+        for (var i = 0; i < text.Length; i++)
+        {
+            if (text[i] != '\\' || i + 1 >= text.Length)
+            {
+                sb.Append(text[i]);
+                continue;
+            }
+            if (Hex4(text, i) is not { } unit)
+            {
+                sb.Append(text, i, 2);
+                i++;
+                continue;
+            }
+            if (char.IsHighSurrogate(unit) && Hex4(text, i + 6) is { } low && char.IsLowSurrogate(low))
+            {
+                sb.Append(text, i, 12);
+                i += 11;
+                continue;
+            }
+            sb.Append(char.IsSurrogate(unit) ? "\\uFFFD" : text.Substring(i, 6));
+            i += 5;
+        }
+        return sb.ToString();
+
+        // The code unit of a \uXXXX escape starting at i, if one does.
+        static char? Hex4(string t, int i) =>
+            i + 6 <= t.Length && t[i] == '\\' && t[i + 1] == 'u'
+            && ushort.TryParse(t.AsSpan(i + 2, 4), System.Globalization.NumberStyles.AllowHexSpecifier, null, out var v)
+                ? (char)v
+                : null;
+    }
+
+    private static bool ParsesPastTheBound(string text)
+    {
+        try
+        {
+            var reader = new Utf8JsonReader(Encoding.UTF8.GetBytes(text), new JsonReaderOptions
+            {
+                MaxDepth = int.MaxValue,
+                AllowTrailingCommas = true,
+                CommentHandling = JsonCommentHandling.Skip,
+            });
+            while (reader.Read()) { }
+            return true;
+        }
+        catch (JsonException)
+        {
+            return false;
+        }
+    }
+
+    /// <summary>
+    /// Whether a string past the inspection limits (<see cref="Embedded.PastLimits"/>), read as the JSON document it may
+    /// be, holds something the text rule (<c>SecretRedaction.RedactText</c>) cannot be relied on to find in its raw
+    /// text: a property name that is secret-named (<paramref name="secretName"/>, or SecretRedaction's own list), an
+    /// authentication container, or credential-shaped; a name that does not decode; or a string value that is escaped
+    /// or itself JSON-shaped and that <paramref name="valueChanges"/> (given the value decoded, and its depth counted as
+    /// <see cref="MaxDepth"/> counts it from <paramref name="depth"/>, the string's own) says redaction would change.
+    /// The read is a forward-only reader with no depth bound and no recursion of its own, so it is linear in the text
+    /// whatever its size or nesting; a value it hands on is shorter than the text. Text that does not read as JSON
+    /// (prose, a log that starts with "[") holds nothing of this kind: false, and the text rule applies to it as to any
+    /// other text. Never throws on its input.
+    /// </summary>
+    internal static bool OpaqueDocumentHoldsMaterial(
+        string text, int depth, Func<string, bool> secretName, Func<string, int, bool> valueChanges)
+    {
+        Utf8JsonReader reader;
+        try
+        {
+            reader = new Utf8JsonReader(Encoding.UTF8.GetBytes(text), new JsonReaderOptions
+            {
+                MaxDepth = int.MaxValue,
+                AllowTrailingCommas = true,
+                CommentHandling = JsonCommentHandling.Skip,
+            });
+        }
+        catch (ArgumentException)
+        {
+            return true;
+        }
+        try
+        {
+            while (reader.Read())
+            {
+                switch (reader.TokenType)
+                {
+                    case JsonTokenType.PropertyName:
+                    {
+                        string name;
+                        try { name = reader.GetString()!; }
+                        catch (InvalidOperationException) { return true; }
+                        if (secretName(name) || SecretRedaction.SensitiveName(name)
+                            || SecretRedaction.AuthContainerOf(name) != SecretRedaction.AuthContainer.None
+                            || SensitiveValue(name))
+                            return true;
+                        break;
+                    }
+                    case JsonTokenType.String:
+                    {
+                        string value;
+                        try { value = reader.GetString()!; }
+                        catch (InvalidOperationException) { return true; }
+                        var trimmed = value.AsSpan().Trim();
+                        var jsonShaped = trimmed.Length >= 2 && trimmed[0] is '{' or '[';
+                        // A value written without escapes is in the raw text as it reads, where the text rule sees it.
+                        if ((reader.ValueIsEscaped || jsonShaped) && valueChanges(value, depth + 1 + reader.CurrentDepth))
+                            return true;
+                        break;
+                    }
+                }
+            }
+            return false;
+        }
+        catch (JsonException)
+        {
+            // Not a JSON document (or not one past this point): what was read so far held nothing, and the rest is text.
+            return false;
+        }
     }
 
     // The keys of a workflow node's config_overrides that name a stored row by NAME (NodeReferences): their value is a
@@ -210,32 +481,33 @@ public static class ArgScreening
     // an opaque body.
     private static bool SecretNamedFieldInWorkflowDefinition(JsonElement body)
     {
-        if (body.ValueKind != JsonValueKind.Object) return SecretNamedField(body);
+        // Depths as SecretNamedField would count them: the body at PartDepth, each level below one deeper.
+        if (body.ValueKind != JsonValueKind.Object) return SecretNamedField(body, PartDepth);
         foreach (var p in body.EnumerateObject())
         {
             if (p.Name != "nodes" || p.Value.ValueKind != JsonValueKind.Array)
             {
-                if (FieldCarriesSecret(p) || SecretNamedField(p.Value, 1)) return true;
+                if (FieldCarriesSecret(p) || ContainerCarriesSecret(p, PartDepth) || SecretNamedField(p.Value, PartDepth + 1)) return true;
                 continue;
             }
             foreach (var node in p.Value.EnumerateArray())
             {
                 if (node.ValueKind != JsonValueKind.Object)
                 {
-                    if (SecretNamedField(node, 2)) return true;
+                    if (SecretNamedField(node, PartDepth + 2)) return true;
                     continue;
                 }
                 foreach (var field in node.EnumerateObject())
                 {
                     if (field.Name != "config_overrides" || field.Value.ValueKind != JsonValueKind.Object)
                     {
-                        if (FieldCarriesSecret(field) || SecretNamedField(field.Value, 3)) return true;
+                        if (FieldCarriesSecret(field) || ContainerCarriesSecret(field, PartDepth + 2) || SecretNamedField(field.Value, PartDepth + 3)) return true;
                         continue;
                     }
                     foreach (var o in field.Value.EnumerateObject())
                     {
                         if (WorkflowNameReferenceKeys.Contains(o.Name) && IsPlainName(o.Value)) continue;
-                        if (FieldCarriesSecret(o) || SecretNamedField(o.Value, 4)) return true;
+                        if (FieldCarriesSecret(o) || ContainerCarriesSecret(o, PartDepth + 3) || SecretNamedField(o.Value, PartDepth + 4)) return true;
                     }
                 }
             }
@@ -252,20 +524,56 @@ public static class ArgScreening
         && !v.Contains("${", StringComparison.Ordinal) && !v.Any(char.IsControl)
         && !CredentialShapes.LooksLikeCredential(v);
 
-    // A property whose name is a secret's (SecretRedaction's list) holding a non-empty string that is not just an id.
+    // Secret-named fields that name a stored row by its id rather than hold material: a GUID there is a reference
+    // (a node's or a payload's "credential": "<credential id>"). Under every other secret name a GUID is material like
+    // any other value — plenty of API keys and tokens are GUIDs.
+    private static readonly HashSet<string> IdReferenceNames = new(StringComparer.Ordinal) { "credential", "credentials" };
+
+    // A property whose name is a secret's (SecretRedaction's list) holding a non-empty string that is not just a row id.
     private static bool FieldCarriesSecret(JsonProperty p) =>
         p.Value.ValueKind == JsonValueKind.String && SecretRedaction.SensitiveName(p.Name)
-        && p.Value.GetString() is { } v && !string.IsNullOrWhiteSpace(v) && !Guid.TryParse(v, out _);
+        && p.Value.GetString() is { } v && !string.IsNullOrWhiteSpace(v)
+        && !(IdReferenceNames.Contains(WriteOnlyFields.NormalizeName(p.Name)) && Guid.TryParse(v, out _));
 
-    private static bool SecretNamedField(JsonElement e, int depth = 0)
+    // A property that is an authentication container (SecretRedaction.AuthContainerOf) with material in it — in the
+    // object, or in the same object sent as a JSON string. `depth` is the depth of the object holding the property; its
+    // value sits one deeper, the depth the records (and SecretNamedField, which reads the same value) inspect it at.
+    private static bool ContainerCarriesSecret(JsonProperty p, int depth)
     {
-        if (depth > 64) return true;
+        var kind = SecretRedaction.AuthContainerOf(p.Name);
+        if (kind == SecretRedaction.AuthContainer.None) return false;
+
+        var container = p.Value;
+        if (container.ValueKind == JsonValueKind.String)
+        {
+            switch (EmbeddedJson(container, depth + 1, out container))
+            {
+                case Embedded.Text: return false;
+                // An auth container the screening cannot read through, or holding a name or string that does not
+                // decode, is refused, not passed as unread text.
+                case Embedded.PastLimits or Embedded.Undecodable: return true;
+            }
+        }
+        if (container.ValueKind != JsonValueKind.Object) return false;
+        foreach (var m in container.EnumerateObject())
+            if (CarriesText(m.Value) && SecretRedaction.AuthContainerMemberIsMaterial(kind, m.Name)) return true;
+        return false;
+
+        static bool CarriesText(JsonElement v) =>
+            v.ValueKind is JsonValueKind.Number or JsonValueKind.Object or JsonValueKind.Array
+            || v.ValueKind == JsonValueKind.String && !string.IsNullOrWhiteSpace(v.GetString());
+    }
+
+    private static bool SecretNamedField(JsonElement e, int depth)
+    {
+        if (depth > MaxDepth) return true;
         switch (e.ValueKind)
         {
             case JsonValueKind.Object:
                 foreach (var p in e.EnumerateObject())
                 {
                     if (FieldCarriesSecret(p)) return true;
+                    if (ContainerCarriesSecret(p, depth)) return true;
                     if (SecretNamedField(p.Value, depth + 1)) return true;
                 }
                 return false;
@@ -273,27 +581,39 @@ public static class ArgScreening
                 foreach (var item in e.EnumerateArray())
                     if (SecretNamedField(item, depth + 1)) return true;
                 return false;
+            case JsonValueKind.String:
+                // A stringified JSON object or array (auth_config, headers, a spec's auth_config): screened as parsed;
+                // one past the inspection limits is refused, since what it holds cannot be known.
+                return EmbeddedJson(e, depth, out var inner) switch
+                {
+                    Embedded.Parsed or Embedded.Undecodable => SecretNamedField(inner, depth + 1),
+                    Embedded.PastLimits => true,
+                    _ => false,
+                };
             default:
                 return false;
         }
     }
 
-    private static void Collect(JsonElement e, List<string> into)
+    private static void Collect(JsonElement e, List<string> into, int depth = 0)
     {
+        if (depth > MaxDepth) return;
         switch (e.ValueKind)
         {
             case JsonValueKind.String:
                 into.Add(e.GetString()!);
+                // The members of a stringified JSON object too, so a value checked by shape is checked as it will be read.
+                if (EmbeddedJson(e, depth, out var inner) is Embedded.Parsed or Embedded.Undecodable) Collect(inner, into, depth + 1);
                 break;
             case JsonValueKind.Object:
                 foreach (var p in e.EnumerateObject())
                 {
                     into.Add(p.Name);
-                    Collect(p.Value, into);
+                    Collect(p.Value, into, depth + 1);
                 }
                 break;
             case JsonValueKind.Array:
-                foreach (var v in e.EnumerateArray()) Collect(v, into);
+                foreach (var v in e.EnumerateArray()) Collect(v, into, depth + 1);
                 break;
         }
     }
@@ -637,6 +957,9 @@ public static class SecretRedaction
         // SecretArgumentNames): a key's passphrase is as secret as the key.
         "keypassphrase", "privatekeypassphrase", "sshprivatekey", "privatekeypem", "secretvalue", "confirmpassword",
         "enablesecret", "enablepassword",
+        // The self-API's write-only channel material (na_notifications, the email channel controller): an IMAP password
+        // and a notification channel's webhook URL (the URL is the credential for Slack/Teams-style incoming webhooks).
+        "imappassword", "smtppassword", "webhookurl",
     };
 
     // A value under a name that ends in key or token (key, api_key, user_token) is not always a secret (an issue key such as
@@ -673,6 +996,118 @@ public static class SecretRedaction
 
     // A secret-named field written as JSON inside text: "access_token": "...".
     private static readonly Regex QuotedPairs = new(@"""([^""\\]{1,64})""(\s*:\s*)""(?:[^""\\]|\\.)*""", RegexOptions.None, Limit);
+
+    /// <summary>
+    /// Containers whose members are authentication material by position rather than by name, as argument screening and
+    /// the conversation records read them. <c>auth_config</c> (an integration's, an API spec's or an MCP server's): its
+    /// value slot (<c>value</c>, for bearer, token and header auth) holds the credential; its other members are judged by
+    /// name like anywhere else. <c>secret_headers</c> (an MCP server's): every member is a secret header, whatever it is
+    /// called. <c>headers</c> and its spellings (an integration's or MCP server's extra headers): a member whose name says
+    /// it carries a credential (<see cref="CredentialRequestHeaderName"/>).
+    /// </summary>
+    public enum AuthContainer { None, AuthConfig, SecretHeaders, Headers }
+
+    public static AuthContainer AuthContainerOf(string name) => Normalize(name) switch
+    {
+        "authconfig" => AuthContainer.AuthConfig,
+        "secretheaders" => AuthContainer.SecretHeaders,
+        "headers" or "extraheaders" or "defaultheaders" or "customheaders" or "requestheaders" or "staticheaders" => AuthContainer.Headers,
+        _ => AuthContainer.None,
+    };
+
+    public static bool AuthContainerMemberIsMaterial(AuthContainer container, string member) => container switch
+    {
+        AuthContainer.AuthConfig => Normalize(member) == "value",
+        AuthContainer.SecretHeaders => true,
+        AuthContainer.Headers => SensitiveName(member) || CredentialRequestHeaderName(member),
+        _ => false,
+    };
+
+    // Header names that carry credentials: Authorization itself, and any name that says it holds a key, token, secret,
+    // session, cookie, password, signature or credential (X-API-Key, PRIVATE-TOKEN, X-Vault-Token, …).
+    private static readonly string[] CredentialHeaderWords =
+        ["auth", "key", "token", "secret", "session", "cookie", "pass", "signature", "credential"];
+
+    /// <summary>
+    /// A header name that says it carries a credential (Authorization, X-API-Key, PRIVATE-TOKEN, …), by substring: the
+    /// broad rule a response's headers are masked by, where masking an ordinary header costs nothing. Refusing a request
+    /// is judged by <see cref="CredentialRequestHeaderName"/>.
+    /// </summary>
+    public static bool CredentialHeaderName(string headerName) =>
+        CredentialHeaderWords.Any(w => headerName.Contains(w, StringComparison.OrdinalIgnoreCase));
+
+    // A word of a header name (split at anything but an ASCII letter or digit) that makes it a credential's, as the whole
+    // word or as its ending (X-ApiKey, XPrivateToken).
+    private static readonly string[] CredentialHeaderWordEndings =
+    [
+        "authorization", "authentication", "token", "secret", "password", "passwd", "passphrase", "cookie", "credential",
+        "credentials", "signature", "sessionid", "jwt", "bearer",
+    ];
+
+    // Words that make a header name a credential's only as the whole word (X-Auth, X-Pass, X-Session).
+    private static readonly HashSet<string> CredentialHeaderWholeWords = new(StringComparer.Ordinal)
+    {
+        "auth", "pass", "pwd", "pw", "session", "sig",
+    };
+
+    // What a "key" header is keyed by when it is not a credential: Idempotency-Key, X-Cache-Key, X-Partition-Key,
+    // X-Public-Key, … Any other key (X-API-Key, Ocp-Apim-Subscription-Key, X-Functions-Key, a bare Key) is taken for one.
+    private static readonly string[] OrdinaryKeyQualifiers =
+    [
+        "idempotency", "idempotent", "cache", "partition", "routing", "sort", "dedup", "deduplication", "correlation",
+        "request", "trace", "event", "message", "ordering", "public",
+    ];
+
+    /// <summary>
+    /// A request header name that carries a credential, for refusing a call that would store one: Authorization and
+    /// Proxy-Authorization, Cookie, any name with a word that says token, secret, password, signature, session or
+    /// credential (X-Auth-Token, PRIVATE-TOKEN, X-Vault-Token, X-CSRF-Token, X-Session-Id), and any key that is not
+    /// one of the ordinary kinds (X-API-Key, Ocp-Apim-Subscription-Key; not Idempotency-Key or X-Cache-Key). Judged by
+    /// whole words, so an ordinary header that merely contains one of those letters runs (X-Author, Idempotency-Key).
+    /// </summary>
+    public static bool CredentialRequestHeaderName(string headerName)
+    {
+        var words = new List<string>();
+        var sb = new StringBuilder();
+        foreach (var c in ResultScreening.Strip(headerName))
+        {
+            if (char.IsAsciiLetterOrDigit(c))
+            {
+                sb.Append(char.ToLowerInvariant(c));
+                continue;
+            }
+            if (sb.Length > 0) words.Add(sb.ToString());
+            sb.Clear();
+        }
+        if (sb.Length > 0) words.Add(sb.ToString());
+
+        for (var i = 0; i < words.Count; i++)
+        {
+            var w = words[i];
+            if (CredentialHeaderWholeWords.Contains(w)) return true;
+            if (CredentialHeaderWordEndings.Any(e => w.EndsWith(e, StringComparison.Ordinal))) return true;
+            if (!w.EndsWith("key", StringComparison.Ordinal)) continue;
+            // What the key is keyed by: the rest of this word (IdempotencyKey), or the word before it (Idempotency-Key).
+            var qualifier = w.Length > 3 ? w[..^3] : i > 0 ? words[i - 1] : string.Empty;
+            if (!OrdinaryKeyQualifiers.Any(q => qualifier.EndsWith(q, StringComparison.Ordinal))) return true;
+        }
+        return false;
+    }
+
+    private static string Normalize(string name)
+    {
+        var sb = new StringBuilder(name.Length);
+        foreach (var c in ResultScreening.Strip(name))
+            if (char.IsAsciiLetterOrDigit(c)) sb.Append(char.ToLowerInvariant(c));
+        return sb.ToString();
+    }
+
+    /// <summary>
+    /// Every secret field name, normalized (ASCII letters and digits, lower case). Conversation records redact an
+    /// argument under any of them (<c>ToolTelemetry.SecretArgumentNames</c>), so an argument screening refuses as a
+    /// secret-named field is never written back out verbatim either.
+    /// </summary>
+    public static IReadOnlyCollection<string> NormalizedNames => Names;
 
     public static bool SensitiveName(string name)
     {

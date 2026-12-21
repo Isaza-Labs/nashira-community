@@ -27,7 +27,7 @@ do it with the tools rather than describing the screens.
 | **Policy** | Guardrails evaluated before a run (`deny`) or before a promotion (`gate`). Both fail closed. | (admin UI: Admin → Policies) |
 | **Audit event** | An append-only, hash-chained record of every mutation. | `list_audit_events`, `get_audit_event`, `verify_audit` |
 | **Device pool** | A named group of devices — static ids, a `filter_rules` query, or both — with its own environment trio. | `na_inventory` spec: `inventory_listDevicePools`, `inventory_devicePoolMembers`, … |
-| **AI provider** | The LLM this assistant runs on: type, default model, encrypted key. | `list_ai_providers`, `create_ai_provider`, `update_ai_provider`, `delete_ai_provider` |
+| **AI provider** | The LLM this assistant runs on: type, default model, encrypted key. | `list_ai_providers`, `delete_ai_provider` (added and edited by a person in the admin UI: `create_ai_provider` / `update_ai_provider` take the API key and are human-only) |
 | **Assistant profile** | A persona (described skills, response style) assignable to a user, plus the user's own free text. Rides into every turn of that user as the `[USER PROFILE CONTEXT]` system message — see the administration skill. | `list_profiles`, `create_profile`, `update_profile`, `assign_profile` |
 
 ## The distinction that causes the most confusion

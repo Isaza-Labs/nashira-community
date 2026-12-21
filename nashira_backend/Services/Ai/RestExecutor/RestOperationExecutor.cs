@@ -272,6 +272,25 @@ public sealed class RestOperationExecutor : IRestOperationExecutor
 
         var fullUrl = CombineUrl(baseUrl, path, query);
 
+        // On a self-call the write-only fields are those of the path the request actually reaches, not only of the
+        // spec's template: a copied spec whose base URL carries part of the path, a {param} standing in for a static
+        // segment, a doubled slash, a dot segment or a percent-encoded letter all reach the same controller. The
+        // template's fields (checked early, above) stay in the set.
+        if (isSelfCall)
+        {
+            var reached = WriteOnlyFields.ForResolvedUrl(op.Method, fullUrl);
+            if (reached.Count > 0 && !reached.IsSubsetOf(writeOnly))
+                writeOnly = new HashSet<string>(writeOnly.Union(reached), StringComparer.Ordinal);
+        }
+
+        // A hub-gated call was screened by the gate (credential shapes, secret references, foreign URLs, secret-named
+        // fields). Checked again here as on every other origin: a secret-named field carrying a value, and — when the
+        // call lands on this backend — a value in a write-only field of the path it reaches.
+        if (gated is not null
+            && (ArgScreening.SecretNamedFieldsCarryValue(pathParams, queryParams, body)
+                || isSelfCall && ArgScreening.WriteOnlyFieldsCarryValue(pathParams, queryParams, body, writeOnly)))
+            return ScreenRefused(operationId, ArgVerdict.Refused("credential", "secret_field"));
+
         // Every origin is screened (NOCA Phase 0). A hub call was screened by the gate, on exactly these canonical
         // parts, before it got here; everything else (a legacy integration, a spec with no integration, the na_*
         // self-API; from chat or a workflow step) is screened here, before any credential is read or anything sent.
@@ -391,6 +410,9 @@ public sealed class RestOperationExecutor : IRestOperationExecutor
         // resolved value recorded where it was applied (spec auth, the integration's credential under any header
         // name, an OAuth token, base-URL references), plus static integration headers whose names carry credentials.
         var appliedSecrets = AppliedSecretMaterial(msg);
+        // ... in every form an upstream can echo it back in: as sent, JSON-escaped (with "/" escaped as "\/" or not),
+        // percent-encoded (either hex case, or as a form value). The body, the headers and a cut body alike.
+        var echoForms = SecretRedactor.EchoForms(appliedSecrets);
 
         // Self-calls use the trusted self-call transport, which may reach loopback but only the
         // Ai:SelfBaseUrl endpoint; everything else uses the pinned client for the spec's policy.
@@ -456,9 +478,9 @@ public sealed class RestOperationExecutor : IRestOperationExecutor
                 Method = op.Method,
                 StatusCode = (int)resp.StatusCode,
                 // A cut body is never parsed (its prefix could still read as different JSON): it is text, marked.
-                Body = RedactedBody(responseBody, appliedSecrets),
+                Body = RedactedBody(responseBody, echoForms),
                 Truncated = truncated,
-                Headers = headers.ToDictionary(h => h.Key, h => SecretRedactor.Redact(h.Value, appliedSecrets) ?? string.Empty,
+                Headers = headers.ToDictionary(h => h.Key, h => SecretRedactor.Redact(h.Value, echoForms) ?? string.Empty,
                     StringComparer.OrdinalIgnoreCase),
                 Diagnosis = diagnosis,
             };
@@ -595,11 +617,7 @@ public sealed class RestOperationExecutor : IRestOperationExecutor
     // secret, session, cookie, password, signature or credential (X-API-Key, PRIVATE-TOKEN, X-Vault-Token, …). Only a
     // supplement now, for an integration's static headers (literal values, never resolved): every resolved value is
     // recorded where it is applied (Services.Integration.AppliedAuthMaterial), whatever its header is called.
-    private static readonly string[] CredentialHeaderWords =
-        ["auth", "key", "token", "secret", "session", "cookie", "pass", "signature", "credential"];
-
-    internal static bool CarriesCredential(string headerName) =>
-        CredentialHeaderWords.Any(w => headerName.Contains(w, StringComparison.OrdinalIgnoreCase));
+    internal static bool CarriesCredential(string headerName) => SecretRedaction.CredentialHeaderName(headerName);
 
     /// <summary>
     /// Every piece of authentication material the request carries: each resolved value recorded where it was applied
@@ -762,15 +780,18 @@ public sealed class RestOperationExecutor : IRestOperationExecutor
     // TruncatedText.SafePrefix of an already masked cut body, with any ending that is the start of the request's
     // material dropped again after each pass (SafePrefix reads escapes decoded and strips invisible characters, which
     // can bring such an ending to the end). Null when the body has to be withheld.
+    // Each pass masks the safe prefix again in every echo form (RedactCut), not only trims its ending: SafePrefix decodes
+    // escapes (\uXXXX, \/) and strips invisible characters, which can turn an encoded echo the first masking did not
+    // match into the plain value, anywhere in the text. A pass that changes nothing is the result.
     internal static string? CutBack(string masked, IReadOnlyCollection<string> secrets)
     {
         var text = masked;
         for (var round = 0; round < 4; round++)
         {
             if (TruncatedText.SafePrefix(text) is not { } safe) return null;
-            var trimmed = SecretRedactor.TrimPartialEcho(safe, secrets);
-            if (trimmed.Length == safe.Length) return safe;
-            text = trimmed;
+            var again = SecretRedactor.RedactCut(safe, secrets);
+            if (string.Equals(again, safe, StringComparison.Ordinal)) return safe;
+            text = again;
         }
         return null;
     }

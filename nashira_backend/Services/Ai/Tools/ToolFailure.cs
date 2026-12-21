@@ -26,6 +26,12 @@ public static class ToolFailure
         Mcp.McpAuthUnavailableException.FailureCode,
         // An ambiguous reference: another spelling cannot pick one of the connections, so it is not retried.
         Enforcement.ConnectionVisibilityFilters.AmbiguousCode,
+        // Arguments refused by screening (secret material, a secret reference, a write-only field, a foreign URL): a
+        // corrected call would be built from the very arguments that were refused, so it is not retried, and the
+        // refused arguments are never handed to self-correction.
+        Enforcement.ToolCallRefusal.ScreenRefused,
+        // A credential whose allowed hosts do not cover the device: only an administrator can change the scope.
+        Security.CredentialScope.OutOfScopeCode,
     };
 
     public static bool IsFinalCode(string? code) => code is not null && FinalCodes.Contains(code);

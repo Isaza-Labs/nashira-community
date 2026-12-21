@@ -180,14 +180,16 @@ public sealed class PermissionClassifier
         // specs' write-only fields: a secret's value, a credential's password, private
         // key or key passphrase, …), which refuses the call before anything is sent.
         // Direct REST access by a person does not pass through that path.
-        // Clearing and deleting carry no material and stay confirmable.
+        // Clearing and deleting carry no material and stay confirmable. An AI provider's
+        // create/update take the provider's plaintext api_key as an argument, so they are
+        // secret authoring too; a person adds or edits a provider in the admin UI.
         ["set_secret"] = new("secret", "dangerous", TierHumanOnly),
         ["clear_secret"] = new("secret", "dangerous", TierSingleConfirm),
         ["create_credential"] = new("credential", "dangerous", TierHumanOnly),
         ["update_credential"] = new("credential", "dangerous", TierHumanOnly),
         ["delete_credential"] = new("credential", "dangerous", TierSingleConfirm),
-        ["create_ai_provider"] = new("provider", "dangerous", TierSingleConfirm),
-        ["update_ai_provider"] = new("provider", "dangerous", TierSingleConfirm),
+        ["create_ai_provider"] = new("provider", "dangerous", TierHumanOnly),
+        ["update_ai_provider"] = new("provider", "dangerous", TierHumanOnly),
         ["delete_ai_provider"] = new("provider", "dangerous", TierSingleConfirm),
     };
 

@@ -59,9 +59,25 @@ public sealed class SshCommandPolicy : ISshCommandPolicy
     private bool DestructiveAllowed =>
         _settings.GetBool("Ssh:AllowDestructiveCommands", false);
 
+    // What a device's CLI reads as the end of a command: a command string holding one of these is several commands
+    // (a "show version\nerase startup-config" reaches the device as two), so each line is classified on its own and
+    // the most severe one decides.
+    private static readonly char[] LineBreaks = ['\r', '\n', '\v', '\f', (char)0x85, (char)0x2028, (char)0x2029];
+
     public string Classify(string command)
     {
         var c = command ?? string.Empty;
+        if (c.IndexOfAny(LineBreaks) < 0) return ClassifyLine(c);
+        var lines = c.Split(LineBreaks);
+        if (lines.Any(l => ClassifyLine(l) == Destructive)) return Destructive;
+        // Blank lines (a trailing newline) add nothing; a command that is nothing but line breaks is still unknown.
+        var meaningful = lines.Where(l => !string.IsNullOrWhiteSpace(l)).ToList();
+        if (meaningful.Count == 0) return Mutation;
+        return meaningful.All(l => ClassifyLine(l) == Read) ? Read : Mutation;
+    }
+
+    private static string ClassifyLine(string c)
+    {
         if (DestructivePatterns.Any(p => p.IsMatch(c))) return Destructive;
         if (MutationPatterns.Any(p => p.IsMatch(c))) return Mutation;
         if (ReadPatterns.Any(p => p.IsMatch(c))) return Read;

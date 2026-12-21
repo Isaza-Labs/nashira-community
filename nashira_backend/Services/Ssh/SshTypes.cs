@@ -37,6 +37,12 @@ public sealed class SshRunRequest
     // interpreter is spawned, so it is never serialized.
     [System.Text.Json.Serialization.JsonIgnore]
     public Guid? PythonEnvironmentId { get; init; }
+
+    // The login was resolved from a payload reference (the ssh step's `username` reference), so it is material like
+    // the password: the runner masks it (4 characters or more) out of the error text it logs before any handler sees
+    // the outcome. Not part of the runner's stdin contract.
+    [System.Text.Json.Serialization.JsonIgnore]
+    public bool UsernameIsMaterial { get; init; }
 }
 
 // One command's result inside SshRunResult.Results (runner snake_case output).

@@ -637,6 +637,8 @@ public class NocaPhase0CanaryInvariantTests
     [InlineData("set_secret", """{"name":"noca","value":"NOCA-CANARY-7f3c1e9a2b5d"}""")]
     [InlineData("create_credential", """{"name":"noca","auth_method":"key","private_key":"NOCA-CANARY-7f3c1e9a2b5d","key_passphrase":"NOCA-CANARY-7f3c1e9a2b5d"}""")]
     [InlineData("update_credential", """{"credential_id":"3f1d2c4b-0000-4000-8000-000000000001","password":"NOCA-CANARY-7f3c1e9a2b5d","token":"NOCA-CANARY-7f3c1e9a2b5d"}""")]
+    [InlineData("create_ai_provider", """{"name":"noca","type":"openai","default_model":"m","api_key":"NOCA-CANARY-7f3c1e9a2b5d"}""")]
+    [InlineData("update_ai_provider", """{"name":"noca","api_key":"NOCA-CANARY-7f3c1e9a2b5d"}""")]
     public async Task Secret_tools_called_by_the_model_never_record_or_return_the_canary(string tool, string args)
     {
         var audited = new NocaPhase0RegressionTests.AuditedTool("delete_credential");

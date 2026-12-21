@@ -54,6 +54,83 @@ public static class WriteOnlyFields
     }
 
     /// <summary>
+    /// The write-only fields of the operation a self-call actually reaches: <paramref name="url"/> is the resolved
+    /// request URL (base URL, path parameters and all), not the spec's template, so a base URL that carries part of the
+    /// path, a <c>{param}</c> that fills in a static segment, a doubled slash, a dot segment or a percent-encoded letter
+    /// cannot hide <c>POST /api/secrets</c>. The path is canonicalized as a server would route it (percent-decoded until
+    /// stable, backslashes read as slashes, empty and <c>.</c> segments dropped, <c>..</c> applied, case folded) and
+    /// matched segment by segment, a template's <c>{}</c> matching any one segment. A path under a prefix (a reverse
+    /// proxy's, or the self base URL's own) is matched from its first <c>api</c> segment as well. Empty for anything
+    /// that does not parse.
+    /// </summary>
+    public static IReadOnlySet<string> ForResolvedUrl(string? method, string? url) => ForResolvedUrl(Shipped.Value, method, url);
+
+    internal static IReadOnlySet<string> ForResolvedUrl(IReadOnlyDictionary<string, FrozenSet<string>> table, string? method, string? url)
+    {
+        if (string.IsNullOrWhiteSpace(method) || string.IsNullOrWhiteSpace(url)) return None;
+        string rawPath;
+        if (Uri.TryCreate(url, UriKind.Absolute, out var uri)) rawPath = uri.AbsolutePath;
+        else
+        {
+            rawPath = url;
+            var q = rawPath.IndexOfAny(['?', '#']);
+            if (q >= 0) rawPath = rawPath[..q];
+        }
+        var segments = CanonicalSegments(rawPath);
+        var verb = method.Trim().ToUpperInvariant();
+        var found = new HashSet<string>(StringComparer.Ordinal);
+        Match(table, verb, segments, found);
+        // Under a prefix: from each "api" segment on, and (as For does) the path with /api put in front.
+        for (var i = 1; i < segments.Count; i++)
+            if (segments[i] == "api") Match(table, verb, segments.GetRange(i, segments.Count - i), found);
+        if (segments.Count == 0 || segments[0] != "api") Match(table, verb, ["api", .. segments], found);
+        return found.Count == 0 ? None : found.ToFrozenSet(StringComparer.Ordinal);
+    }
+
+    // Decoded until stable (bounded), so %2573 is read as s just as %73 is.
+    internal static List<string> CanonicalSegments(string path)
+    {
+        var p = path;
+        for (var i = 0; i < 8; i++)
+        {
+            string decoded;
+            try { decoded = Uri.UnescapeDataString(p); }
+            catch (UriFormatException) { break; }
+            if (decoded == p) break;
+            p = decoded;
+        }
+        p = p.Replace('\\', '/');
+        var stack = new List<string>();
+        foreach (var raw in p.Split('/'))
+        {
+            var seg = raw.Trim().ToLowerInvariant();
+            if (seg.Length == 0 || seg == ".") continue;
+            if (seg == "..")
+            {
+                if (stack.Count > 0) stack.RemoveAt(stack.Count - 1);
+                continue;
+            }
+            stack.Add(seg);
+        }
+        return stack;
+    }
+
+    private static void Match(IReadOnlyDictionary<string, FrozenSet<string>> table, string verb, IReadOnlyList<string> segments, HashSet<string> into)
+    {
+        var prefix = verb + " ";
+        foreach (var (key, fields) in table)
+        {
+            if (!key.StartsWith(prefix, StringComparison.Ordinal)) continue;
+            var template = key[prefix.Length..].Trim('/').Split('/', StringSplitOptions.RemoveEmptyEntries);
+            if (template.Length != segments.Count) continue;
+            var same = true;
+            for (var i = 0; i < template.Length && same; i++)
+                same = template[i] == "{}" || string.Equals(template[i], segments[i], StringComparison.Ordinal);
+            if (same) into.UnionWith(fields);
+        }
+    }
+
+    /// <summary>
     /// Every write-only field name of every shipped operation (normalized), the floor's included. Conversation
     /// records redact an argument under any of these names (<c>ToolTelemetry.SecretArgumentNames</c>), so a value the
     /// executor refuses as write-only material is never written back out under the same name either.

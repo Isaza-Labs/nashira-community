@@ -45,6 +45,15 @@ public static class StepOutputPrivacy
         "duplicate_target_address",
         "host_key_unverified",
         "credential_not_representable",
+        // A stored device password that could not be decrypted (SshSnippetHandler, AnsiblePlaybookSnippetHandler):
+        // decided before anything connects or starts, with a fixed message. And a session whose output still held
+        // its credential after masking (SshSnippetHandler): the output is replaced by a fixed message.
+        "decrypt_failed",
+        "output_withheld",
+        // An Ansible run whose temp dir path the play's ssh could not be given literally (a ${…} or a control
+        // character; AnsiblePlaybookSnippetHandler.KnownHostsPathSupported): decided before anything is written or
+        // started, with a fixed message that names no path.
+        "unsupported_temp_path",
         "dynamic_import",
         "module_denied",
         "unsandboxed_admin_required",

@@ -132,11 +132,12 @@ public class NocaPhase0RegressionTests
 
     // ─── REST response redaction keeps the upstream's schema (S4) ───
 
-    // A token that collides with property names ("status", "data"): the response keeps every property under its
-    // own name — read by name by downstream rest_call expressions — and only the values carrying the token are masked.
+    // A token that collides with property names: the response never renames a property — names are read by name by
+    // downstream rest_call expressions — and only the values carrying the token are masked. A token too short to be
+    // told from a coincidence ("id", under the 4-character floor) leaves the body as it is; one of 4 characters or
+    // more that is a WHOLE property name is the token echoed as a name (PR review SF6), and the body is withheld
+    // whole instead (Rest_a_short_credential_echoed_as_a_whole_property_name_withholds_the_body).
     [Theory]
-    [InlineData("status")]
-    [InlineData("data")]
     [InlineData("id")]
     public async Task Rest_a_secret_that_collides_with_a_property_name_never_renames_it(string token)
     {
@@ -1410,7 +1411,10 @@ public class NocaPhase0RegressionTests
             Assert.Contains(layout.KnownHostsFile, env["ANSIBLE_SSH_COMMON_ARGS"]);
             Assert.Equal(layout.ConfigFile, env["ANSIBLE_CONFIG"]);
             Assert.Contains("host_key_checking = True", await File.ReadAllTextAsync(layout.ConfigFile));
-            Assert.False(env.ContainsKey("ANSIBLE_SSH_ARGS"));
+            // The host's ANSIBLE_SSH_ARGS is not inherited: the run sets its own, with OpenSSH multiplexing off (SF3).
+            Assert.Equal(AnsiblePlaybookSnippetHandler.SshArgs, env["ANSIBLE_SSH_ARGS"]);
+            Assert.Contains("ControlMaster=no", env["ANSIBLE_SSH_ARGS"]);
+            Assert.Contains("ControlPersist=no", env["ANSIBLE_SSH_ARGS"]);
             Assert.False(env.ContainsKey("ANSIBLE_SSH_PASS"));
             Assert.DoesNotContain(env.Keys, k => k.StartsWith("ASPNETCORE_", StringComparison.Ordinal)
                 || k.StartsWith("ConnectionStrings", StringComparison.Ordinal)
@@ -1422,7 +1426,7 @@ public class NocaPhase0RegressionTests
             Assert.Subset(new HashSet<string>(AnsiblePlaybookSnippetHandler.InheritedVariables
                     .Concat(["HOME", "TMPDIR", "ANSIBLE_CONFIG", "ANSIBLE_LOCAL_TEMP", "ANSIBLE_REMOTE_TEMP",
                         "ANSIBLE_HOST_KEY_CHECKING", "ANSIBLE_PARAMIKO_HOST_KEY_AUTO_ADD", "ANSIBLE_PARAMIKO_RECORD_HOST_KEYS",
-                        "ANSIBLE_SSH_COMMON_ARGS", "ANSIBLE_STDOUT_CALLBACK", "VIRTUAL_ENV"])),
+                        "ANSIBLE_SSH_COMMON_ARGS", "ANSIBLE_SSH_ARGS", "ANSIBLE_STDOUT_CALLBACK", "VIRTUAL_ENV"])),
                 env.Keys.ToHashSet());
 
             var withVenv = AnsiblePlaybookSnippetHandler.ChildEnvironment(host, layout, "/opt/venv/bin", "/opt/venv");
@@ -2316,7 +2320,8 @@ public class NocaPhase0RegressionTests
 
     // ═══ 4. secret-authoring tools: human_only, refused before execution, not offered to the model ═══
 
-    public static TheoryData<string> SecretAuthoringTools() => new("set_secret", "create_credential", "update_credential");
+    public static TheoryData<string> SecretAuthoringTools() =>
+        new("set_secret", "create_credential", "update_credential", "create_ai_provider", "update_ai_provider");
 
     [Theory]
     [MemberData(nameof(SecretAuthoringTools))]
@@ -2333,6 +2338,8 @@ public class NocaPhase0RegressionTests
     [InlineData("delete_credential")]
     [InlineData("list_credentials")]
     [InlineData("list_secrets")]
+    [InlineData("delete_ai_provider")]
+    [InlineData("list_ai_providers")]
     public void Tools_that_carry_no_material_keep_their_tier(string tool) =>
         Assert.False(PermissionClassifier.IsHumanOnly(tool));
 
@@ -2341,7 +2348,7 @@ public class NocaPhase0RegressionTests
     public async Task Secret_authoring_tools_are_refused_by_dispatch_before_any_handler_runs(string tool)
     {
         var d = new DispatchRig(tool);
-        var args = JsonOf($$"""{"name":"n","value":"{{Canary}}","password":"{{Canary}}"}""");
+        var args = JsonOf($$"""{"name":"n","value":"{{Canary}}","password":"{{Canary}}","api_key":"{{Canary}}"}""");
 
         Assert.Null(await d.Dispatcher.RequiresConfirmationAsync(tool, args, default));
         var output = await d.Dispatcher.DispatchAsync(tool, args, default);
@@ -2369,6 +2376,12 @@ public class NocaPhase0RegressionTests
         Assert.DoesNotContain("set_secret", offered);
         Assert.DoesNotContain("create_credential", offered);
         Assert.DoesNotContain("update_credential", offered);
+        Assert.DoesNotContain("create_ai_provider", offered);
+        Assert.DoesNotContain("update_ai_provider", offered);
+        foreach (var tool in new[] { "set_secret", "create_credential", "update_credential", "create_ai_provider", "update_ai_provider" })
+            Assert.DoesNotContain(tool, offered);
+        Assert.Contains("delete_ai_provider", offered);
+        Assert.Contains("list_ai_providers", offered);
         Assert.Contains("clear_secret", offered);
         Assert.Contains("list_credentials", offered);
         Assert.Contains("execute_operation", offered);
@@ -2408,6 +2421,8 @@ public class NocaPhase0RegressionTests
                      (IToolHandler)RuntimeHelpers.GetUninitializedObject(typeof(CreateCredentialHandler)),
                      (IToolHandler)RuntimeHelpers.GetUninitializedObject(typeof(UpdateCredentialHandler)),
                      (IToolHandler)RuntimeHelpers.GetUninitializedObject(typeof(SetSecretHandler)),
+                     (IToolHandler)RuntimeHelpers.GetUninitializedObject(typeof(CreateAiProviderHandler)),
+                     (IToolHandler)RuntimeHelpers.GetUninitializedObject(typeof(UpdateAiProviderHandler)),
                  })
         {
             foreach (var p in handler.ParametersSchema.GetProperty("properties").EnumerateObject())
@@ -2505,7 +2520,9 @@ public class NocaPhase0RegressionTests
         /// <summary>A second tool registered in the same dispatcher (of another handler type), when one was given.</summary>
         public IToolHandler? Also { get; }
 
-        public DispatchRig(IToolHandler tool, ICurrentUser? user = null, bool readsAreAutonomous = false, IToolHandler? also = null)
+        /// <param name="learnings">The self-correction engine's learning store (one that finds nothing, by default).</param>
+        public DispatchRig(IToolHandler tool, ICurrentUser? user = null, bool readsAreAutonomous = false, IToolHandler? also = null,
+            ILearningsStore? learnings = null)
         {
             Tool = tool;
             Also = also;
@@ -2524,7 +2541,7 @@ public class NocaPhase0RegressionTests
             Dispatcher = new ToolDispatcher(Registry, services, user ?? new HardeningTestUser("admin"),
                 new PermissionClassifier(NullLogger<PermissionClassifier>.Instance), new OpenGuard(),
                 readsAreAutonomous ? new AllReads() : new NoAutonomy(), Audit,
-                new SelfCorrectionEngine(new NoLearnings(), NullLogger<SelfCorrectionEngine>.Instance),
+                new SelfCorrectionEngine(learnings ?? new NoLearnings(), NullLogger<SelfCorrectionEngine>.Instance),
                 Logs.For<ToolDispatcher>(), Trace);
         }
     }

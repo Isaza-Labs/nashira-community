@@ -143,6 +143,9 @@ public sealed class AnsiblePlaybookSnippetHandler : ISnippetHandler
     /// <summary>The code for targets the inventory could not tell apart: two distinct devices on one address.</summary>
     public const string DuplicateTargetAddressCode = "duplicate_target_address";
 
+    /// <summary>A target's stored password could not be decrypted: the step fails before anything is scanned or started.</summary>
+    public const string DecryptFailedCode = "decrypt_failed";
+
     public async Task<SnippetResult> ExecuteAsync(SnippetRequest request, CancellationToken ct)
     {
         if (!RuntimeInformation.IsOSPlatform(OSPlatform.Linux))
@@ -183,6 +186,15 @@ public sealed class AnsiblePlaybookSnippetHandler : ISnippetHandler
         SnippetRequest request, string playbook, int timeoutSec, CancellationToken deadline, CancellationToken ct)
     {
         var input = request.Input;
+
+        var tmpDir = Path.Combine(TempRoot, $"na-ansible-{Guid.NewGuid():N}");
+        // The play's ssh is pointed at the run's known_hosts by path (KnownHostsOption): a temp root it cannot be given
+        // literally would point it somewhere else, so the step stops here, before any environment or credential is
+        // resolved, host key scanned, file written or process started.
+        if (!KnownHostsPathSupported(tmpDir))
+            return SnippetResult.Fail(
+                "the temp directory's path holds characters the play's ssh would expand (${…} or a control character); "
+                + "the play was not started", UnsupportedTempPathCode);
 
         // The snippet's Python environment, when it names one: ansible-playbook is then
         // the environment's own (ansible-core installed into it), so a playbook can pin
@@ -226,10 +238,10 @@ public sealed class AnsiblePlaybookSnippetHandler : ISnippetHandler
 
         var extraVarsJson = ExtraVarsJson(input);
 
-        var tmpDir = Path.Combine(TempRoot, $"na-ansible-{Guid.NewGuid():N}");
         CreatePrivateDirectory(tmpDir);
         var playbookFile = Path.Combine(tmpDir, "playbook.yml");
         var inventoryFile = Path.Combine(tmpDir, "inventory.yml");
+        var extraVarsFile = Path.Combine(tmpDir, "extra-vars.json");
         // False only while a started child may still be running: the temp dir is never removed from under it.
         var childGone = true;
 
@@ -241,6 +253,9 @@ public sealed class AnsiblePlaybookSnippetHandler : ISnippetHandler
             // Every host's password goes into the inventory as its own host variable — never on the command line
             // or in the environment — in a file created owner-only before anything is written to it.
             await WritePrivateFileAsync(inventoryFile, Inventory(targets), deadline);
+            // The step's resolved inputs reach the play from an owner-only file (`--extra-vars @file`), not on the
+            // command line, where any local user could read them in ps or /proc/<pid>/cmdline.
+            await WritePrivateFileAsync(extraVarsFile, extraVarsJson, deadline);
             // What the play's output is masked for: each host's password and the username that came with it from the
             // stored credential (every Target username does: ResolveTargetsAsync takes both from the credential),
             // in every form Ansible renders text in (PasswordForms). Values under 4 characters are not masked inside
@@ -252,7 +267,7 @@ public sealed class AnsiblePlaybookSnippetHandler : ISnippetHandler
 
             var psi = StartInfo(
                 environment is null ? "ansible-playbook" : Path.Combine(environment.BinDir, "ansible-playbook"),
-                ["-i", inventoryFile, playbookFile, "--extra-vars", extraVarsJson, "-l", "targets"],
+                ["-i", inventoryFile, playbookFile, "--extra-vars", "@" + extraVarsFile, "-l", "targets"],
                 tmpDir,
                 ChildEnvironment(Environment.GetEnvironmentVariables(), layout, environment?.BinDir,
                     environment?.Directory));
@@ -420,8 +435,7 @@ public sealed class AnsiblePlaybookSnippetHandler : ISnippetHandler
             // Two distinct devices on one address: the inventory, the host-key line and the play recap are all keyed
             // by address, so the run could not tell them apart (nor whose credential reached which). Refused before
             // this device's credential is read and before anything starts.
-            if (targets.FirstOrDefault(t => string.Equals(t.Host, device.IpAddress, StringComparison.OrdinalIgnoreCase))
-                is { } sameAddress)
+            if (targets.FirstOrDefault(t => SameAddress(t.Host, device.IpAddress)) is { } sameAddress)
             {
                 _logger.LogWarning("workflow.ansible.duplicate_target_address devices={First},{Second}",
                     sameAddress.Device, device.DeviceName);
@@ -464,14 +478,22 @@ public sealed class AnsiblePlaybookSnippetHandler : ISnippetHandler
                 if (DeviceTrustPolicy.HandsPasswordToPlaybook(credential))
                 {
                     username = credential!.Username;
+                    // Fail closed, as the ssh step does: a password that could not be decrypted is not "no password"
+                    // (the play would run with none and report an authentication failure for a stored secret it
+                    // never tried).
                     try
                     {
                         password = _protector.Decrypt(credential.EncryptedPassword);
                     }
                     catch (Exception ex)
                     {
-                        _logger.LogWarning(ex, "workflow.ansible.decrypt_failed credential={Credential}",
-                            credential.Name);
+                        _logger.LogError(ex, "workflow.ansible.decrypt_failed credential={Credential}", credential.Name);
+                        return (targets, SnippetResult.Fail("failed to decrypt the device credential", DecryptFailedCode));
+                    }
+                    if (password is null && credential.EncryptedPassword is { Length: > 0 })
+                    {
+                        _logger.LogError("workflow.ansible.decrypt_failed credential={Credential}", credential.Name);
+                        return (targets, SnippetResult.Fail("failed to decrypt the device credential", DecryptFailedCode));
                     }
                 }
             }
@@ -541,6 +563,53 @@ public sealed class AnsiblePlaybookSnippetHandler : ISnippetHandler
         return (lines.ToString(), null);
     }
 
+    /// <summary>
+    /// Whether two inventory addresses are one destination: compared as IP addresses where both parse (so
+    /// <c>2001:db8::1</c> and <c>2001:0db8:0:0::1</c>, or <c>10.0.0.1</c> and <c>::ffff:10.0.0.1</c>, are one), else as
+    /// text without case or surrounding space. An IPv6 zone (scope id) is part of the destination: <c>fe80::1%eth0</c>
+    /// and <c>fe80::1%eth1</c> are the same address on two links, so two different zones are two destinations. Zones are
+    /// one when they name the same interface index (as the platform resolves them) or, unresolved, are the same number or
+    /// the same name. An address written without a zone cannot be told apart from the same address with one, so the two
+    /// count as one destination (the run refuses rather than guesses).
+    /// </summary>
+    internal static bool SameAddress(string? a, string? b)
+    {
+        if (a is null || b is null) return a == b;
+        var x = a.Trim();
+        var y = b.Trim();
+        if (TryParseAddress(x, out var ipX, out var zoneX, out var scopeX) && TryParseAddress(y, out var ipY, out var zoneY, out var scopeY))
+            return Canonical(ipX).Equals(Canonical(ipY)) && SameZone(zoneX, scopeX, zoneY, scopeY);
+        return string.Equals(x, y, StringComparison.OrdinalIgnoreCase);
+
+        // The address without its zone, the zone as written, and the interface index the platform resolves it to (0 when
+        // it does not).
+        static bool TryParseAddress(string text, out System.Net.IPAddress ip, out string zone, out long scope)
+        {
+            var bare = text.StartsWith('[') && text.EndsWith(']') ? text[1..^1] : text;
+            var percent = bare.IndexOf('%');
+            zone = percent < 0 ? string.Empty : bare[(percent + 1)..];
+            scope = 0;
+            if (!System.Net.IPAddress.TryParse(percent < 0 ? bare : bare[..percent], out ip!)) return false;
+            if (zone.Length == 0) return true;
+            if (ip.AddressFamily != System.Net.Sockets.AddressFamily.InterNetworkV6) return false;
+            if (System.Net.IPAddress.TryParse(bare, out var withZone)) scope = withZone.ScopeId;
+            return true;
+        }
+
+        // The address bytes alone: IPv4-mapped IPv6 as the IPv4 address; the zone is compared by SameZone.
+        static System.Net.IPAddress Canonical(System.Net.IPAddress ip) => ip.IsIPv4MappedToIPv6 ? ip.MapToIPv4() : ip;
+
+        static bool SameZone(string zoneX, long scopeX, string zoneY, long scopeY)
+        {
+            if (zoneX.Length == 0 || zoneY.Length == 0) return true;
+            if (scopeX != 0 && scopeY != 0) return scopeX == scopeY;
+            if (uint.TryParse(zoneX, System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out var nx)
+                && uint.TryParse(zoneY, System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out var ny))
+                return nx == ny;
+            return string.Equals(zoneX, zoneY, StringComparison.Ordinal);
+        }
+    }
+
     /// <summary>Paths inside the run's temp dir that stand in for the host's own.</summary>
     internal sealed record RunLayout(string Root, string Home, string Temp, string KnownHostsFile, string ConfigFile);
 
@@ -565,7 +634,11 @@ public sealed class AnsiblePlaybookSnippetHandler : ISnippetHandler
             // The run's inventory is YAML, read by the yaml plugin alone: a file it cannot parse fails the play
             // rather than falling through to the INI parser (or running against an empty inventory).
             + "[inventory]\nenable_plugins = yaml\nunparsed_is_failed = True\n\n"
-            + "[paramiko_connection]\nhost_key_auto_add = False\nrecord_host_keys = False\n", ct);
+            + "[paramiko_connection]\nhost_key_auto_add = False\nrecord_host_keys = False\n\n"
+            // No OpenSSH connection multiplexing: Ansible's default ssh_args (ControlMaster=auto, ControlPersist=60s)
+            // leave a background master process per host that outlives the play, its process-tree kill and the
+            // removal of the run's temp dir. -F /dev/null: no user or system ssh_config reaches the run either.
+            + "[ssh_connection]\n" + "ssh_args = " + SshArgs + "\n", ct);
         if (!OperatingSystem.IsWindows())
         {
             File.SetUnixFileMode(ssh, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
@@ -573,6 +646,34 @@ public sealed class AnsiblePlaybookSnippetHandler : ISnippetHandler
         }
         return new RunLayout(root, home, temp, knownHostsFile, config);
     }
+
+    /// <summary>
+    /// The UserKnownHostsFile option as ANSIBLE_SSH_COMMON_ARGS carries it through both of its parsers. Ansible's ssh
+    /// plugin splits the variable with Python's <c>shlex.split</c>, so the whole option is single-quoted for it (a
+    /// <c>'</c> in the path written <c>'"'"'</c>); OpenSSH then splits the option's value into words itself (two spaces
+    /// become one separator, a space before <c>#</c> starts a comment, and several words are several files), so the path
+    /// is double-quoted for it, with <c>\</c> and <c>"</c> escaped, and <c>%</c> written <c>%%</c> (the option expands
+    /// %-tokens). What OpenSSH cannot be told to take literally (a <c>${…}</c>, which it expands from the environment,
+    /// and control characters) is refused before the run starts (<see cref="KnownHostsPathSupported"/>).
+    /// </summary>
+    internal static string KnownHostsOption(string path)
+    {
+        var forOpenSsh = "UserKnownHostsFile=\""
+            + path.Replace("\\", "\\\\", StringComparison.Ordinal).Replace("\"", "\\\"", StringComparison.Ordinal)
+                .Replace("%", "%%", StringComparison.Ordinal)
+            + "\"";
+        return "'" + forOpenSsh.Replace("'", "'\"'\"'", StringComparison.Ordinal) + "'";
+    }
+
+    /// <summary>Whether <see cref="KnownHostsOption"/> can carry the path literally (no <c>${</c>, no control characters).</summary>
+    internal static bool KnownHostsPathSupported(string path) =>
+        !path.Contains("${", StringComparison.Ordinal) && !path.Any(char.IsControl);
+
+    /// <summary>The code for a temp directory whose path the play's ssh could not be given literally.</summary>
+    public const string UnsupportedTempPathCode = "unsupported_temp_path";
+
+    /// <summary>The OpenSSH options every ssh the play starts gets (ansible.cfg and ANSIBLE_SSH_ARGS): no multiplexing.</summary>
+    internal const string SshArgs = "-F /dev/null -o ControlMaster=no -o ControlPersist=no";
 
     // Host variables the child may inherit as they are: what a process needs to find binaries and decode text.
     // Everything else of the backend's environment (ConnectionStrings__*, ASPNETCORE_*, NASHIRA_*, the Data
@@ -614,8 +715,10 @@ public sealed class AnsiblePlaybookSnippetHandler : ISnippetHandler
         env["ANSIBLE_HOST_KEY_CHECKING"] = "True";
         env["ANSIBLE_PARAMIKO_HOST_KEY_AUTO_ADD"] = "False";
         env["ANSIBLE_PARAMIKO_RECORD_HOST_KEYS"] = "False";
+        // The environment wins over ansible.cfg, so the no-multiplexing options are set here as well.
+        env["ANSIBLE_SSH_ARGS"] = SshArgs;
         env["ANSIBLE_SSH_COMMON_ARGS"] =
-            $"-o StrictHostKeyChecking=yes -o UserKnownHostsFile={layout.KnownHostsFile} -o GlobalKnownHostsFile=/dev/null";
+            $"-o StrictHostKeyChecking=yes -o {KnownHostsOption(layout.KnownHostsFile)} -o GlobalKnownHostsFile=/dev/null";
         env["ANSIBLE_STDOUT_CALLBACK"] = "default";
         return env;
     }

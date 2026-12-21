@@ -70,6 +70,12 @@ created with a token baked in ignores every credential it is later pointed at. T
 response flags this as `has_inline_credentials: true`; the fix is to clear those fields,
 not to re-link the credential.
 
+You cannot put material inline yourself: a call that carries a value in `auth_config`'s
+`token`, `password`, `client_secret` or `value`, in an MCP server's `secret_headers`, or in a
+credential-named `headers` entry (`Authorization`, `X-API-Key`, …) is refused before it is
+sent, whether the field is an object or a JSON string. Send the auth *shape* only (`method`,
+`prefix`, `header`) and link a credential the user entered in the Vault.
+
 ## Status
 
 | Status | Means | First thing to check |

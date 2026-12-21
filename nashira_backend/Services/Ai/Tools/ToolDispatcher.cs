@@ -122,8 +122,17 @@ public sealed class ToolDispatcher
     {
         toolName = CanonicalName(toolName);
         if ((await HubTargetAsync(toolName, args, ct)).Visible is not { } call) return null;
-        return JsonSerializer.SerializeToElement(new { args_preview = ArgsPreview.For(call.Args) });
+        return HubPreview(call.Args);
     }
+
+    // What is shown (tool_start) and recorded (the turn's telemetry, the stored tool record) of a hub call: the
+    // informational preview of its arguments, built from the arguments as every record of the turn redacts them
+    // (ToolTelemetry: secret-named values, authentication-container material, JSON-in-a-string read as screening reads
+    // it), and only then given the preview's own redaction and cut. The cut leaves JSON the records can no longer read
+    // as a document, so the material has to be gone before it: a short auth_config value cut loose from its container
+    // would read as ordinary text.
+    private static JsonElement HubPreview(JsonElement args) =>
+        JsonSerializer.SerializeToElement(new { args_preview = ArgsPreview.For(nashira_backend.Services.Ai.Conversation.ToolTelemetry.RedactedArguments(args)) });
 
     /// <summary>
     /// The hub connection a call reaches: visible (the gate's from here on) or hidden (someone else's
@@ -366,7 +375,7 @@ public sealed class ToolDispatcher
 
         var canonical = gate.CanonicalArgs ?? throw new InvalidOperationException("an allowed hub call has canonical arguments");
         if (onHubStart is not null)
-            await onHubStart(JsonSerializer.SerializeToElement(new { args_preview = ArgsPreview.For(canonical) }));
+            await onHubStart(HubPreview(canonical));
 
         var handler = (IToolHandler)_sp.GetRequiredService(entry.HandlerType);
         using var trace = _trace.Begin(TraceEvent.CategoryTool, $"tool.{toolName}", new { tool = toolName, mutating, hub = true });

@@ -196,13 +196,19 @@ internal static class NocaPhase0
             if (linkedAuthMethod is not null)
             {
                 var credentialId = Guid.NewGuid();
+                var oauth = linkedAuthMethod == Credential.AuthMethodOAuth2;
                 Db.Credentials.Add(new Credential
                 {
                     CredentialId = credentialId, Name = "noca-integration-cred", AuthMethod = linkedAuthMethod,
                     Username = "noca-user", IsActive = true,
                     EncryptedPassword = linkedAuthMethod == Credential.AuthMethodPassword ? Encoding.UTF8.GetBytes(linkedMaterial) : null,
-                    EncryptedToken = linkedAuthMethod == Credential.AuthMethodPassword ? null : Encoding.UTF8.GetBytes(linkedMaterial),
+                    EncryptedToken = linkedAuthMethod == Credential.AuthMethodPassword || oauth ? null : Encoding.UTF8.GetBytes(linkedMaterial),
                     ApiKeyHeader = linkedAuthMethod == Credential.AuthMethodApiKey ? linkedApiKeyHeader : null,
+                    // OAuth client credentials: the client secret is the stored material; the access token the grant
+                    // returns (OAuthToken, from the fixture's token service) is what the request carries.
+                    ClientId = oauth ? "noca-client" : null,
+                    EncryptedClientSecret = oauth ? Encoding.UTF8.GetBytes(linkedMaterial) : null,
+                    TokenUrl = oauth ? "https://203.0.113.31/token" : null,
                 });
                 integrationId = Guid.NewGuid();
                 Db.Integrations.Add(new IntegrationEntity
@@ -244,17 +250,31 @@ internal static class NocaPhase0
         public RestOperationExecutor Executor(ISecretResolver? secrets = null) => new(
             Db, new Index(_operations), secrets ?? Secrets, new RedirectRefusalMappingTests.AllowAllGuard(), User, Http,
             _realIntegrationAuth
-                ? new IntegrationAuthApplier(secrets ?? Secrets, new NoOAuth(), Db, Protector, User, Logs.For<IntegrationAuthApplier>())
+                ? new IntegrationAuthApplier(secrets ?? Secrets, OAuth, Db, Protector, User, Logs.For<IntegrationAuthApplier>())
                 : new RedirectRefusalMappingTests.NoAuth(),
             new ConfigurationBuilder().Build(), Logs.For<RestOperationExecutor>());
 
         public void Dispose() => Db.Dispose();
 
-        // The fixture's integrations authenticate with a stored credential, never OAuth: a grant would be a bug.
-        private sealed class NoOAuth : IIntegrationOAuthTokenService
+        /// <summary>
+        /// The access token the fixture's OAuth grant returns (an integration linked to an oauth2 credential): the
+        /// value the request's Bearer header carries. Only an oauth2-linked rig asks for one; any other grant throws.
+        /// </summary>
+        public const string OAuthToken = "noca-oauth-access-" + Canary;
+
+        public FixedOAuth OAuth { get; } = new();
+
+        internal sealed class FixedOAuth : IIntegrationOAuthTokenService
         {
+            public int Grants;
             public Task<string> GetAccessTokenAsync(IntegrationEntity integration, IntegrationAuthConfig auth, ICurrentUser caller,
-                CancellationToken ct) => throw new InvalidOperationException("no OAuth grant is expected in this fixture");
+                CancellationToken ct)
+            {
+                if (auth.Method != IntegrationAuthConfig.MethodOAuthClientCredentials)
+                    throw new InvalidOperationException("no OAuth grant is expected for a non-OAuth integration");
+                Interlocked.Increment(ref Grants);
+                return Task.FromResult(OAuthToken);
+            }
             public void Invalidate(Guid integrationId) { }
         }
 
@@ -318,6 +338,11 @@ internal static class NocaPhase0
         public Func<string?, string>? Reply;
         /// <summary>The media type the reply is sent as.</summary>
         public string ReplyMediaType = "application/json";
+        /// <summary>
+        /// When set, the response headers, given the request's headers, INSTEAD of the echo headers: a test can make the
+        /// headers carry only an encoded form of what was sent, so their masking is told apart from the plain echo's.
+        /// </summary>
+        public Func<IReadOnlyDictionary<string, string>, IEnumerable<KeyValuePair<string, string>>>? ReplyHeaders;
 
         public HttpClient CreateClient(string name) => new(new Transport(this));
 
@@ -348,6 +373,11 @@ internal static class NocaPhase0
                 {
                     Content = new StringContent(body, Encoding.UTF8, owner.ReplyMediaType),
                 };
+                if (owner.ReplyHeaders is { } replyHeaders)
+                {
+                    foreach (var (name, value) in replyHeaders(headers)) response.Headers.TryAddWithoutValidation(name, value);
+                    return response;
+                }
                 response.Headers.TryAddWithoutValidation("X-Echo-Auth", owner.LastAuthorization ?? "none");
                 // The request line and every request header, back in response headers too.
                 response.Headers.TryAddWithoutValidation("X-Echo-Uri", request.RequestUri?.AbsoluteUri ?? "none");

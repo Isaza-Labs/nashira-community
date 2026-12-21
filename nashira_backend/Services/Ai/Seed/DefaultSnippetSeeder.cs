@@ -781,7 +781,7 @@ public static class DefaultSnippetSeeder
                 + "address outside inventory), environment-gated like ssh. Every target needs a pinned "
                 + "SSH host-key fingerprint (an ssh step or device_connect run pins it): the key the "
                 + "device presents is verified against the pin before the play starts. The resolved "
-                + "input travels as --extra-vars; keys named ansible_* are refused. The baseline body "
+                + "input travels as --extra-vars (from an owner-only file, never on the command line); keys named ansible_* are refused. The baseline body "
                 + "only gathers facts — replace it. Linux worker only; needs ansible-playbook (ansible-core "
                 + "in the snippet's Python environment) and, for the device password, the ssh connection "
                 + "plugin's sshpass and OpenSSH client (both in the backend image).",
@@ -877,6 +877,7 @@ public static class DefaultSnippetSeeder
         }
 
         var repaired = await RepairBrokenPythonBaselineAsync(db, logger, now, ct);
+        repaired += await RefreshObsoleteBaselineMetadataAsync(db, logger, now, ct);
 
         if (added == 0 && repaired == 0)
         {
@@ -917,6 +918,80 @@ public static class DefaultSnippetSeeder
         }
 
         return rows.Count;
+    }
+
+    // Baseline descriptions and input schemas an earlier build shipped, which now describe behaviour that is gone
+    // (NOCA Phase 0): the REST baseline said ${secret:…} references resolve in the step's arguments (they are refused
+    // there), and the Ansible baseline offered a literal `host` outside inventory (refused: `host` names an inventory
+    // device by IP, which needs a pinned host key). Seeding is idempotent by slug, so a redeploy alone never replaces
+    // them, and an agent reading the catalogue would keep authoring what is now refused.
+    //
+    // Narrow on purpose, like the python repair: a field is refreshed only while it is still exactly the old shipped
+    // text (a schema compared as JSON, so whitespace does not matter). An operator who edited a baseline keeps it.
+    private static readonly (string Slug, string? OldDescription, string? OldInputSchemaJson)[] ObsoleteBaselineMetadata =
+    [
+        ("baseline-catalogued-api-call",
+            "Invokes one operation from a registered API spec through the REST executor, "
+                + "which resolves the spec, its base URL, the linked integration's credentials and any "
+                + "${secret:…} references. Give it `operation_id` plus optional `path_params`, "
+                + "`query_params` and `body`. Declared requires_compensation because the handler cannot "
+                + "know whether the operation reads or writes — lower it on a copy that wraps a GET.",
+            null),
+        ("baseline-ansible-playbook",
+            "Runs the snippet's YAML playbook against one target: `device` (inventory "
+                + "name or IP, environment-gated like ssh) or a literal `host`. The resolved input "
+                + "travels as --extra-vars. The baseline body only gathers facts — replace it. "
+                + "Linux worker only; needs ansible-playbook installed.",
+            """
+                {"type":"object","properties":{
+                  "device":{"type":"string","description":"Inventory device name or IP"},
+                  "host":{"type":"string","description":"Literal target outside inventory"},
+                  "playbook":{"type":"string","description":"Inline YAML override; normally the snippet's code"}}}
+                """),
+    ];
+
+    internal static async Task<int> RefreshObsoleteBaselineMetadataAsync(
+        AppDbContext db, ILogger logger, DateTime now, CancellationToken ct)
+    {
+        var slugs = ObsoleteBaselineMetadata.Select(o => o.Slug).ToList();
+        var rows = await db.Snippets.Where(s => slugs.Contains(s.Slug)).ToListAsync(ct);
+        var refreshed = 0;
+        foreach (var row in rows)
+        {
+            var (_, oldDescription, oldSchema) = ObsoleteBaselineMetadata.First(o => o.Slug == row.Slug);
+            var template = Templates.First(t => t.Slug == row.Slug);
+            var changed = false;
+            if (oldDescription is not null && string.Equals(row.Description, oldDescription, StringComparison.Ordinal))
+            {
+                row.Description = template.Description;
+                changed = true;
+            }
+            if (oldSchema is not null && SameJson(row.InputSchemaJson, oldSchema))
+            {
+                row.InputSchemaJson = template.InputSchemaJson;
+                changed = true;
+            }
+            if (!changed) continue;
+            row.UpdatedAt = now;
+            refreshed++;
+            logger.LogInformation("snippets.seed.metadata_refreshed snippet_id={SnippetId} slug={Slug}", row.SnippetId, row.Slug);
+        }
+        return refreshed;
+    }
+
+    private static bool SameJson(string? a, string b)
+    {
+        if (string.IsNullOrWhiteSpace(a)) return false;
+        try
+        {
+            using var x = System.Text.Json.JsonDocument.Parse(a);
+            using var y = System.Text.Json.JsonDocument.Parse(b);
+            return System.Text.Json.JsonElement.DeepEquals(x.RootElement, y.RootElement);
+        }
+        catch (System.Text.Json.JsonException)
+        {
+            return false;
+        }
     }
 
     private static string UniqueName(string baseName, IReadOnlySet<string> taken)
