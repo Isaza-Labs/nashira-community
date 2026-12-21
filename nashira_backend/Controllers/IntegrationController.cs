@@ -207,11 +207,11 @@ public class IntegrationController : ControllerBase
         // Slugs taken in the new row's audience (everyone's, deleted rows included), and the caller's own
         // private ones so they never see two rows with one slug; never someone else's private slug, which
         // would show through the suffix.
-        var signedIn = _user.IsAuthenticated;
-        var callerId = signedIn ? _user.UserId : Guid.Empty;
+        var owns = ConnectionAccess.OwnerIdentity(_user) is not null;
+        var callerId = ConnectionAccess.OwnerIdentity(_user) ?? Guid.Empty;
         var takenSlugs = await _db.Integrations
             .Where(i => !(i.Origin == Data.Models.ConnectionOrigin.Hub && i.Visibility == Data.Models.ConnectionVisibility.OwnerOnly)
-                        || (signedIn && i.OwnerUserId == callerId))
+                        || (owns && i.OwnerUserId == callerId))
             .Select(i => i.Slug).ToListAsync(ct);
         var taken = new HashSet<string>(takenSlugs, StringComparer.OrdinalIgnoreCase);
 

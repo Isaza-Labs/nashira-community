@@ -8,6 +8,7 @@ using nashira_backend.Services.Integration;
 using nashira_backend.Services.Net;
 using nashira_backend.Services.Workflow;
 using nashira_backend.Services.Ai.Enforcement;
+using nashira_backend.Services.Ai.RestExecutor;
 
 namespace nashira_backend.Services.Worker.Handlers;
 
@@ -151,13 +152,15 @@ public sealed class IntegrationActionSnippetHandler : ISnippetHandler
         if (!action.Enabled)
             return SnippetResult.Fail($"action '{action.Name}' is disabled on '{integration.Name}'", "disabled");
 
-        // Build the URL from the catalogued path.
+        // Build the URL from the catalogued path, as the REST executor builds it.
         // Each reference resolved once; what it resolved to is recorded on the request below, so a response that echoes
-        // the request line has it masked.
+        // the request line has it masked. A value resolved into the base URL's query is percent-encoded there (it stays
+        // one query value whatever characters it holds), and the base URL is not trimmed as a whole: a "/" ending its
+        // query belongs to the query.
         var baseUrlSecrets = new List<string>();
-        var baseUrl = (await SecretResolver.SubstituteRecordingAsync(
-            _secrets, integration.BaseUrl ?? string.Empty, allowSessionRefs: false, baseUrlSecrets, ct)).TrimEnd('/');
-        if (baseUrl.Length == 0)
+        var baseUrl = await SecretResolver.SubstituteUrlRecordingAsync(
+            _secrets, integration.BaseUrl ?? string.Empty, allowSessionRefs: false, baseUrlSecrets, ct);
+        if (baseUrl.Trim().TrimEnd('/').Length == 0)
             return SnippetResult.Fail($"integration '{integration.Name}' has no base_url", "not_configured");
 
         // `params` / `query` are the contract's keys (workflow.v1 snippets/SPEC.md);
@@ -175,7 +178,8 @@ public sealed class IntegrationActionSnippetHandler : ISnippetHandler
             return SnippetResult.Fail(
                 $"action '{action.Name}' needs params for {string.Join(", ", unresolved)}", "bad_input");
 
-        var url = baseUrl + (path.StartsWith('/') ? path : "/" + path) + Query(queryParams);
+        // The base path and the action's path joined, then the base URL's own query, the path's and the parameters'.
+        var url = RestOperationExecutor.CombineUrl(baseUrl.Trim(), path, QueryPairs(queryParams));
 
         try
         {
@@ -415,17 +419,18 @@ public sealed class IntegrationActionSnippetHandler : ISnippetHandler
         && await _gate.IsHiddenAsync(new HubToolCall(new ConnectionRef(Data.Models.ConnectionKind.Api, i.IntegrationId, i.Name, i.OwnerUserId,
             i.Visibility, i.TrustState, i.Origin, i.Enabled), string.Empty, default, string.Empty, default), ct);
 
-    private static string Query(JsonElement queryParams)
+    // The query parameters, unencoded (CombineUrl encodes each name and value); a null one is left out.
+    private static List<KeyValuePair<string, string>> QueryPairs(JsonElement queryParams)
     {
-        if (queryParams.ValueKind != JsonValueKind.Object) return string.Empty;
-        var parts = new List<string>();
+        var parts = new List<KeyValuePair<string, string>>();
+        if (queryParams.ValueKind != JsonValueKind.Object) return parts;
         foreach (var p in queryParams.EnumerateObject())
         {
             if (p.Value.ValueKind is JsonValueKind.Null or JsonValueKind.Undefined) continue;
             var value = p.Value.ValueKind == JsonValueKind.String ? p.Value.GetString() : p.Value.ToString();
-            parts.Add($"{Uri.EscapeDataString(p.Name)}={Uri.EscapeDataString(value ?? string.Empty)}");
+            parts.Add(KeyValuePair.Create(p.Name, value ?? string.Empty));
         }
-        return parts.Count == 0 ? string.Empty : "?" + string.Join("&", parts);
+        return parts;
     }
 
     // The contract's portable output carries the response headers beside the body.

@@ -214,9 +214,14 @@ public sealed class IntegrationOAuthTokenService : IIntegrationOAuthTokenService
         // own check to every lookup.
         // An unauthenticated background caller has no identity to carry over; it stays
         // unbound and anonymous, which the resolver denies for any stored-secret lookup.
+        // A caller acting for others stays so in the child scope (as SubflowRunner carries it): the resolver there
+        // must not reach the bound user's owner-only integrations either.
         if (caller.IsAuthenticated)
-            scope.ServiceProvider.GetRequiredService<MutableCurrentUser>()
-                .Bind(caller.UserId, caller.Username, caller.Roles);
+        {
+            var childUser = scope.ServiceProvider.GetRequiredService<MutableCurrentUser>();
+            childUser.Bind(caller.UserId, caller.Username, caller.Roles);
+            if (caller.ActsForOthers) childUser.MarkActingForOthers();
+        }
         var secrets = scope.ServiceProvider.GetRequiredService<ISecretResolver>();
 
         // Records whether this grant touched the stored-secret store; nested scopes taint

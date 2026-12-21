@@ -328,8 +328,10 @@ public class ReloadVisibilityTests
     internal sealed record ApiWorld(SetWatchDb Db, Func<AppDbContext> Other, Kit.User Me, TwoOperationIndex Index);
 
     // A shared hub integration someone else owns, with a credential, its spec, both operations pinned as the gate
-    // pins them and granted to the caller.
-    internal static async Task<ApiWorld> ApiWorldAsync(bool withIntegration = true)
+    // pins them and granted to the caller. By default its auth_config carries an inline token, which overrides the
+    // linked credential's (so the credential is read but never decrypted or sent); with `inlineToken: false` the
+    // integration only names the method and the linked credential supplies the token that is sent.
+    internal static async Task<ApiWorld> ApiWorldAsync(bool withIntegration = true, bool inlineToken = true)
     {
         var (db, other) = SetWatchDb.Create();
         var owner = Kit.NewUser("operator");
@@ -345,7 +347,8 @@ public class ReloadVisibilityTests
             {
                 IntegrationId = Low, Name = "example-api", Slug = "example-api", Type = "generic", BaseUrl = "https://api.example.test",
                 IsActive = true, Enabled = true, Origin = ConnectionOrigin.Hub, OwnerUserId = owner.UserId, Visibility = ConnectionVisibility.Shared,
-                AuthCredentialId = CredentialId, AuthConfig = """{"token":"integration-secret"}""",
+                AuthCredentialId = CredentialId,
+                AuthConfig = inlineToken ? """{"token":"integration-secret"}""" : """{"method":"bearer"}""",
             });
             db.AiApiSpecs.Add(new AiApiSpec
             {

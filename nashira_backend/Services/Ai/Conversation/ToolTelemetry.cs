@@ -185,7 +185,10 @@ public static class ToolTelemetry
                                    && p.Value.ValueKind is not (JsonValueKind.Null or JsonValueKind.True or JsonValueKind.False);
                     // A name that is itself credential-shaped is not kept either (numbered, so the object stays valid).
                     var name = p.Name;
-                    if (Enforcement.ArgScreening.SensitiveValue(name))
+                    // So is a name the string rule would change (an escaped or JSON-shaped name holding an auth_config,
+                    // a secret-named pair or a credential shape), read as a value at this depth is.
+                    if (Enforcement.ArgScreening.SensitiveValue(name)
+                        || !string.Equals(RedactString(name, depth + 1, Enforcement.SecretRedaction.AuthContainer.None), name, StringComparison.Ordinal))
                     {
                         name = $"{RedactedMarker}#{obj.Count + 1}";
                         redacted = true;

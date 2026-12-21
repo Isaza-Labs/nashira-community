@@ -461,26 +461,10 @@ try
         .AddAuthentication(JwtBearerDefaults.AuthenticationScheme)
         .AddJwtBearer(options =>
         {
-            options.TokenValidationParameters = new TokenValidationParameters
-            {
-                ValidateIssuer = true,
-                ValidateAudience = true,
-                ValidateLifetime = true,
-                ValidateIssuerSigningKey = true,
-                ValidIssuer = jwt!.Issuer,
-                ValidAudience = jwt.Audience,
-                IssuerSigningKey = new SymmetricSecurityKey(Encoding.UTF8.GetBytes(jwt.Key)),
-                ClockSkew = TimeSpan.FromSeconds(30),
-            };
+            options.TokenValidationParameters = ApiAuthentication.TokenValidation(jwt!);
         });
 
-    builder.Services.AddAuthorization(options =>
-    {
-        options.AddPolicy("Admin", p => p.RequireRole("admin"));
-        options.AddPolicy("Operator", p => p.RequireRole("admin", "operator"));
-        options.AddPolicy("Viewer", p => p.RequireAuthenticatedUser());
-        options.FallbackPolicy = new AuthorizationPolicyBuilder().RequireAuthenticatedUser().Build();
-    });
+    builder.Services.AddAuthorization(ApiAuthentication.Policies);
 
     // ── HTTP surface ──────────────────────────────────────────────
     // Filter order is not registration order: the module gate is a resource filter, so
@@ -494,6 +478,8 @@ try
         // never meant to run it.
         options.Conventions.Add(new ModuleControllerConvention());
         options.Filters.Add<ModuleAvailabilityFilter>();
+        // A principal acting for others (a run's loopback token) changes nothing and reads nothing personal.
+        options.Filters.Add<nashira_backend.Services.Identity.ActingForOthersFilter>();
         options.Filters.Add<AuditMutationFilter>();
     });
 

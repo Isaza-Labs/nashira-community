@@ -71,8 +71,8 @@ public class SubflowCallerAndPrivacyTests
     }
 
     // A parent acting for others (it reached content another user wrote) hands that on to the child's scope: the
-    // child's caller acts for others too, and so does a self-API request authenticated with the session token the
-    // child lends. A parent that does not is the control.
+    // child's caller acts for others too, and is refused the session token a self-API call would carry. A parent that
+    // does not is the control: its child lends an untainted token.
     [Theory]
     [InlineData(true)]
     [InlineData(false)]
@@ -88,7 +88,9 @@ public class SubflowCallerAndPrivacyTests
         using var probe = JsonDocument.Parse(Step(result, "sub").Output!);
         var seen = FindProbe(probe.RootElement) ?? throw new Xunit.Sdk.XunitException("no probe output: " + Step(result, "sub").Output);
         Assert.Equal(parentActsForOthers, seen.GetProperty("acts_for_others").GetBoolean());
-        Assert.Equal(parentActsForOthers, seen.GetProperty("loopback_acts_for_others").GetBoolean());
+        // A child acting for others is refused the session token (R4-B1); one that is not gets an untainted token.
+        Assert.Equal(parentActsForOthers, seen.GetProperty("token_refused").GetBoolean());
+        Assert.False(seen.GetProperty("loopback_acts_for_others").GetBoolean());
         Assert.Equal(!parentActsForOthers, seen.GetProperty("loopback_owner_identity").GetBoolean());
     }
 
@@ -378,7 +380,19 @@ public class SubflowCallerAndPrivacyTests
 
         public async Task<SnippetResult> ExecuteAsync(SnippetRequest request, CancellationToken ct)
         {
-            var token = await secrets.SubstituteAsync(SecretResolver.SessionJwtRef, allowSessionRefs: true, ct);
+            string token;
+            try { token = await secrets.SubstituteAsync(SecretResolver.SessionJwtRef, allowSessionRefs: true, ct); }
+            catch (nashira_backend.Exceptions.ForbiddenException ex) when (ex.Code == SecretResolver.AccessDeniedCode)
+            {
+                return SnippetResult.Ok(new
+                {
+                    probe = new
+                    {
+                        acts_for_others = user.ActsForOthers, token_refused = true,
+                        loopback_acts_for_others = false, loopback_owner_identity = false,
+                    },
+                }, StepChange.Unchanged);
+            }
             var validated = await new Microsoft.IdentityModel.JsonWebTokens.JsonWebTokenHandler { MapInboundClaims = true }.ValidateTokenAsync(
                 token, new Microsoft.IdentityModel.Tokens.TokenValidationParameters
                 {
@@ -396,6 +410,7 @@ public class SubflowCallerAndPrivacyTests
                 probe = new
                 {
                     acts_for_others = user.ActsForOthers,
+                    token_refused = false,
                     loopback_acts_for_others = loopback.ActsForOthers,
                     loopback_owner_identity = nashira_backend.Services.Ai.Enforcement.ConnectionAccess.OwnerIdentity(loopback) is not null,
                 },

@@ -7,6 +7,7 @@ using nashira_backend.Services.Security;
 using nashira_backend.Data.DTos.Auth;
 using nashira_backend.Services.Audit;
 using nashira_backend.Services.Auth;
+using nashira_backend.Services.Identity;
 using System.Text.Json;
 using Microsoft.EntityFrameworkCore;
 using nashira_backend.Data.Db;
@@ -61,6 +62,7 @@ public class AuthController : ControllerBase
 
     [HttpGet("me")]
     [Authorize(Policy = "Viewer")]
+    [PersonalRead]
     [EnableRateLimiting(RateLimitingConfiguration.AuthGeneric)]
     public Task<ActionResult<MeResponse>> Me(CancellationToken ct)
         => _auth.MeAsync(CurrentUserId(), ct);

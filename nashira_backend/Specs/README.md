@@ -24,7 +24,9 @@ URL: the executor resolves it per call from `Ai:SelfBaseUrl` (default
 carry `auth_type: bearer` with the reference `${secret:session:current:jwt}`, which
 resolves to the token of the user the agent is talking to — the agent calls the API as
 that user, so every per-user permission check applies unchanged. No stored service token
-is needed, and nothing has to be added to the secret store.
+is needed, and nothing has to be added to the secret store. A triggered run acting for
+others (one that reached content another user last saved) is refused the session token:
+its call fails with `secret_access_denied` before anything is sent.
 
 ## Conventions
 

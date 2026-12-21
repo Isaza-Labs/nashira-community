@@ -273,13 +273,20 @@ public class CredentialReloadTests
             NullLogger<RestOperationExecutor>.Instance);
 
     [Theory]
-    [InlineData("none")]
-    [InlineData("hide")]
-    [InlineData("deactivate")]
-    [InlineData("delete")]
-    public async Task The_rest_executor_applies_an_integrations_linked_credential_only_while_it_is_still_there_for_the_caller(string change)
+    [InlineData("none", true)]
+    [InlineData("hide", true)]
+    [InlineData("deactivate", true)]
+    [InlineData("delete", true)]
+    [InlineData("none", false)]
+    [InlineData("hide", false)]
+    [InlineData("deactivate", false)]
+    [InlineData("delete", false)]
+    public async Task The_rest_executor_applies_an_integrations_linked_credential_only_while_it_is_still_there_for_the_caller(string change, bool inlineToken)
     {
-        var world = await World.ApiWorldAsync();
+        // Both fixture modes. With an inline token the linked credential is overridden (R4-SF4): its row is still read
+        // (and a change just before that read still answers as a missing integration), but it is never decrypted.
+        // Without one the credential supplies the token that is sent: unchanged, it is decrypted once and applied.
+        var world = await World.ApiWorldAsync(inlineToken: inlineToken);
         await using var _db = world.Db;
         var empty = await World.ApiWorldAsync(withIntegration: false);
         await using var _empty = empty.Db;
@@ -297,7 +304,7 @@ public class CredentialReloadTests
         if (change == "none")
         {
             Assert.True(result.Success, result.Error);
-            Assert.Equal(1, protector.Decrypts);
+            Assert.Equal(inlineToken ? 0 : 1, protector.Decrypts);
             Assert.Equal(1, http.Requests);
             return;
         }
@@ -311,13 +318,20 @@ public class CredentialReloadTests
     }
 
     [Theory]
-    [InlineData("none")]
-    [InlineData("hide")]
-    [InlineData("deactivate")]
-    [InlineData("delete")]
-    public async Task A_health_check_applies_an_integrations_linked_credential_only_while_it_is_still_there_for_the_caller(string change)
+    [InlineData("none", true)]
+    [InlineData("hide", true)]
+    [InlineData("deactivate", true)]
+    [InlineData("delete", true)]
+    [InlineData("none", false)]
+    [InlineData("hide", false)]
+    [InlineData("deactivate", false)]
+    [InlineData("delete", false)]
+    public async Task A_health_check_applies_an_integrations_linked_credential_only_while_it_is_still_there_for_the_caller(string change, bool inlineToken)
     {
-        var world = await World.ApiWorldAsync();
+        // Both fixture modes. With an inline token the linked credential is overridden (R4-SF4): its row is still read
+        // (and a change just before that read still answers as a missing integration), but it is never decrypted.
+        // Without one the credential supplies the token that is sent: unchanged, it is decrypted once and applied.
+        var world = await World.ApiWorldAsync(inlineToken: inlineToken);
         await using var _db = world.Db;
         var integration = await world.Db.Integrations.AsNoTracking().SingleAsync(i => i.IntegrationId == Low);
         var (protector, http) = (new CountingProtector(), new World.OkHttp());
@@ -330,7 +344,8 @@ public class CredentialReloadTests
         {
             var health = await checker.CheckAsync(integration, default);
             Assert.Equal(IntegrationEntity.StatusHealthy, health.Status);
-            Assert.Equal(1, protector.Decrypts);
+            Assert.True(world.Db.Fired);
+            Assert.Equal(inlineToken ? 0 : 1, protector.Decrypts);
             Assert.Equal(1, http.Requests);
             return;
         }

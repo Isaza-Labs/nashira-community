@@ -561,8 +561,8 @@ public static class ArgScreening
     /// Whether a string past the inspection limits (<see cref="Embedded.PastLimits"/>), read as the JSON document it may
     /// be, holds something the text rule (<c>SecretRedaction.RedactText</c>) cannot be relied on to find in its raw
     /// text: a property name that is secret-named (<paramref name="secretName"/>, or SecretRedaction's own list), an
-    /// authentication container, or credential-shaped; a name that does not decode; or a string value that is escaped
-    /// or itself JSON-shaped and that <paramref name="valueChanges"/> (given the value decoded, and its depth counted as
+    /// authentication container, or credential-shaped; a name that does not decode; or a string value or name that is
+    /// escaped or itself JSON-shaped and that <paramref name="valueChanges"/> (given it decoded, and its depth counted as
     /// <see cref="MaxDepth"/> counts it from <paramref name="depth"/>, the string's own) says redaction would change.
     /// The read is a forward-only reader with no depth bound and no recursion of its own, so it is linear in the text
     /// whatever its size or nesting; a value it hands on is shorter than the text. Text that does not read as JSON
@@ -600,6 +600,10 @@ public static class ArgScreening
                         if (secretName(name) || SecretRedaction.SensitiveName(name)
                             || SecretRedaction.AuthContainerOf(name) != SecretRedaction.AuthContainer.None
                             || SensitiveValue(name))
+                            return true;
+                        // A name is text too: one written with escapes, or itself a JSON document (a whole auth_config
+                        // spelled as a property name), is not in the raw text as it reads, so it is checked as a value is.
+                        if ((reader.ValueIsEscaped || JsonShaped(name)) && valueChanges(name, depth + 1 + reader.CurrentDepth))
                             return true;
                         break;
                     }
@@ -756,10 +760,13 @@ public static class ArgScreening
             if (strict) return true;
             k = text.Length;
         }
-        if (k < text.Length && text[k] == ':')
-            return secretName(decoded) || SecretRedaction.SensitiveName(decoded)
-                   || SecretRedaction.AuthContainerOf(decoded) != SecretRedaction.AuthContainer.None
-                   || SensitiveValue(decoded);
+        // A name that is secret-named, an authentication container or credential-shaped is material. Any other name is
+        // then read as a value is: one written with escapes or itself JSON-shaped hides from the text rule just the same.
+        if (k < text.Length && text[k] == ':'
+            && (secretName(decoded) || SecretRedaction.SensitiveName(decoded)
+                || SecretRedaction.AuthContainerOf(decoded) != SecretRedaction.AuthContainer.None
+                || SensitiveValue(decoded)))
+            return true;
         return (escaped || JsonShaped(decoded)) && valueChanges(decoded, depth + 1);
     }
 

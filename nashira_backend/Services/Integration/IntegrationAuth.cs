@@ -118,7 +118,18 @@ public static class IntegrationCredentialAuth
     // already present in the config win, so an integration can override anything
     // non-secret without detaching from the credential.
     public static IntegrationAuthConfig Merge(
-        IntegrationAuthConfig? shape, CredentialEntity credential, ISecretProtector protector)
+        IntegrationAuthConfig? shape, CredentialEntity credential, ISecretProtector protector) =>
+        Merge(shape, credential, protector, out _);
+
+    /// <summary>
+    /// <see cref="Merge(IntegrationAuthConfig?, CredentialEntity, ISecretProtector)"/>, decrypting a secret field of the
+    /// credential (its password, token or client secret) only when that field is what the effective method sends and the
+    /// config leaves it empty. <paramref name="suppliedMaterial"/> says whether one was: false when inline auth_config
+    /// material overrides the credential's, or the effective method does not use it (a token credential linked to a
+    /// basic-auth config, an SSH key) — the link then contributes no stored material to the request.
+    /// </summary>
+    public static IntegrationAuthConfig Merge(
+        IntegrationAuthConfig? shape, CredentialEntity credential, ISecretProtector protector, out bool suppliedMaterial)
     {
         var cfg = new IntegrationAuthConfig
         {
@@ -136,27 +147,42 @@ public static class IntegrationCredentialAuth
 
         if (string.IsNullOrWhiteSpace(cfg.Method))
             cfg.Method = MethodFor(credential.AuthMethod);
+        var method = cfg.ResolvedMethod();
+
+        var supplied = false;
+        // A secret field: decrypted only where the config leaves it empty and the effective method sends it. Basic sends
+        // the password only with a username (IntegrationAuthApplier.ApplyAsync sends no header without one), so with no
+        // username from the config or the credential the linked password is not sent, not decrypted and taints nothing.
+        // The credential's username is merged before its password, so cfg.Username is the effective one here.
+        string? Material(string? preferred, string field, byte[]? encrypted)
+        {
+            if (!string.IsNullOrWhiteSpace(preferred) || !Sends(method, field)) return preferred;
+            if (method == IntegrationAuthConfig.MethodBasic && string.IsNullOrEmpty(cfg.Username)) return preferred;
+            var value = protector.Decrypt(encrypted);
+            if (!string.IsNullOrEmpty(value)) supplied = true;
+            return value;
+        }
 
         switch ((credential.AuthMethod ?? string.Empty).Trim().ToLowerInvariant())
         {
             case CredentialEntity.AuthMethodPassword:
                 cfg.Username = Fallback(cfg.Username, credential.Username);
-                cfg.Password = Fallback(cfg.Password, protector.Decrypt(credential.EncryptedPassword));
+                cfg.Password = Material(cfg.Password, nameof(IntegrationAuthConfig.Password), credential.EncryptedPassword);
                 break;
 
             case CredentialEntity.AuthMethodToken:
-                cfg.Token = Fallback(cfg.Token, protector.Decrypt(credential.EncryptedToken));
+                cfg.Token = Material(cfg.Token, nameof(IntegrationAuthConfig.Token), credential.EncryptedToken);
                 cfg.Username = Fallback(cfg.Username, credential.Username);
                 break;
 
             case CredentialEntity.AuthMethodApiKey:
-                cfg.Token = Fallback(cfg.Token, protector.Decrypt(credential.EncryptedToken));
+                cfg.Token = Material(cfg.Token, nameof(IntegrationAuthConfig.Token), credential.EncryptedToken);
                 cfg.Header = Fallback(cfg.Header, credential.ApiKeyHeader);
                 break;
 
             case CredentialEntity.AuthMethodOAuth2:
                 cfg.ClientId = Fallback(cfg.ClientId, credential.ClientId);
-                cfg.ClientSecret = Fallback(cfg.ClientSecret, protector.Decrypt(credential.EncryptedClientSecret));
+                cfg.ClientSecret = Material(cfg.ClientSecret, nameof(IntegrationAuthConfig.ClientSecret), credential.EncryptedClientSecret);
                 cfg.TokenUrl = Fallback(cfg.TokenUrl, credential.TokenUrl);
                 cfg.Scope = Fallback(cfg.Scope, credential.Scopes);
                 break;
@@ -164,8 +190,20 @@ public static class IntegrationCredentialAuth
             // `key`: nothing to contribute to an HTTP request.
         }
 
+        suppliedMaterial = supplied;
         return cfg;
     }
+
+    // Whether the method (IntegrationAuthApplier.ApplyAsync) sends the secret field: token, bearer and api_key send the
+    // token; basic the password; an OAuth grant the client secret; none nothing.
+    private static bool Sends(string method, string field) => method switch
+    {
+        IntegrationAuthConfig.MethodToken or IntegrationAuthConfig.MethodBearer or IntegrationAuthConfig.MethodApiKey =>
+            field == nameof(IntegrationAuthConfig.Token),
+        IntegrationAuthConfig.MethodBasic => field == nameof(IntegrationAuthConfig.Password),
+        IntegrationAuthConfig.MethodOAuthClientCredentials => field == nameof(IntegrationAuthConfig.ClientSecret),
+        _ => false,
+    };
 
     private static string? Fallback(string? preferred, string? candidate) =>
         string.IsNullOrWhiteSpace(preferred) ? candidate : preferred;
@@ -314,12 +352,13 @@ public sealed class IntegrationAuthApplier : IIntegrationAuthApplier
                         "clear those fields from auth_config to fall back to the credential",
                         integration.Name, credentialId);
 
-                auth = IntegrationCredentialAuth.Merge(auth, credential, _protector);
-                // The linked credential's material was decrypted from the credential store for this request (its
-                // password, token or API key, or the client secret an OAuth grant is made with): stored material, which
-                // taints the execution as a resolved secret reference does, so a step that sends it has its output
-                // withheld like any other step that used a stored secret.
-                SecretResolutionScope.MarkResolved();
+                auth = IntegrationCredentialAuth.Merge(auth, credential, _protector, out var suppliedMaterial);
+                // When the linked credential's material was decrypted from the credential store for this request (its
+                // password, token or API key, or the client secret an OAuth grant is made with, where the effective
+                // method sends it and auth_config does not override it): stored material, which taints the execution
+                // as a resolved secret reference does, so a step that sends it has its output withheld like any other
+                // step that used a stored secret. A link that supplies nothing (overridden inline) taints nothing.
+                if (suppliedMaterial) SecretResolutionScope.MarkResolved();
             }
         }
 

@@ -287,12 +287,31 @@ closed. **Read the compatibility notes before upgrading.**
   calls exceed 128,000), and the tool record replayed to later turns keeps 120.
   Every tool call is replayed to the model with its arguments redacted this way, whatever the
   tool, and the result a conversation keeps for later turns is screened before it is cut.
-- **A run acting for others stays so in subflows and self-API calls.** A triggered run that
-  reached content another user wrote (it no longer uses the trigger creator's owner-only
-  connections or personal grants) hands that on to every subflow it calls, and the session
-  token it lends to a self-API call (`${secret:session:current:jwt}`) carries an
-  `acts_for_others` claim, so the API request authenticated with it is restricted the same way.
-  Such a run never lends the request's own bearer either; it mints one that says so.
+- **A run acting for others stays so in subflows and OAuth grants, and cannot call this
+  backend's API.** A triggered run that reached content another user wrote (it no longer uses
+  the trigger creator's owner-only connections or personal grants) hands that on to every
+  subflow it calls and to the scope an integration's OAuth client-credentials grant resolves
+  its settings in. Such a run is refused the session token (`${secret:session:current:jwt}`,
+  which the built-in `na_*` specs authenticate with): the step or tool call fails with
+  `secret_access_denied` and a fixed message, final and not retried, before anything is sent.
+  The token would name the trigger's creator, and the API's authoring, trigger and personal
+  routes would have treated the content's author as that user (a trigger, workflow or snippet
+  saved as them and later run with their full role; their approvals and conversations).
+  *Compatibility:* a trigger-fired workflow that calls this backend's own API (an `na_*` spec,
+  or any step using the session reference) now fails at that step when anything it runs (the
+  trigger, the workflow, a snippet or a subflow) was last saved by someone other than the
+  trigger's creator. Have the trigger created by the person who last saved that content (or
+  re-save the content as the trigger's creator) so the run is not acting for others. Manual
+  runs, chat, and triggered runs whose content the creator saved last are unchanged.
+- **A request acting for others changes nothing and reads nothing personal.** A token that
+  carries the `acts_for_others` claim (none is minted any more; one minted before this change
+  is valid until it expires) is refused every `POST`, `PUT`, `PATCH` and `DELETE` with 403
+  `acting_for_others`, and the personal reads `/api/auth/me` and
+  `/api/profiles/users/me/profile` too. With such a token the conversation list is empty and
+  a conversation by id is not found, the theme list holds only shared themes, the spec and
+  skill lists leave out specs and skills bound to the user's owner-only hub integrations, a
+  pending approval is not found (in the approval service itself), and a trigger's secret is
+  not rotated (in the trigger controller itself). Untainted tokens are unaffected.
 - **A spec base URL with a query.** The operation path now follows the base URL's path and its
   query is kept as a query: `https://api.example.test/v1?api_key=…` with `/status` sends
   `/v1/status?api_key=…` (it used to send `/v1?api_key=…/status`). The operation path's own
@@ -310,9 +329,18 @@ closed. **Read the compatibility notes before upgrading.**
 - **`integration_action` masks what it sent.** The credential, OAuth token and resolved
   `${secret:…}` values a step's request carried are masked out of the response body (whole or
   cut at the read or text cap) and headers, in every form an upstream echoes them in, as the
-  REST executor masks them. A step whose integration uses a linked credential now counts as a
-  step that used a stored secret, so its output is withheld like any such step's (its error
-  code stays visible).
+  REST executor masks them. A step whose integration's linked credential supplies the material
+  the request sends (its token, password or client secret, for the method in use and not
+  overridden by inline `auth_config` material) now counts as a step that used a stored secret,
+  so its output is withheld like any such step's. A failed one reports `output_redacted` in
+  place of the `http_*` code the upstream's status produced (an HTTP 400, 429 or 500 alike).
+  Its retry eligibility is the handler's, unchanged: `integration_action` (and a `rest_call`
+  to a raw URL) marks a 429 or 5xx retryable, a `rest_call` running a catalogued operation
+  only a 5xx; it is attempted again only when the snippet's retry policy allows it (by
+  default it does not). A host refusal keeps its code: `secret_access_denied`,
+  and the egress refusals `egress_refused` and `redirect_refused`. A linked credential that an
+  inline `auth_config` value overrides, or that the method in use does not send, is not
+  decrypted and does not withhold the step's output.
 - **`${secret:…}` references are matched in any case wherever the resolver reads them.** The
   resolver's quick checks ignore case as its grammar and the spec validation do, so a
   `${SECRET:…}` that passes validation is resolved, not sent as written. An `ssh` step's
@@ -324,6 +352,33 @@ closed. **Read the compatibility notes before upgrading.**
   still exactly the text an earlier build shipped, which described a `${secret:…}` in a step's
   arguments and a literal Ansible `host` outside inventory. A baseline an operator edited is
   kept.
+- **A property name that hides a credential is withheld from the records.** A JSON document
+  in a tool call's arguments (a `git_write_file`'s content, a field of an `execute_operation`
+  body) whose property NAME is itself escaped JSON holding authentication material (a whole
+  `auth_config` spelled as a name) is withheld from the displayed arguments, the turn's
+  telemetry, the stored tool-run record, the replayed call and the approval card, as such a
+  value already was: past the inspection limits (over 1 MiB, nested past the depth budget, or
+  syntax-broken) the whole string is withheld; within them, the name is replaced by a numbered
+  marker. Ordinary names, JSON-shaped or escaped, are shown as written.
+- **`integration_action` builds its URL as the REST executor does.** The action's path follows
+  the base URL's path and the base URL's query stays a query (`…/v1?region=west` with
+  `/status` sends `/v1/status?region=west`, not `/v1?region=west/status`), the call's query
+  parameters are added after it, a fragment is dropped, and a `/` that ends the base URL's
+  query is kept. A `${secret:…}` reference in the base URL's query is sent percent-encoded as
+  that one parameter's value. *Compatibility:* as for REST specs, a reference meant to supply
+  several `key=value` pairs at once is now sent as one encoded value.
+- **The SSH command policy reads more spellings.** A command that ends in a line continuation
+  (an odd run of trailing backslashes) is joined with the next command in the list, as a
+  shell joins the lines they are sent as, `setup_commands` into `commands` included
+  (`rel\` then `oad` is reload), and the run is classified together; a last command ending in
+  one is never a read. IOS abbreviations `wr e`, `er` and `fo`/`for` before a file system
+  (`for flash:`) are destructive. What runs the command after it is read past before
+  classifying: `sudo` with its options (`sudo -u root format …`), `env` with its options,
+  `nohup`, `exec`, `command`, environment assignments (`LANG=C delete …`), and shell grouping
+  or negation (`(delete …)`, `{ delete …; }`, `! delete …`). Reading past them only ever raises
+  a command's intent. *Compatibility:* a configuration line that starts with `!` (an IOS
+  comment) followed by a destructive verb is now refused as destructive unless destructive
+  commands are allowed; a `!` comment line otherwise is unaffected.
 
 ## 2026-12-03 — MCP connection mode, an environment ribbon, and modals that stay open
 

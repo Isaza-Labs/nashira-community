@@ -425,7 +425,7 @@ export const workflows: DocSection[] = [
 				kind: 'note',
 				tone: 'warning',
 				title: 'A trigger fires as its creator',
-				text: 'A cron or webhook run executes as the user who **created** the trigger, with that user\'s current role and permissions — not as whoever edited it last. That identity is also what a step calling Nashira\'s own API (`${secret:session:current:jwt}`) authenticates with. If the creator has been deleted or deactivated, the run is anonymous and such calls fail with 401.'
+				text: 'A cron or webhook run executes as the user who **created** the trigger, with that user\'s current role and permissions — not as whoever edited it last. That identity is also what a step calling Nashira\'s own API (`${secret:session:current:jwt}`) authenticates with. If the creator has been deleted or deactivated, the run is anonymous and such calls fail with 401. When anything the run executes (the trigger, the workflow, a snippet or a subflow) was last saved by someone other than the creator, the run acts for others: it runs with no more than the lowest role among those authors, uses only shared connections and grants, and is not lent the session token, so a step that calls Nashira\'s own API fails with `secret_access_denied` before anything is sent.'
 			},
 			{ kind: 'heading', text: 'Calling a webhook trigger' },
 			{

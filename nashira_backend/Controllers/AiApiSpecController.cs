@@ -63,12 +63,14 @@ public class AiApiSpecController : ControllerBase
             .ToArray();
         // Never a spec bound to someone else's owner-only hub integration. A spec whose integration is gone
         // stays listed (an admin has to be able to find it to release its name).
+        // Owned means owned by the caller as ConnectionAccess decides it: not when acting for others.
         var signedIn = _user.IsAuthenticated;
-        var callerId = signedIn ? _user.UserId : Guid.Empty;
+        var owns = ConnectionAccess.OwnerIdentity(_user) is not null;
+        var callerId = ConnectionAccess.OwnerIdentity(_user) ?? Guid.Empty;
         var q = _db.AiApiSpecs.AsNoTracking()
             .Where(s => s.IsActive && !hiddenBuiltinApis.Contains(s.Api))
             .Where(s => s.IntegrationId == null || !_db.Integrations.Any(i => i.IntegrationId == s.IntegrationId && i.Origin == Data.Models.ConnectionOrigin.Hub
-                && !(signedIn && (i.Visibility == Data.Models.ConnectionVisibility.Shared || i.OwnerUserId == callerId))));
+                && !(signedIn && (i.Visibility == Data.Models.ConnectionVisibility.Shared || (owns && i.OwnerUserId == callerId)))));
         // "Global" means "not owned by an integration anyone can open", not merely
         // "IntegrationId is null". A spec whose owner was deleted satisfies neither the
         // old filter nor any per-integration view, so it vanished from the UI entirely

@@ -52,11 +52,13 @@ public class AiPromptSkillController : ControllerBase
     {
         (limit, offset) = Pagination.Clamp(limit, offset);
         // Never a skill bound to someone else's owner-only hub integration.
+        // Owned means owned by the caller as ConnectionAccess decides it: not when acting for others.
         var signedIn = _user.IsAuthenticated;
-        var callerId = signedIn ? _user.UserId : Guid.Empty;
+        var owns = ConnectionAccess.OwnerIdentity(_user) is not null;
+        var callerId = ConnectionAccess.OwnerIdentity(_user) ?? Guid.Empty;
         var q = _db.AiPromptSkills.AsNoTracking().Where(s => s.IsActive)
             .Where(s => s.IntegrationId == null || !_db.Integrations.Any(i => i.IntegrationId == s.IntegrationId && i.Origin == Data.Models.ConnectionOrigin.Hub
-                && !(signedIn && (i.Visibility == Data.Models.ConnectionVisibility.Shared || i.OwnerUserId == callerId))));
+                && !(signedIn && (i.Visibility == Data.Models.ConnectionVisibility.Shared || (owns && i.OwnerUserId == callerId)))));
         // Catalog pages split global (unscoped) skills from the ones bound to an
         // integration; both filters ride the IntegrationId index.
         if (globalOnly) q = q.Where(s => s.IntegrationId == null);

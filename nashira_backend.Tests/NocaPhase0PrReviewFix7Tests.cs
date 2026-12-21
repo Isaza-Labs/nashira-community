@@ -549,8 +549,11 @@ public partial class NocaPhase0PrReviewFixTests
             // Cut at the read cap (bytes; the body is ASCII).
             "cut through the echo" => (auth => PaddedToCutInsideCanary("{\"pad\":\"", 'x', "\",\"echo\":\"", auth, "\"}", cap),
                 "application/json", cap),
-            // Within the read cap, cut at the shown-text cap (characters), inside the second echo.
-            _ => (auth => PaddedToCutInsideCanary(auth + " ", 'l', " ", auth, string.Empty, textCap), "text/plain", textCap),
+            // Within the read cap, cut at the shown-text cap (characters), inside the second echo as sent; ordinary text
+            // follows it, so the text is still past the cap once both echoes are masked (R4-SF5) and the cap cuts it.
+            // (Prose before the first echo: a text that starts with the masked echo starts with "[", and the cut-back
+            // reads such a text as JSON, which it is not, and withholds it whole.)
+            _ => (auth => PaddedToCutInsideCanary("upstream says you sent " + auth + " ", 'l', " ", auth, TextCapTail, textCap), "text/plain", textCap),
         };
 
         if (cut is { } at)
@@ -562,7 +565,13 @@ public partial class NocaPhase0PrReviewFixTests
                 $"the cut at {at} is not inside the canary at {canaryAt} ({how})");
             Assert.Equal(body.Length, Encoding.UTF8.GetByteCount(body)); // ASCII: a character offset is a byte offset
             Assert.True(body.Length > at, $"the body is not cut ({how})");
-            if (media == "text/plain") Assert.True(body.Length <= cap, "the text fixture is within the read cap");
+            if (media == "text/plain")
+            {
+                Assert.True(body.Length <= cap, "the text fixture is within the read cap");
+                // Masked as the handler masks it before the cap: still past the cap, so the cut-back is what runs.
+                Assert.True(SecretRedactor.RedactCut(body, ["Bearer " + Canary, Canary]).Length > textCap,
+                    "the masked text fixture is not past the text cap");
+            }
         }
 
         var run = await RunIntegrationActionAsync(reply, media);
@@ -570,7 +579,17 @@ public partial class NocaPhase0PrReviewFixTests
         Assert.Equal("Bearer " + Canary, run.Http.LastAuthorization);
         AssertNoCanaryStart(run.Result.Output.GetRawText(), $"the integration_action output ({how})");
         Assert.True(run.Tainted);
+        if (media == "text/plain")
+        {
+            var text = run.Result.Output.GetProperty("body").GetProperty("text").GetString()!;
+            Assert.EndsWith(RestOperationExecutor.TruncatedMarker, text);
+            Assert.True(text.Length - RestOperationExecutor.TruncatedMarker.Length <= textCap, $"{text.Length} characters shown");
+            Assert.Contains(SecretRedactor.Mask, text);
+        }
     }
+
+    // Ordinary text after the second echo: what keeps the masked text past the cap.
+    private static readonly string TextCapTail = " " + string.Concat(Enumerable.Repeat("ordinary-tail ", 20));
 
     // head + padding + between + auth + tail, the padding sized so that offset `cut` falls in the middle of the canary
     // inside `auth` (the last canary of the text when head holds one too).
@@ -780,31 +799,51 @@ public partial class NocaPhase0PrReviewFixTests
                 NullLogger<JwtTokenService>.Instance),
             new CapturingTrace(), NullLogger<SecretResolver>.Instance);
 
+    // R4-B1: a run acting for others is refused the session token outright (a coded, final denial with fixed text),
+    // rather than lent one that says so; a run that is not still gets one, untainted. A token minted with the claim
+    // (before this change, or by any future path) still authenticates as acting for others.
     [Theory]
     [InlineData(true)]
     [InlineData(false)]
-    public async Task Self_api_loopback_token_carries_acting_for_others(bool actsForOthers)
+    public async Task Self_api_session_token_is_refused_to_a_run_acting_for_others(bool actsForOthers)
     {
         var user = new MutableCurrentUser();
         var userId = Guid.NewGuid();
         user.Bind(userId, "admin-1", ["admin"]);
         if (actsForOthers) user.MarkActingForOthers();
+        var resolver = SessionResolver(user, http: null);
 
-        var token = await SessionResolver(user, http: null).SubstituteAsync(SecretResolver.SessionJwtRef, allowSessionRefs: true, default);
+        if (actsForOthers)
+        {
+            var refused = await Assert.ThrowsAsync<nashira_backend.Exceptions.ForbiddenException>(() =>
+                resolver.SubstituteAsync(SecretResolver.SessionJwtRef, allowSessionRefs: true, default));
+            Assert.Equal(SecretResolver.AccessDeniedCode, refused.Code);
+            Assert.Equal(SecretResolver.ActingForOthersSessionMessage, refused.Message);
+            Assert.DoesNotContain("eyJ", refused.Message, StringComparison.Ordinal);
+            return;
+        }
+
+        var token = await resolver.SubstituteAsync(SecretResolver.SessionJwtRef, allowSessionRefs: true, default);
         Assert.NotEqual(SecretResolver.SessionJwtRef, token);
-
         var loopback = await AuthenticateAsync(token);
         Assert.Equal(userId, loopback.UserId);
-        Assert.Equal(actsForOthers, loopback.ActsForOthers);
-        // What the taint withholds: the user's owner-only connections and personal grants.
+        Assert.False(loopback.ActsForOthers);
+        Assert.Equal(userId, ConnectionAccess.OwnerIdentity(loopback));
+
+        // A token that carries the claim (minted before this change) still authenticates as acting for others, and
+        // reaches nothing personal.
+        var minted = new JwtTokenService(Options.Create(new JwtOptions { Issuer = "nashira", Audience = "nashira", AccessTokenMinutes = 15, Key = JwtKey }),
+            NullLogger<JwtTokenService>.Instance).CreateAccessToken(userId, "admin-1", ["admin"], actsForOthers: true, out _);
+        var tainted = await AuthenticateAsync(minted);
+        Assert.True(tainted.ActsForOthers);
+        Assert.Null(ConnectionAccess.OwnerIdentity(tainted));
         var owned = new ConnectionRef(ConnectionKind.Api, Guid.NewGuid(), "personal", userId, ConnectionVisibility.OwnerOnly,
             "trusted", ConnectionOrigin.Hub, true);
-        Assert.Equal(actsForOthers ? null : userId, ConnectionAccess.OwnerIdentity(loopback));
-        Assert.Equal(!actsForOthers, ConnectionAccess.CanUse(owned, loopback));
+        Assert.False(ConnectionAccess.CanUse(owned, tainted));
     }
 
-    // Inside a request whose bearer does not say so (a test host, or any future path that binds a tainted user while a
-    // request is in flight), a caller acting for others never lends that bearer: a token that says so is minted.
+    // Inside a request (a test host, or any future path that binds a tainted user while a request is in flight), a
+    // caller acting for others lends neither the request's bearer nor a token of its own.
     [Fact]
     public async Task A_caller_acting_for_others_never_lends_an_untainted_request_bearer()
     {
@@ -817,9 +856,10 @@ public partial class NocaPhase0PrReviewFixTests
             await SessionResolver(user, http).SubstituteAsync(SecretResolver.SessionJwtRef, allowSessionRefs: true, default));
 
         user.MarkActingForOthers();
-        var token = await SessionResolver(user, http).SubstituteAsync(SecretResolver.SessionJwtRef, allowSessionRefs: true, default);
-        Assert.NotEqual("request-bearer-token", token);
-        Assert.True((await AuthenticateAsync(token)).ActsForOthers);
+        var refused = await Assert.ThrowsAsync<nashira_backend.Exceptions.ForbiddenException>(() =>
+            SessionResolver(user, http).SubstituteAsync(SecretResolver.SessionJwtRef, allowSessionRefs: true, default));
+        Assert.Equal(SecretResolver.AccessDeniedCode, refused.Code);
+        Assert.DoesNotContain("request-bearer-token", refused.Message, StringComparison.Ordinal);
     }
 
     [Theory]

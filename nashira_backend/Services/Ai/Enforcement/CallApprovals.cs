@@ -105,7 +105,8 @@ public sealed class CallApprovalService
         if (!_user.IsAuthenticated) throw new NotFoundException("approval not found");
         var row = await _db.CallApprovals.AsNoTracking().FirstOrDefaultAsync(a => a.ApprovalId == approvalId, ct);
         if (row is null) throw new NotFoundException("approval not found");
-        if (row.RequesterUserId != _user.UserId)
+        // A principal acting for others (a run's loopback token) is not the requester, whatever id it names.
+        if (_user.ActsForOthers || row.RequesterUserId != _user.UserId)
         {
             await RefusalAuditAsync(row, HybridAuditEvents.Approval.Mismatch, "other_requester", ct);
             throw new NotFoundException("approval not found");

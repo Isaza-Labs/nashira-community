@@ -10,16 +10,38 @@ host makes itself before or instead of running any step code: `secret_access_den
 and the Python sandbox codes `unsandboxed_admin_required`, `sandbox_not_configured`,
 `sandbox_invalid` and `runtime_unavailable`. These keep their code, so a denial can be
 told apart from a failure, while the output, logs and error text stay withheld; none
-of them is retried. A code that a handler builds from a script exit, a remote response
-or a status line (`http_*`, `redirect_refused`, `script_error`, `timeout`) is always
-replaced, so a withheld step reports `output_redacted` for those failures.
+of them is retried. The other host decisions keep their code the same way: the policy
+refusals (`policy_blocked`, `environment_denied` and the others `StepOutputPrivacy`
+lists), the hub gate's refusals, and the egress refusals `egress_refused` and
+`redirect_refused` (a destination the URL guard refused, and a redirect that is never
+followed: each has a fixed message and nothing was sent to the refused address). A code
+that a handler builds from a script exit, a remote response or a status line (`http_*`,
+`script_error`, `timeout`) is always replaced, so a withheld step reports
+`output_redacted` for those failures: an `integration_action` or `rest_call` step that
+sent a linked credential and got an HTTP 400, 429 or 500 reports `output_redacted`, not
+`http_400`, `http_429` or `http_500`.
+
+Withholding keeps the step's retry eligibility as its handler set it, which differs by
+handler:
+
+- `integration_action`, and a `rest_call` step that calls a raw URL, mark an HTTP 429 and
+  any 5xx retryable.
+- A `rest_call` step that runs a catalogued operation marks only a 5xx retryable; its 429
+  is not.
+- Any other 4xx is not retryable.
+
+Eligibility is not a retry by itself: a retryable failure is attempted again only when
+the snippet's retry policy allows another attempt and the step is idempotent. The default
+policy makes one attempt, so by default nothing is retried.
 
 Successful resolution of stored material through `ISecretResolver` marks the current
 execution as sensitive, including credential usernames/client IDs stored in clear. So
 does an OAuth access token that was derived from stored secrets or whose provenance is
-unknown, and so does an integration's linked credential once it is applied to a request
-(its password, token or API key, or the client secret an OAuth grant is made with, read
-from the credential store). The entire output of a marked step is replaced by `[redacted]` before run
+unknown, and so does an integration's linked credential once it supplies material to a
+request (its password, token or API key, or the client secret an OAuth grant is made with,
+read from the credential store, where the method in use sends it and the integration's
+inline `auth_config` does not override it; an overridden link is not decrypted and marks
+nothing). The entire output of a marked step is replaced by `[redacted]` before run
 persistence or downstream template resolution. The same applies to Python's direct
 handler path. Reverse/base64, split strings, numeric encodings, property names, printed
 text and exceptions do not bypass this boundary. Non-secret sibling steps retain their

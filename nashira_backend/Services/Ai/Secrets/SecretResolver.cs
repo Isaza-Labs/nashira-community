@@ -73,6 +73,13 @@ public sealed partial class SecretResolver : ISecretResolver
 
     public const string AccessDeniedCode = "secret_access_denied";
 
+    // The trace marker and fixed message of a session token refused to a run acting for others (see ResolveSession).
+    // The code the caller sees stays AccessDeniedCode: a final authorization refusal every surface already handles.
+    internal const string ActingForOthersSessionCode = "session_acting_for_others";
+
+    public const string ActingForOthersSessionMessage =
+        "This run executes content another user wrote, so it cannot call this backend's API with the session token";
+
     private readonly AppDbContext _db;
     private readonly ISecretProtector _crypto;
     private readonly ICurrentUser _user;
@@ -451,14 +458,29 @@ public sealed partial class SecretResolver : ISecretResolver
     //     roles are the ones the caller actually holds, so the minted token is capped
     //     the same way. Nothing bound means genuinely anonymous, and we resolve to null
     //     rather than inventing an identity.
+    //
+    // A caller acting for others (a run that reached content another user wrote, ICurrentUser.ActsForOthers) is
+    // refused, whichever path would have served it: the token would name the user whose trigger fired the run, and
+    // every route that stamps or compares that user's id (a trigger, workflow or snippet saved as them and later run
+    // with their full role; their conversations, approvals and owner-only connections) would treat the content's
+    // author as that user. The refusal is a coded denial (secret_access_denied, fixed text), never the literal marker
+    // sent on, so the step or tool call stops instead of reaching the API anonymously.
     private string? ResolveSession(string idOrName, string field)
     {
         if (!string.Equals(idOrName, SessionIdOrName, StringComparison.OrdinalIgnoreCase)) return null;
         if (!string.Equals(field, SessionField, StringComparison.OrdinalIgnoreCase)) return null;
 
+        if (_user.ActsForOthers)
+        {
+            _trace.Event(TraceEvent.CategorySystem, "secret.access",
+                new { secret_source = SessionSource, id_or_name = SessionIdOrName, field = SessionField },
+                error: ActingForOthersSessionCode);
+            _logger.LogWarning("secret.resolve.session_refused reason=acting_for_others");
+            throw new ForbiddenException(ActingForOthersSessionMessage, AccessDeniedCode);
+        }
+
         var header = _http.HttpContext?.Request.Headers.Authorization.ToString();
-        // A caller acting for others never lends a bearer that may not say so: a fresh token is minted that does.
-        if (!string.IsNullOrWhiteSpace(header) && !_user.ActsForOthers)
+        if (!string.IsNullOrWhiteSpace(header))
         {
             const string prefix = "Bearer ";
             if (!header.StartsWith(prefix, StringComparison.OrdinalIgnoreCase)) return null;
@@ -475,8 +497,7 @@ public sealed partial class SecretResolver : ISecretResolver
         catch (InvalidOperationException) { return null; }
         if (userId == Guid.Empty) return null;
 
-        // A run acting for others (content another user wrote) lends a token that says so: the self-API request it
-        // authenticates then resolves ICurrentUser with ActsForOthers too, and reaches nothing personal to the user.
-        return _jwt.CreateAccessToken(userId, _user.Username ?? string.Empty, _user.Roles, _user.ActsForOthers, out _);
+        // Never acting for others here (refused above); the claim stays in JwtTokenService for defense in depth.
+        return _jwt.CreateAccessToken(userId, _user.Username ?? string.Empty, _user.Roles, actsForOthers: false, out _);
     }
 }
