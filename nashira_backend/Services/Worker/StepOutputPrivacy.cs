@@ -30,6 +30,21 @@ public static class StepOutputPrivacy
         // anything runs; its message names commands, devices or modules and stays withheld.
         "policy_blocked",
         "environment_denied",
+        // NOCA Phase 0. An ssh step payload reference to a secret source with no host scope
+        // (SshSnippetHandler): every payload reference is checked in a first pass and none is
+        // resolved until all have passed, so this is decided before anything is decrypted.
+        // Three Ansible target refusals (AnsiblePlaybookSnippetHandler), decided before anything is
+        // written to disk or the playbook is started: two distinct devices on one address, decided
+        // while the targets are resolved (before the second device's credential is read); a target
+        // credential whose username or password the inventory cannot carry exactly (a control
+        // character, a line break), decided once the targets are resolved and before any host-key
+        // scan, with a fixed message that names no value; and a target whose presented host key
+        // does not match its pin, decided after the targets' credentials were read, while their
+        // host keys are checked.
+        "secret_source_refused",
+        "duplicate_target_address",
+        "host_key_unverified",
+        "credential_not_representable",
         "dynamic_import",
         "module_denied",
         "unsandboxed_admin_required",

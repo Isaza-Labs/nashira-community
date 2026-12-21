@@ -4,6 +4,134 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 
+## Unreleased — NOCA Phase 0: authority hardening (Control 1)
+
+Six ways around the platform's secret and device authority checks are closed; each now fails
+closed. **Read the compatibility notes before upgrading.**
+
+- **Credential scopes fail closed.** A credential with no *Allowed hosts* used to be sendable
+  to any address; it is now sendable to **none**. SSH steps, `device_connect` and Ansible
+  steps refuse an unscoped credential with `credential_out_of_scope`. *Compatibility:* give
+  every credential used for device access an allowed-hosts scope (IP, CIDR or exact hostname)
+  in the Vault. Linking an unscoped credential to a device is still accepted (the link is
+  inert until it is scoped), and which credentials Operators may assign is unchanged.
+- **SSH step payload credentials are scope-checked.** `username`/`password`/`private_key`/
+  `key_passphrase`/`enable_secret` references must be `${secret:credential:…}` references
+  whose credential's scope covers the device, checked before anything is decrypted; a
+  username plus material in the payload no longer skips the check. References to sources with
+  no host scope (`secret`, `integration`, `ai_provider`, `session`) are refused
+  (`secret_source_refused`), and a non-Admin is refused before any lookup. *Compatibility:* a
+  workflow that put a `${secret:secret:…}` password into an ssh step must reference a scoped
+  credential instead. `setup_commands` now go through the SSH command policy like `commands`.
+  Material a session presented is masked out of ssh step and `device_connect` output (string
+  values only: the result's property names, such as `error`, are never rewritten, nor are the
+  status identifiers the backend writes itself, such as `error_kind`, `device` and `host`).
+  The one-line failure summaries in the step's error and logs are masked on the complete
+  text before a line is picked and cut to 200 characters, so a value cut at that point, or on
+  a later line, cannot survive in part.
+  Every payload reference is checked before any of them is resolved.
+- **Ansible steps run isolated and verified.** The `ansible-playbook` process gets an explicit
+  environment allowlist (PATH, locale, an isolated HOME/TMPDIR, Ansible temp and config
+  variables) instead of the backend's environment, so connection strings, `ASPNETCORE_*`,
+  `NASHIRA_*` and the Data Protection keyring path never reach a playbook. Host key checking
+  is **on**: every target must have a pinned host-key fingerprint, the key the device presents
+  is matched against it before the play starts (`host_key_unverified` otherwise), and only
+  that key is written to the run's own known_hosts. `host` now names an inventory device by
+  IP (like the ssh step), never a literal address, and payload keys named `ansible_*` are
+  refused. The host key is read with the device's own SSH stack (its Python environment, with
+  the same SSH-fallback retry as the SSH runner), and the step's timeout covers host-key
+  verification and the play together. Two inventory devices sharing one address cannot be
+  targeted by one run, and an address shared by several devices does not pick one
+  (`duplicate_target_address`, before anything starts). The play's exit and the end of its
+  output share the step's deadline, so a process the play left holding its output cannot
+  stretch the step; on a timeout or cancellation the `ansible-playbook` process tree, and any
+  process still holding its output, is killed before its owner-only (0700) temp dir is
+  removed; a kill that could not be delivered to every process leaves the temp dir in place
+  (and logged) rather than removing it from under a survivor, and a deadline or cancellation
+  that passes while a process holding the output is being stopped is still a timeout or a
+  cancellation, never a success. A workflow cancelled while a step runs is cancelled, as on
+  the engine's other paths, rather than recording a failed step and running its failure branch.
+  Per-host recap lines are matched on the whole address, IPv6 included, and their counts are
+  read before the device password is masked out of the output, so a password such as
+  `changed` no longer hides a change.
+  **Fix:** each target's password now reaches the play as that host's own `ansible_password`
+  variable in the run's inventory, a file created owner-only (0600) inside the owner-only temp
+  dir and removed with it — never on the command line or in the environment. Before, a password
+  every target shared (any single-target run included) was put in `ANSIBLE_SSH_PASS`, an
+  environment variable Ansible's ssh and paramiko connection plugins do not read, so those
+  runs attempted no password at all. The inventory is YAML, read by Ansible's yaml inventory
+  plugin alone (an inventory it cannot parse fails the play): every username and password is a
+  quoted, `!unsafe` string, so Ansible receives it exactly as stored — never converted to a
+  number or null (`1_000`, `0x1234`, `None`), unquoted (`'sample'`) or templated (`a{{ 2 }}b`).
+  A credential whose username or password has a control character or line break, which no
+  inventory line carries exactly, is refused before any host-key scan or process
+  (`credential_not_representable`, with a fixed message); so is a username OpenSSH would not
+  log in with as stored (whitespace, a leading `-`, quotes, a backslash, `%`, or a shell
+  metacharacter OpenSSH rejects: `` ` ; & < > | ( ) { } $ ``). The device password is masked
+  out of the play's output, logs and error in every form Ansible prints it in, not only as
+  typed: JSON-escaped (with and without `\uXXXX`), as a Python repr, single-quoted, and each of
+  those inside a JSON string. The stored credential's username (4 characters or more) is
+  masked the same way; the recap counts are still read before masking, and the step's
+  `host`, `hosts` and `stats` keys are the targets' addresses. A run directory that could not be
+  removed after the play is logged (`workflow.ansible.temp_cleanup_failed`, with the directory
+  and the error type, never file contents), separately from one kept on purpose because a
+  process may still be using it (`workflow.ansible.child_still_running`).
+  *Deployment:* a password login goes through Ansible's default `ssh` connection plugin, which
+  needs the OpenSSH client and `sshpass`. The backend image (`deploy/Dockerfile`) now installs
+  `openssh-client` and `sshpass`; a worker built some other way must provide both, beside
+  `ansible-core` in the snippet's Python environment.
+  *Compatibility:* pin each target's host key first (one ssh step or `device_connect` run
+  pins it, or an Admin sets it).
+- **`execute_operation` is screened for every origin.** Legacy integrations, specs with no
+  integration and the built-in `na_*` self-API — from chat and from `rest_call` steps — get
+  the same argument screening as hub calls (credential shapes, `${secret:…}` references,
+  foreign URLs on writes), plus a refusal of secret-named fields carrying a value. Checks that
+  do not depend on the destination run before a secret reference in the configured base URL
+  is resolved, and so does the foreign-URL check when the base URL's scheme and host are
+  written out literally (references only in its path or query): such a refused call decrypts
+  nothing and records no secret access. When a reference sits in the host itself, the
+  destination is known only after resolution, so a foreign-URL refusal there still comes
+  after the base URL is resolved (nothing is sent). A workflow
+  definition sent to the built-in workflow API (create / update) keeps naming a credential by
+  name in a node's `config_overrides.credential`, the portable reference workflows use: any
+  name the Vault accepts, long ones included, unless the name is itself credential-shaped, a
+  `${…}` template or holds control characters. The credential-shape check now runs in time
+  linear in the text's length (the non-backtracking regex engine), so a multi-kilobyte name is
+  checked rather than refused when the check's time bound expires; the bound itself stays, and
+  text that exceeds it is still refused. Model- or
+  author-supplied bodies, paths and query parameters are never secret templates any more;
+  `${secret:…}` resolves only in the admin-configured base URL and auth slots, and the
+  credential attached to a request is masked out of the response: out of its values only, so
+  a JSON response keeps every property name; a response that echoes the credential itself as
+  a property name is withheld. What is masked is recorded where it is applied, not guessed from
+  header names: the spec's auth (any configured header name), a linked integration's credential
+  (an api-key header an administrator named anything, token, Basic, OAuth), and each secret
+  reference resolved into an administrator-configured base URL (as resolved and in the encoded
+  forms a server echoes a request line in) — out of the response body and its headers. Each
+  reference is resolved once, and what is masked is the value that resolution put into the
+  request (never a second lookup that a rotation could change); a Basic username that came from
+  a secret reference is masked too, while a literal one stays readable. A response cut at the
+  read cap is masked on the whole cut text first, and an ending that is the start of one of
+  that request's values (as sent or encoded) is dropped, so a cut through an echoed credential
+  leaves no part of it.
+- **Secret authoring is human-only.** `set_secret`, `create_credential` and
+  `update_credential` are `human_only`: refused by the dispatcher before anything else and no
+  longer offered to the model. People enter secrets in the Vault; the REST API is unchanged.
+  The same policy holds for `execute_operation` on the built-in API: a call carrying a value in
+  any field the shipped `na_*` specs declare write-only (a secret's `value`; a credential's
+  `password`, `private_key`, `key_passphrase`, `token`, `client_secret`; an email channel's
+  `password`; a notification channel's `webhook_url`), or an email channel's `imap_password`
+  (stored by the controller though the spec omits it), is refused before anything is sent.
+  Any value counts, an empty or whitespace-only string included (the credential API clears
+  material on an empty string; the secret store keeps whitespace as the value). Metadata edits
+  that omit those fields (or send them as null) still run.
+- **Telemetry redaction.** `key_passphrase` and the other secret-bearing argument spellings
+  (`access_token`, `refresh_token`, `enable_secret`, `ssh_private_key`, …), `webhook_url` and
+  every write-only field above (`imap_password` included) are redacted from turn telemetry, audit
+  rows, the `tool_start` and `confirmation_required` events and the replayed tool record,
+  under any spelling (case and separators ignored). An `execute_operation` call is replayed to
+  the model with those fields redacted too.
+
 ## 2026-12-03 — MCP connection mode, an environment ribbon, and modals that stay open
 
 - **MCP servers: connection mode.** Each server now has a **Connection mode**. **Auto** (the

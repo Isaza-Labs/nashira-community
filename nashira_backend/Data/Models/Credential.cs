@@ -57,6 +57,13 @@ public class Credential : BaseModel
 // Shared auth-method rules — the controller and the agent tools validate identically.
 public static class CredentialRules
 {
+    /// <summary>
+    /// The credential-name contract: any non-blank string, stored trimmed. There is no length limit — the column is
+    /// unbounded text — so every consumer that accepts a credential by name (CredentialController, workflow
+    /// definitions and their screening) accepts every name this does.
+    /// </summary>
+    public static bool IsValidName(string? name) => !string.IsNullOrWhiteSpace(name);
+
     public static readonly string[] AuthMethods =
     [
         Credential.AuthMethodPassword, Credential.AuthMethodKey, Credential.AuthMethodToken,

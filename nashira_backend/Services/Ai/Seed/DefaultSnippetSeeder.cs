@@ -111,10 +111,12 @@ public static class DefaultSnippetSeeder
             Name: "Call a catalogued API operation",
             Type: SnippetEntity.TypeRestCall,
             Description: "Invokes one operation from a registered API spec through the REST executor, "
-                + "which resolves the spec, its base URL, the linked integration's credentials and any "
-                + "${secret:…} references. Give it `operation_id` plus optional `path_params`, "
-                + "`query_params` and `body`. Declared requires_compensation because the handler cannot "
-                + "know whether the operation reads or writes — lower it on a copy that wraps a GET.",
+                + "which resolves the spec, its base URL and the linked integration's credentials: "
+                + "${secret:…} references resolve only in the administrator-configured base URL and auth, "
+                + "never in the step's arguments (a reference there is refused). Give it `operation_id` "
+                + "plus optional `path_params`, `query_params` and `body`. Declared requires_compensation "
+                + "because the handler cannot know whether the operation reads or writes — lower it on a "
+                + "copy that wraps a GET.",
             TargetMode: SnippetEntity.TargetOnce,
             TimeoutSeconds: 60,
             InputSchemaJson: """
@@ -774,10 +776,15 @@ public static class DefaultSnippetSeeder
             Slug: "baseline-ansible-playbook",
             Name: "Run an Ansible playbook",
             Type: SnippetEntity.TypeAnsiblePlaybook,
-            Description: "Runs the snippet's YAML playbook against one target: `device` (inventory "
-                + "name or IP, environment-gated like ssh) or a literal `host`. The resolved input "
-                + "travels as --extra-vars. The baseline body only gathers facts — replace it. "
-                + "Linux worker only; needs ansible-playbook installed.",
+            Description: "Runs the snippet's YAML playbook against inventory devices only: `device` (an "
+                + "inventory device name or IP) or `host` (an inventory device's IP — never a literal "
+                + "address outside inventory), environment-gated like ssh. Every target needs a pinned "
+                + "SSH host-key fingerprint (an ssh step or device_connect run pins it): the key the "
+                + "device presents is verified against the pin before the play starts. The resolved "
+                + "input travels as --extra-vars; keys named ansible_* are refused. The baseline body "
+                + "only gathers facts — replace it. Linux worker only; needs ansible-playbook (ansible-core "
+                + "in the snippet's Python environment) and, for the device password, the ssh connection "
+                + "plugin's sshpass and OpenSSH client (both in the backend image).",
             TargetMode: SnippetEntity.TargetOnce,
             TimeoutSeconds: 600,
             Idempotency: IdempotencyTier.NonReversible,
@@ -792,8 +799,8 @@ public static class DefaultSnippetSeeder
                 """,
             InputSchemaJson: """
                 {"type":"object","properties":{
-                  "device":{"type":"string","description":"Inventory device name or IP"},
-                  "host":{"type":"string","description":"Literal target outside inventory"},
+                  "device":{"type":"string","description":"Inventory device name or IP; needs a pinned host key"},
+                  "host":{"type":"string","description":"An inventory device's IP, resolved to that device (never a literal target outside inventory); needs a pinned host key"},
                   "playbook":{"type":"string","description":"Inline YAML override; normally the snippet's code"}}}
                 """,
             OutputSchemaJson: """

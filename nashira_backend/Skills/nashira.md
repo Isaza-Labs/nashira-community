@@ -10,8 +10,8 @@ do it with the tools rather than describing the screens.
 
 | Object | What it is | Tools |
 |---|---|---|
-| **Credential** | Reusable secret material: password, token, API key, OAuth2 client, or an SSH private key. Entered once, referenced by many things. | `list_credentials`, `create_credential`, `update_credential` |
-| **Secret** | A named value in the secret store, referenced from configuration as `${secret:secret:<name>:value}` and resolved at call time. | `list_secrets`, `set_secret`, `clear_secret` |
+| **Credential** | Reusable secret material: password, token, API key, OAuth2 client, or an SSH private key. Entered once, referenced by many things. | `list_credentials` (created and edited by a person in the Vault: `create_credential` / `update_credential` are human-only) |
+| **Secret** | A named value in the secret store, referenced from configuration as `${secret:secret:<name>:value}` and resolved at call time. | `list_secrets`, `clear_secret` (`set_secret` is human-only: values are entered in the Vault) |
 | **Integration** | An external HTTP system: `base_url`, auth, `health_check_path`, plus the action catalogue projected from its specs. | `list_integrations` |
 | **API spec** | An OpenAPI document. Its operations are what `discover_operations` / `execute_operation` can call. May link to an integration to inherit URL and credentials. | `list_specs`, `get_spec`, `create_spec`, `update_spec` |
 | **MCP server** | An external MCP endpoint with its own tools and its own credentials. | `list_mcp_tools`, `mcp_call` |
@@ -58,7 +58,7 @@ Auth methods and the header each one sends:
 ## Procedures
 
 ### Connect an HTTP system (NetBox, ServiceNow, …)
-1. Create a **Credential** with the material (`create_credential`).
+1. Have the user create a **Credential** with the material in the Vault (`create_credential` is human-only).
 2. Create the **Integration**: `base_url`, `type`, a **relative** `health_check_path`
    (`/status/` — an absolute URL is accepted but the relative form is what belongs there),
    and `auth_credential_id`. For NetBox also set `auth_config` to

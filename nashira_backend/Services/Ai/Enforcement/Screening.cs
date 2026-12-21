@@ -76,6 +76,208 @@ public static class ArgScreening
         return ArgVerdict.Clean;
     }
 
+    /// <summary>What an operation's request body is, where screening knows its schema.</summary>
+    public enum OperationBody
+    {
+        /// <summary>No known schema: every secret-named field carrying a value is refused.</summary>
+        Opaque,
+
+        /// <summary>
+        /// A workflow definition sent to this backend's own workflow API (create / update): its nodes'
+        /// <c>config_overrides</c> name a credential by NAME under <c>credential</c> — the portable reference of
+        /// bundle/SPEC.md §4 (<see cref="nashira_backend.Services.Workflow.NodeReferences"/>), resolved and scope-checked when the step runs.
+        /// </summary>
+        WorkflowDefinition,
+    }
+
+    /// <summary>
+    /// Screening for an <c>execute_operation</c> that does NOT reach a hub connection — a legacy integration, a spec
+    /// with no integration, the built-in na_* self-API, from chat or from a workflow step (NOCA Phase 0: before, only
+    /// hub calls were screened, so every other origin could carry a <c>${secret:…}</c> reference into a body the
+    /// executor then expanded, or a raw credential the model was asked to relay). The same checks as
+    /// <see cref="Check"/>, on the parts as they would be sent, with the tier taken from the HTTP verb; plus one more,
+    /// because these parts reach APIs (this backend's own among them) that store what they are sent: a secret-named
+    /// field (<c>password</c>, <c>token</c>, <c>private_key</c>, …) carrying a value is refused, so a model cannot
+    /// author stored secret material through an API call either. On a self-call (this backend, under the caller's own
+    /// session) a URL in the arguments is configuration, not a destination, so it is only flagged.
+    /// <para>
+    /// Where the body's schema is known (<paramref name="bodyShape"/>, honoured on a self-call only), a field it
+    /// defines as a reference by name is not material: a workflow node's <c>config_overrides.credential</c> holding a
+    /// plain credential name passes. Only that position, and only a plain name — a <c>${secret:…}</c> reference or a
+    /// credential-shaped value there is still refused (by <see cref="Check"/>, which sees every string), and every
+    /// other secret-named field of the definition (<c>password</c>, <c>token</c>, …) is refused as anywhere else.
+    /// </para>
+    /// </summary>
+    /// <param name="writeOnlyFields">
+    /// The operation's write-only secret fields as its shipped schema declares them (<see cref="WriteOnlyFields.For"/>):
+    /// a value in any of them is refused, wherever it sits in the parts, even under a generic name such as <c>value</c>.
+    /// </param>
+    public static ArgVerdict CheckOperation(
+        JsonElement pathParams, JsonElement queryParams, JsonElement body, string? method, string? connectionHost, bool selfCall,
+        OperationBody bodyShape = OperationBody.Opaque, IReadOnlySet<string>? writeOnlyFields = null)
+    {
+        var pre = CheckOperationArguments(pathParams, queryParams, body, selfCall, bodyShape, writeOnlyFields);
+        if (pre.Refuse) return pre;
+
+        var tier = selfCall || !Worker.Handlers.HttpVerbs.Mutating(method)
+            ? Data.Models.ToolRiskTier.Read
+            : Data.Models.ToolRiskTier.Write;
+        return Check(Canonical(pathParams, queryParams, body), null, tier, connectionHost);
+    }
+
+    /// <summary>
+    /// The part of <see cref="CheckOperation"/> that does not depend on where the call goes: secret-named and
+    /// write-only fields, credential-shaped values and stored-secret references. The executor runs it before it reads
+    /// anything stored for the destination (a secret reference in a base URL is decrypted only for a call these
+    /// arguments allow), then the whole of <see cref="CheckOperation"/> once the destination is known. Refuses or
+    /// returns <see cref="ArgVerdict.Clean"/>; never flags (the flags are destination checks).
+    /// <paramref name="selfCall"/> is what is known of the destination before resolution: when it is not known, pass
+    /// false, which only makes the workflow-definition exemption unavailable (stricter, never looser).
+    /// </summary>
+    public static ArgVerdict CheckOperationArguments(
+        JsonElement pathParams, JsonElement queryParams, JsonElement body, bool selfCall,
+        OperationBody bodyShape = OperationBody.Opaque, IReadOnlySet<string>? writeOnlyFields = null)
+    {
+        if (SecretNamedField(pathParams) || SecretNamedField(queryParams)) return ArgVerdict.Refused("credential", "secret_field");
+        var workflowDefinition = selfCall && bodyShape == OperationBody.WorkflowDefinition;
+        if (workflowDefinition ? SecretNamedFieldInWorkflowDefinition(body) : SecretNamedField(body))
+            return ArgVerdict.Refused("credential", "secret_field");
+        if (writeOnlyFields is { Count: > 0 }
+            && (WriteOnlyFieldCarriesValue(pathParams, writeOnlyFields, 0) || WriteOnlyFieldCarriesValue(queryParams, writeOnlyFields, 0)
+                || WriteOnlyFieldCarriesValue(body, writeOnlyFields, 0)))
+            return ArgVerdict.Refused("credential", "secret_field");
+
+        // The value checks of Check that need no destination: credential shapes and ${secret:…} references.
+        var strings = new List<string>();
+        Collect(Canonical(pathParams, queryParams, body), strings);
+        foreach (var s in strings)
+            if (SensitiveValue(s))
+                return ArgVerdict.Refused("credential", "credential_value");
+        foreach (var s in strings)
+            if (s.Contains("${secret:", StringComparison.OrdinalIgnoreCase)
+                || ResultScreening.Strip(s).Contains("${secret:", StringComparison.OrdinalIgnoreCase))
+                return ArgVerdict.Refused("credential", "secret_reference");
+        return ArgVerdict.Clean;
+    }
+
+    private static JsonElement Canonical(JsonElement pathParams, JsonElement queryParams, JsonElement body)
+    {
+        var parts = new Dictionary<string, JsonElement>(StringComparer.Ordinal);
+        if (pathParams.ValueKind != JsonValueKind.Undefined) parts["path_params"] = pathParams;
+        if (queryParams.ValueKind != JsonValueKind.Undefined) parts["query_params"] = queryParams;
+        if (body.ValueKind != JsonValueKind.Undefined) parts["body"] = body;
+        return JsonSerializer.SerializeToElement(parts);
+    }
+
+    // A property named as one of the operation's write-only fields, at any depth, holding anything but null. The rule
+    // is deliberately stricter than any one controller: an omitted field or an explicit null is the only form every
+    // controller reads as "keep the stored value", so it is the only form that passes (metadata editing). The
+    // controllers differ on the rest: the credential update writes any non-null string (an empty one CLEARS the stored
+    // material); the secret store keeps a whitespace-only value as the secret (IsNullOrEmpty) and refuses only "";
+    // the email channel update ignores an empty password, SMTP or IMAP, unless its clear_password or
+    // clear_imap_password flag is set (whitespace is stored as given); the notification channel update ignores an
+    // empty or whitespace-only webhook_url. So an empty or whitespace-only string, false, a number, an object or an
+    // array is refused from the model whatever a given controller would make of it.
+    private static bool WriteOnlyFieldCarriesValue(JsonElement e, IReadOnlySet<string> fields, int depth)
+    {
+        if (depth > 64) return true;
+        switch (e.ValueKind)
+        {
+            case JsonValueKind.Object:
+                foreach (var p in e.EnumerateObject())
+                {
+                    if (fields.Contains(WriteOnlyFields.NormalizeName(p.Name)) && HasValue(p.Value)) return true;
+                    if (WriteOnlyFieldCarriesValue(p.Value, fields, depth + 1)) return true;
+                }
+                return false;
+            case JsonValueKind.Array:
+                foreach (var item in e.EnumerateArray())
+                    if (WriteOnlyFieldCarriesValue(item, fields, depth + 1)) return true;
+                return false;
+            default:
+                return false;
+        }
+
+        static bool HasValue(JsonElement v) => v.ValueKind is not (JsonValueKind.Null or JsonValueKind.Undefined);
+    }
+
+    // The keys of a workflow node's config_overrides that name a stored row by NAME (NodeReferences): their value is a
+    // reference, not material, even where the key reads like a secret's.
+    private static readonly HashSet<string> WorkflowNameReferenceKeys = new(StringComparer.Ordinal) { "credential" };
+
+    // A workflow definition body ({ nodes: [ { config_overrides: {…} } ], … }): the name-reference positions of each
+    // node's config_overrides are exempt when they hold a plain name; everything else, nodes included, is screened as
+    // an opaque body.
+    private static bool SecretNamedFieldInWorkflowDefinition(JsonElement body)
+    {
+        if (body.ValueKind != JsonValueKind.Object) return SecretNamedField(body);
+        foreach (var p in body.EnumerateObject())
+        {
+            if (p.Name != "nodes" || p.Value.ValueKind != JsonValueKind.Array)
+            {
+                if (FieldCarriesSecret(p) || SecretNamedField(p.Value, 1)) return true;
+                continue;
+            }
+            foreach (var node in p.Value.EnumerateArray())
+            {
+                if (node.ValueKind != JsonValueKind.Object)
+                {
+                    if (SecretNamedField(node, 2)) return true;
+                    continue;
+                }
+                foreach (var field in node.EnumerateObject())
+                {
+                    if (field.Name != "config_overrides" || field.Value.ValueKind != JsonValueKind.Object)
+                    {
+                        if (FieldCarriesSecret(field) || SecretNamedField(field.Value, 3)) return true;
+                        continue;
+                    }
+                    foreach (var o in field.Value.EnumerateObject())
+                    {
+                        if (WorkflowNameReferenceKeys.Contains(o.Name) && IsPlainName(o.Value)) continue;
+                        if (FieldCarriesSecret(o) || SecretNamedField(o.Value, 4)) return true;
+                    }
+                }
+            }
+        }
+        return false;
+    }
+
+    // A credential name as a workflow stores it: any name the credential-name contract accepts (CredentialRules —
+    // no length limit, so every existing credential can be named), provided it is a literal rather than a ${…}
+    // template, holds no control characters, and is not itself credential-shaped material.
+    internal static bool IsPlainName(JsonElement value) =>
+        value.ValueKind == JsonValueKind.String && value.GetString() is { } v
+        && Data.Models.CredentialRules.IsValidName(v)
+        && !v.Contains("${", StringComparison.Ordinal) && !v.Any(char.IsControl)
+        && !CredentialShapes.LooksLikeCredential(v);
+
+    // A property whose name is a secret's (SecretRedaction's list) holding a non-empty string that is not just an id.
+    private static bool FieldCarriesSecret(JsonProperty p) =>
+        p.Value.ValueKind == JsonValueKind.String && SecretRedaction.SensitiveName(p.Name)
+        && p.Value.GetString() is { } v && !string.IsNullOrWhiteSpace(v) && !Guid.TryParse(v, out _);
+
+    private static bool SecretNamedField(JsonElement e, int depth = 0)
+    {
+        if (depth > 64) return true;
+        switch (e.ValueKind)
+        {
+            case JsonValueKind.Object:
+                foreach (var p in e.EnumerateObject())
+                {
+                    if (FieldCarriesSecret(p)) return true;
+                    if (SecretNamedField(p.Value, depth + 1)) return true;
+                }
+                return false;
+            case JsonValueKind.Array:
+                foreach (var item in e.EnumerateArray())
+                    if (SecretNamedField(item, depth + 1)) return true;
+                return false;
+            default:
+                return false;
+        }
+    }
+
     private static void Collect(JsonElement e, List<string> into)
     {
         switch (e.ValueKind)
@@ -431,6 +633,10 @@ public static class SecretRedaction
         "sessionid", "sessionkey", "credential", "credentials", "credentialvalue",
         "privatetoken", "xauthtoken", "xaccesstoken", "jwt", "pat", "personalaccesstoken", "apisecret", "webhooksecret",
         "signingkey", "signingsecret", "encryptionkey", "sshkey", "masterkey", "accountkey", "sharedaccesskey", "secrettoken",
+        // The self-API's and the agent tools' own secret-material names (na_governance WriteCredential, ToolTelemetry's
+        // SecretArgumentNames): a key's passphrase is as secret as the key.
+        "keypassphrase", "privatekeypassphrase", "sshprivatekey", "privatekeypem", "secretvalue", "confirmpassword",
+        "enablesecret", "enablepassword",
     };
 
     // A value under a name that ends in key or token (key, api_key, user_token) is not always a secret (an issue key such as

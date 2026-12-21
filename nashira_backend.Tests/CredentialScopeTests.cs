@@ -81,12 +81,28 @@ public class CredentialScopeTests
 
     // ─── Covers ──────────────────────────────────────────────────────────
 
-    [Fact]
-    public void Unscoped_covers_anything()
+    // NOCA Phase 0: a blank scope used to mean "unrestricted" (this test asserted it). It
+    // now fails closed — an unscoped credential may be sent nowhere until an Admin scopes it.
+    [Theory]
+    [InlineData(null)]
+    [InlineData("")]
+    [InlineData("   ")]
+    [InlineData("\n\t ")]
+    public void Unscoped_covers_nothing(string? allowedHosts)
     {
-        Assert.True(CredentialScope.Covers(null, "203.0.113.1"));
-        Assert.True(CredentialScope.Covers("", "anything"));
-        Assert.True(CredentialScope.Permits(new Credential(), "198.51.100.1"));
+        Assert.False(CredentialScope.Covers(allowedHosts, "203.0.113.1"));
+        Assert.False(CredentialScope.Covers(allowedHosts, "anything"));
+        Assert.False(CredentialScope.Covers(allowedHosts, ""));
+        Assert.False(CredentialScope.Covers(allowedHosts, null));
+        Assert.False(CredentialScope.Permits(new Credential { AllowedHosts = allowedHosts }, "198.51.100.1"));
+    }
+
+    [Fact]
+    public void Permits_fails_closed_for_a_missing_or_unscoped_credential_and_isscoped_is_unchanged()
+    {
+        Assert.False(CredentialScope.Permits(new Credential(), "198.51.100.1"));
+        Assert.False(CredentialScope.Permits(null, "198.51.100.1"));
+        Assert.True(CredentialScope.Permits(new Credential { AllowedHosts = "198.51.100.1" }, "198.51.100.1"));
         Assert.False(CredentialScope.IsScoped(new Credential()));
         Assert.True(CredentialScope.IsScoped(new Credential { AllowedHosts = "10.0.0.1" }));
     }

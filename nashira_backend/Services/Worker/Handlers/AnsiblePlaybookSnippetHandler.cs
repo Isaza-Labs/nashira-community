@@ -8,6 +8,7 @@ using nashira_backend.Data.Models;
 using nashira_backend.Services.Ai.Secrets;
 using nashira_backend.Services.Identity;
 using nashira_backend.Services.Security;
+using nashira_backend.Services.Ssh;
 using nashira_backend.Services.Worker.Python;
 using nashira_backend.Services.Workflow;
 
@@ -20,22 +21,50 @@ namespace nashira_backend.Services.Worker.Handlers;
 // Targets, per workflow.v1 snippets/SPEC.md:
 //   hosts   (C) — an array of inventory device names (or IPs), or the string `all`
 //   device  (A) — one inventory device, name or IP, exactly like the ssh snippet
-//   host    (A) — one literal address outside inventory
+//   host    (A) — an IP, resolved to an inventory device by IP exactly like the ssh
+//                 snippet's `host` — never an ad-hoc target (no match is `not_found`)
 //   targets (A) — same as `hosts`
-// Inventory devices get the run's environment gate (the same allow trio the ssh
-// snippet enforces) and their credential's password — refused outright when the
-// run's user is not an Admin (the playbook can read the password it is handed;
-// DeviceTrustPolicy R5), and when the credential has a scope that does not cover the
-// device's address; a literal `host` gets neither.
+// Every target is an inventory device and gets the run's environment gate (the same
+// allow trio the ssh snippet enforces) and its credential's password — refused
+// outright when the run's user is not an Admin (the playbook can read the password it
+// is handed; DeviceTrustPolicy R5), and when the credential's allowed hosts do not
+// cover the device's address (an unscoped credential covers none: CredentialScope
+// fails closed).
+//
+// Host keys are verified, never skipped (NOCA Phase 0): every target needs a pinned
+// host-key fingerprint, the key the device presents is matched against that pin
+// before the play starts, and only the matching key is written to the run's own
+// known_hosts, with ANSIBLE_HOST_KEY_CHECKING=True. A device with no pin, or one
+// presenting another key, fails the step (`host_key_unverified`) before
+// ansible-playbook runs. Payload keys named `ansible_*` are refused: as extra-vars
+// they would override the inventory (`ansible_host`, `ansible_ssh_common_args`, …).
+// The key is read with the device's own SSH stack (its Python environment, and the SSH
+// fallback environment when paramiko refuses its host key algorithm), as the SSH runner
+// that pinned it would. The inventory is keyed by address, so two distinct devices
+// sharing one address cannot both be targets (`duplicate_target_address`, before
+// anything starts).
+//
+// One deadline (the step's timeout) covers the whole execution: host-key verification,
+// the play's exit and the end of its output all share it (ChildProcessExit). On that
+// timeout, and on the caller's cancellation, the ansible-playbook process tree — and any
+// descendant still holding its output — is killed and its exit awaited before the run's
+// temp dir (owner-only, 0700) is removed; a cancellation is rethrown, a timeout is the
+// step's `timeout` failure.
+//
+// The child process does not inherit the backend's environment: it gets an explicit
+// allowlist (ChildEnvironment) and an isolated HOME/TMPDIR inside the run's temp dir,
+// so the Data Protection keyring path, ConnectionStrings__*, ASPNETCORE_*, NASHIRA_*
+// and any other host secret never reach the playbook.
 // `hosts: all` means the run's target devices, which this handler is not handed —
 // it fails with `not_supported` and says so rather than guessing.
 //
-// The inventory written for the run lists every host; a password EVERY host shares
-// travels over env (ANSIBLE_SSH_PASS, never argv), since that variable reaches every
-// host. Otherwise (different passwords, or some hosts without one, such as a literal
-// `host`) they are written per host into the inventory file — owner-only, in a
-// temp dir deleted when the run ends. The whole resolved input travels as
-// --extra-vars so playbooks read runtime parameters via `{{ key }}` lookups.
+// The inventory written for the run lists every host, and each host's password as its
+// own `ansible_password` host variable — the variable the ssh and paramiko connection
+// plugins read it from (they have no environment binding for it: ANSIBLE_SSH_PASS was
+// silently ignored). The file is owner-only (0600) in the run's owner-only (0700) temp
+// dir and deleted with it; a password is never on the command line, and a host with no
+// credential gets none. The whole resolved input travels as --extra-vars so playbooks
+// read runtime parameters via `{{ key }}` lookups.
 // Key-based auth is not wired — matches the FlowWeaver handler's scope.
 //
 // Linux only: Windows returns a clear error rather than crashing on a missing
@@ -47,6 +76,24 @@ public sealed class AnsiblePlaybookSnippetHandler : ISnippetHandler
     private readonly ICurrentUser _user;
     private readonly ILogger<AnsiblePlaybookSnippetHandler> _logger;
     private readonly IPythonEnvironmentResolver? _environments;
+    private readonly ISshHostKeyScanner _hostKeys;
+
+    /// <summary>Where each run's temp dir is created. Settable so tests can observe the dir's lifecycle.</summary>
+    internal string TempRoot { get; init; } = Path.GetTempPath();
+
+    /// <summary>The lower bound of the step's timeout, in seconds. Settable so tests need not wait it out.</summary>
+    internal int MinimumTimeoutSeconds { get; init; } = 10;
+
+    /// <summary>How long the play's output may stay open after it exited (a descendant holding it). Settable for tests.</summary>
+    internal TimeSpan OutputGrace { get; init; } = ChildProcessExit.DefaultOutputGrace;
+
+    /// <summary>How the play's processes are signalled when they must be stopped. Settable so tests can make a kill fail.</summary>
+    internal ChildProcessExit.Killer ProcessKiller { get; init; } = ChildProcessExit.Killer.Default;
+
+    /// <summary>How the run's temp dir is removed once its play is gone. Settable so tests can make the removal fail.</summary>
+    internal Action<string> DeleteDirectory { get; init; } = RemoveDirectory;
+
+    internal static readonly Action<string> RemoveDirectory = path => Directory.Delete(path, recursive: true);
 
     /// <summary>
     /// What the play receives as <c>--extra-vars</c>: the whole resolved payload, so a
@@ -69,13 +116,15 @@ public sealed class AnsiblePlaybookSnippetHandler : ISnippetHandler
 
     public AnsiblePlaybookSnippetHandler(
         AppDbContext db, ISecretProtector protector, ICurrentUser user,
-        ILogger<AnsiblePlaybookSnippetHandler> logger, IPythonEnvironmentResolver? environments = null)
+        ILogger<AnsiblePlaybookSnippetHandler> logger, IPythonEnvironmentResolver? environments = null,
+        ISshHostKeyScanner? hostKeys = null)
     {
         _db = db;
         _protector = protector;
         _user = user;
         _logger = logger;
         _environments = environments;
+        _hostKeys = hostKeys ?? new ParamikoHostKeyScanner();
     }
 
     public string Type => Data.Models.Snippet.TypeAnsiblePlaybook;
@@ -83,8 +132,16 @@ public sealed class AnsiblePlaybookSnippetHandler : ISnippetHandler
     // Playbooks mutate device state with no automatic compensation.
     public IdempotencyKind DefaultIdempotency => IdempotencyKind.NonReversible;
 
-    // One line of the inventory the run is given.
-    internal sealed record Target(string Host, string? Username, string? Password);
+    // One line of the inventory the run is given. `HostKeyFingerprint` is the device's pin; `Device` its name;
+    // `PythonEnvironmentId` the device's own Python environment (the SSH stack its host key is read with).
+    internal sealed record Target(string Host, string? Username, string? Password,
+        string? HostKeyFingerprint = null, string? Device = null, Guid? PythonEnvironmentId = null);
+
+    /// <summary>The code for a target whose host key could not be verified against its pin.</summary>
+    public const string HostKeyUnverifiedCode = "host_key_unverified";
+
+    /// <summary>The code for targets the inventory could not tell apart: two distinct devices on one address.</summary>
+    public const string DuplicateTargetAddressCode = "duplicate_target_address";
 
     public async Task<SnippetResult> ExecuteAsync(SnippetRequest request, CancellationToken ct)
     {
@@ -101,7 +158,31 @@ public sealed class AnsiblePlaybookSnippetHandler : ISnippetHandler
             return SnippetResult.Fail(
                 "the snippet has no playbook — put the YAML in the snippet's `code`", "bad_input");
 
-        var timeoutSec = Math.Clamp(request.TimeoutSeconds <= 0 ? 600 : request.TimeoutSeconds, 10, 3600);
+        var timeoutSec = Math.Clamp(request.TimeoutSeconds <= 0 ? 600 : request.TimeoutSeconds, MinimumTimeoutSeconds, 3600);
+
+        // One deadline for the whole execution: verifying every target's host key (one scan per target) and the play
+        // itself share the step's timeout, so a run with many slow targets cannot exceed it.
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        deadline.CancelAfter(TimeSpan.FromSeconds(timeoutSec));
+        try
+        {
+            return await ExecuteWithinDeadlineAsync(request, playbook!, timeoutSec, deadline.Token, ct);
+        }
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested && deadline.IsCancellationRequested)
+        {
+            _logger.LogWarning("workflow.ansible.timeout seconds={Seconds}", timeoutSec);
+            return TimedOut(timeoutSec);
+        }
+    }
+
+    private static SnippetResult TimedOut(int timeoutSec) =>
+        SnippetResult.Fail($"ansible-playbook timed out after {timeoutSec}s", "timeout", retryable: true);
+
+    // Everything after the step's deadline started: `deadline` is cancelled by the timeout or by the caller (`ct`).
+    private async Task<SnippetResult> ExecuteWithinDeadlineAsync(
+        SnippetRequest request, string playbook, int timeoutSec, CancellationToken deadline, CancellationToken ct)
+    {
+        var input = request.Input;
 
         // The snippet's Python environment, when it names one: ansible-playbook is then
         // the environment's own (ansible-core installed into it), so a playbook can pin
@@ -115,7 +196,7 @@ public sealed class AnsiblePlaybookSnippetHandler : ISnippetHandler
                     PythonEnvironmentUnavailableException.Code);
             try
             {
-                environment = await _environments.ResolveAsync(environmentId, ct);
+                environment = await _environments.ResolveAsync(environmentId, deadline);
             }
             catch (PythonEnvironmentUnavailableException ex)
             {
@@ -128,99 +209,84 @@ public sealed class AnsiblePlaybookSnippetHandler : ISnippetHandler
                     PythonEnvironmentUnavailableException.Code);
         }
 
-        var (targets, failure) = await ResolveTargetsAsync(input, request.Environment, ct);
+        var (targets, failure) = await ResolveTargetsAsync(input, request.Environment, deadline);
         if (failure is not null) return failure;
+
+        // A login the inventory cannot carry exactly is refused before any scan, file or process: Ansible would
+        // otherwise try another value (or fail to read the inventory) and report what it made of it.
+        if (InventoryRefusal(targets) is { } unrepresentable)
+        {
+            _logger.LogWarning("workflow.ansible.credential_not_representable");
+            return unrepresentable;
+        }
+
+        // Every target's host key, matched against its pin before anything is written or started.
+        var (knownHosts, hostKeyFailure) = await VerifiedKnownHostsAsync(targets, deadline);
+        if (hostKeyFailure is not null) return hostKeyFailure;
 
         var extraVarsJson = ExtraVarsJson(input);
 
-        var tmpDir = Path.Combine(Path.GetTempPath(), $"na-ansible-{Guid.NewGuid():N}");
-        Directory.CreateDirectory(tmpDir);
+        var tmpDir = Path.Combine(TempRoot, $"na-ansible-{Guid.NewGuid():N}");
+        CreatePrivateDirectory(tmpDir);
         var playbookFile = Path.Combine(tmpDir, "playbook.yml");
-        var inventoryFile = Path.Combine(tmpDir, "inventory.ini");
+        var inventoryFile = Path.Combine(tmpDir, "inventory.yml");
+        // False only while a started child may still be running: the temp dir is never removed from under it.
+        var childGone = true;
 
         try
         {
-            await File.WriteAllTextAsync(playbookFile, playbook, ct);
+            await File.WriteAllTextAsync(playbookFile, playbook, deadline);
+            var layout = await PrepareRunDirectoryAsync(tmpDir, knownHosts, deadline);
 
-            // One password shared by every host travels as an env var rather than on
-            // the CLI, so it never appears in the process listing. Otherwise they go
-            // per host into the inventory — owner-only, and gone with the temp dir —
-            // so a host with no credential is never handed another host's password.
-            var passwords = targets.Select(t => t.Password).Where(p => !string.IsNullOrEmpty(p)).Distinct().ToList();
-            var sharedPassword = SharedPassword(targets);
+            // Every host's password goes into the inventory as its own host variable — never on the command line
+            // or in the environment — in a file created owner-only before anything is written to it.
+            await WritePrivateFileAsync(inventoryFile, Inventory(targets), deadline);
+            // What the play's output is masked for: each host's password and the username that came with it from the
+            // stored credential (every Target username does: ResolveTargetsAsync takes both from the credential),
+            // in every form Ansible renders text in (PasswordForms). Values under 4 characters are not masked inside
+            // other text (RedactPasswords). The step's own status fields are not touched: host, hosts and the
+            // stats keys are the targets' addresses, written from the targets, and ok / changed / exit_code are not
+            // text, so a username that happens to equal an address fragment or a recap key costs no field and no count.
+            var masked = targets.SelectMany(t => new[] { t.Password, t.Username })
+                .Where(v => !string.IsNullOrEmpty(v)).Distinct(StringComparer.Ordinal).ToList();
 
-            var inventory = new StringBuilder();
-            inventory.AppendLine("[targets]");
-            foreach (var t in targets)
-            {
-                inventory.Append(t.Host);
-                if (!string.IsNullOrWhiteSpace(t.Username))
-                    inventory.Append($" ansible_user={t.Username}");
-                if (sharedPassword is null && !string.IsNullOrEmpty(t.Password))
-                    inventory.Append($" ansible_password={Quote(t.Password!)}");
-                inventory.AppendLine();
-            }
-            await File.WriteAllTextAsync(inventoryFile, inventory.ToString(), ct);
-            if (sharedPassword is null && passwords.Count > 0)
-                File.SetUnixFileMode(inventoryFile, UnixFileMode.UserRead | UnixFileMode.UserWrite);
-
-            var psi = new ProcessStartInfo
-            {
-                FileName = environment is null
-                    ? "ansible-playbook"
-                    : Path.Combine(environment.BinDir, "ansible-playbook"),
-                RedirectStandardOutput = true,
-                RedirectStandardError = true,
-                UseShellExecute = false,
-                CreateNoWindow = true,
-                WorkingDirectory = tmpDir,
-            };
-            psi.ArgumentList.Add("-i");
-            psi.ArgumentList.Add(inventoryFile);
-            psi.ArgumentList.Add(playbookFile);
-            psi.ArgumentList.Add("--extra-vars");
-            psi.ArgumentList.Add(extraVarsJson);
-            psi.ArgumentList.Add("-l");
-            psi.ArgumentList.Add("targets");
-
-            if (environment is not null)
-            {
-                // ansible-playbook spawns its sibling tools and its interpreter by name;
-                // the environment's bin dir first makes those the environment's too.
-                psi.EnvironmentVariables["PATH"] = environment.BinDir + Path.PathSeparator
-                    + (psi.EnvironmentVariables["PATH"] ?? string.Empty);
-                psi.EnvironmentVariables["VIRTUAL_ENV"] = environment.Directory;
-            }
-            psi.EnvironmentVariables["ANSIBLE_HOST_KEY_CHECKING"] = "False";
-            psi.EnvironmentVariables["ANSIBLE_STDOUT_CALLBACK"] = "default";
-            if (!string.IsNullOrWhiteSpace(sharedPassword))
-                psi.EnvironmentVariables["ANSIBLE_SSH_PASS"] = sharedPassword;
+            var psi = StartInfo(
+                environment is null ? "ansible-playbook" : Path.Combine(environment.BinDir, "ansible-playbook"),
+                ["-i", inventoryFile, playbookFile, "--extra-vars", extraVarsJson, "-l", "targets"],
+                tmpDir,
+                ChildEnvironment(Environment.GetEnvironmentVariables(), layout, environment?.BinDir,
+                    environment?.Directory));
 
             using var proc = new Process { StartInfo = psi };
             proc.Start();
+            childGone = false;
 
-            var stdoutTask = proc.StandardOutput.ReadToEndAsync(ct);
-            var stderrTask = proc.StandardError.ReadToEndAsync(ct);
-
-            using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-            cts.CancelAfter(TimeSpan.FromSeconds(timeoutSec));
-            try
+            // The play's exit and the end of its output share the deadline: a descendant left holding an inherited
+            // pipe cannot keep the step waiting past it. On the deadline and the caller's cancellation alike, the play
+            // and everything it spawned are stopped before the finally below removes its working directory — and a
+            // kill that did not take leaves the directory where it is.
+            var run = await ChildProcessExit.RunAsync(proc, deadline, OutputGrace, ProcessKiller);
+            childGone = run.Gone;
+            // A kill that did not take (or could not be confirmed), finished run or not: the finally keeps the dir.
+            if (!run.Gone) _logger.LogError("workflow.ansible.kill_incomplete");
+            if (!run.Finished)
             {
-                await proc.WaitForExitAsync(cts.Token);
-            }
-            catch (OperationCanceledException) when (!ct.IsCancellationRequested)
-            {
-                try { proc.Kill(entireProcessTree: true); } catch { /* best effort */ }
-                return SnippetResult.Fail($"ansible-playbook timed out after {timeoutSec}s", "timeout",
-                    retryable: true);
+                ct.ThrowIfCancellationRequested();
+                _logger.LogWarning("workflow.ansible.timeout seconds={Seconds}", timeoutSec);
+                return TimedOut(timeoutSec);
             }
 
-            // Everything the step reports is redacted before it is used: the recap
-            // parsed below, the output, the logs and the error all derive from these.
-            var stdout = RedactPasswords(await stdoutTask, passwords);
-            var stderr = RedactPasswords(await stderrTask, passwords);
+            // The recap's counts are read from the play's own output: masking first would turn a password or username
+            // that is also a recap key (`changed`, `failed`) into `[redacted]=2` and lose the count. Only the counts
+            // come from the raw text; every text the step returns or records — the recap line included — is masked.
             var success = proc.ExitCode == 0;
-            var recaps = targets.ToDictionary(t => t.Host, t => ParsePlayRecap(stdout, t.Host));
+            // Keyed by address: distinct targets never share one (ResolveTargetsAsync refuses that).
+            var recaps = targets.ToDictionary(t => t.Host,
+                t => ParsePlayRecap(run.Stdout, t.Host) is { } recap
+                    ? recap with { Raw = RedactPasswords(recap.Raw, masked) }
+                    : null);
+            var stdout = RedactPasswords(run.Stdout, masked);
+            var stderr = RedactPasswords(run.Stderr, masked);
             var firstHost = targets[0].Host;
 
             return new SnippetResult
@@ -260,31 +326,109 @@ public sealed class AnsiblePlaybookSnippetHandler : ISnippetHandler
         }
         finally
         {
-            try { Directory.Delete(tmpDir, recursive: true); } catch { /* cleanup best effort */ }
+            if (childGone)
+            {
+                // The directory holds the inventory with the passwords: a deletion that failed is reported (fixed text,
+                // the directory and the exception's type — never a file's contents), unlike a clean removal, and
+                // unlike the intentional retention below.
+                try { DeleteDirectory(tmpDir); }
+                catch (Exception ex)
+                {
+                    _logger.LogError("workflow.ansible.temp_cleanup_failed temp_dir={Dir} error={ErrorType}",
+                        tmpDir, ex.GetType().Name);
+                }
+            }
+            else
+            {
+                // A child that did not exit after being killed may still be reading the playbook or inventory: its
+                // directory is left (owner-only) rather than pulled from under it, and said so.
+                _logger.LogError("workflow.ansible.child_still_running temp_dir_kept={Dir}", tmpDir);
+            }
         }
     }
 
-    // Every target of the run, or the step's failure. Inventory devices get the
-    // environment gate and then their linked credential — whose scope must cover the
-    // device's address before anything is decrypted: an out-of-scope credential fails
-    // the step rather than letting the play run without it. A literal `host` gets
-    // neither. Internal so the gate is testable without a Linux worker.
+    // The run's temp dir, created owner-only (0700): it holds the inventory (with the passwords), the known_hosts
+    // and the child's HOME and TMPDIR.
+    internal static void CreatePrivateDirectory(string path)
+    {
+        if (OperatingSystem.IsWindows())
+            Directory.CreateDirectory(path);
+        else
+            Directory.CreateDirectory(path, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+    }
+
+    // Every target of the run, or the step's failure. Every target is an inventory
+    // device: it gets the environment gate and then its linked credential — whose
+    // scope must cover the device's address before anything is decrypted: an
+    // out-of-scope (or unscoped) credential fails the step rather than letting the play
+    // run without it. `host` is resolved to an inventory device by IP, never used as a
+    // literal. Internal so the gate is testable without a Linux worker.
     internal async Task<(List<Target> Targets, SnippetResult? Failure)> ResolveTargetsAsync(
         JsonElement input, string? environment, CancellationToken ct)
     {
         var targets = new List<Target>();
+
+        // Extra-vars outrank the inventory: a payload key like `ansible_host` would send the play (and the
+        // device's password) to an address no scope check ever saw.
+        if (ConnectionOverrideKeys(input) is { Count: > 0 } overrides)
+            return (targets, SnippetResult.Fail(
+                $"payload keys {string.Join(", ", overrides.Select(k => "`" + k + "`"))} are refused: `ansible_*` "
+                + "variables would override the inventory's connection settings", "bad_input"));
+
         var (deviceRefs, all) = HostRefs(input);
         if (all)
             return (targets, SnippetResult.Fail(
                 "`hosts: all` (the run's target devices) is not supported by this build — list the device names",
                 "not_supported"));
 
-        foreach (var deviceRef in deviceRefs)
+        var lookups = deviceRefs.Select(r => (Ref: r, ByIpOnly: false)).ToList();
+        // `host` is an address and matches an inventory device by IP only, like the ssh snippet's `host`.
+        var hostRef = Str(input, "host")?.Trim();
+        if (!string.IsNullOrWhiteSpace(hostRef)) lookups.Add((hostRef!, true));
+
+        foreach (var (deviceRef, byIpOnly) in lookups)
         {
-            var device = await _db.Devices.AsNoTracking().FirstOrDefaultAsync(
-                d => d.IsActive && (d.DeviceName == deviceRef || d.IpAddress == deviceRef), ct);
+            // A name names one device. An address can be shared by several active devices (inventory allows it), and
+            // picking one of them would be a guess about where the play — and a password — goes: refused instead.
+            var device = byIpOnly
+                ? null
+                : await _db.Devices.AsNoTracking().FirstOrDefaultAsync(d => d.IsActive && d.DeviceName == deviceRef, ct);
             if (device is null)
-                return (targets, SnippetResult.Fail($"device '{deviceRef}' is not in inventory", "not_found"));
+            {
+                var byAddress = await _db.Devices.AsNoTracking()
+                    .Where(d => d.IsActive && d.IpAddress == deviceRef)
+                    .OrderBy(d => d.DeviceName)
+                    .Take(2)
+                    .ToListAsync(ct);
+                if (byAddress.Count > 1)
+                {
+                    _logger.LogWarning("workflow.ansible.ambiguous_address devices={First},{Second}",
+                        byAddress[0].DeviceName, byAddress[1].DeviceName);
+                    return (targets, SnippetResult.Fail(
+                        $"'{deviceRef}' is the address of more than one inventory device ('{byAddress[0].DeviceName}', "
+                        + $"'{byAddress[1].DeviceName}', …) — name the device instead", DuplicateTargetAddressCode));
+                }
+                device = byAddress.FirstOrDefault();
+            }
+            if (device is null)
+                return (targets, byIpOnly
+                    ? SnippetResult.Fail(
+                        $"host '{deviceRef}' does not match any inventory device by IP — register it first", "not_found")
+                    : SnippetResult.Fail($"device '{deviceRef}' is not in inventory", "not_found"));
+            // The same device named twice (by name and by `host`) is one target.
+            if (targets.Any(t => string.Equals(t.Device, device.DeviceName, StringComparison.Ordinal))) continue;
+            // Two distinct devices on one address: the inventory, the host-key line and the play recap are all keyed
+            // by address, so the run could not tell them apart (nor whose credential reached which). Refused before
+            // this device's credential is read and before anything starts.
+            if (targets.FirstOrDefault(t => string.Equals(t.Host, device.IpAddress, StringComparison.OrdinalIgnoreCase))
+                is { } sameAddress)
+            {
+                _logger.LogWarning("workflow.ansible.duplicate_target_address devices={First},{Second}",
+                    sameAddress.Device, device.DeviceName);
+                return (targets, SnippetResult.Fail(
+                    $"devices '{sameAddress.Device}' and '{device.DeviceName}' share the address {device.IpAddress}; one "
+                    + "run cannot target both — list only one of them", DuplicateTargetAddressCode));
+            }
 
             if (DeviceEnvironmentPolicy.Refusal(device, environment) is { } refusal)
             {
@@ -331,43 +475,315 @@ public sealed class AnsiblePlaybookSnippetHandler : ISnippetHandler
                     }
                 }
             }
-            targets.Add(new Target(device.IpAddress, username, password));
+            targets.Add(new Target(device.IpAddress, username, password, device.ExpectedSshHostKeyFingerprint,
+                device.DeviceName, device.PythonEnvironmentId));
         }
-
-        // `host` is a literal for machines outside inventory.
-        var literalHost = Str(input, "host");
-        if (!string.IsNullOrWhiteSpace(literalHost))
-            targets.Add(new Target(literalHost!.Trim(), null, null));
 
         if (targets.Count == 0)
             return (targets, SnippetResult.Fail(
-                "cannot resolve a target — give `hosts` (inventory names), `device` (inventory name or IP) or `host`",
+                "cannot resolve a target — give `hosts` (inventory names), `device` (inventory name or IP) or `host` "
+                + "(an inventory device's IP)",
                 "bad_input"));
 
         return (targets, null);
     }
 
+    // Top-level payload keys that would reach the play as connection variables.
+    internal static List<string> ConnectionOverrideKeys(JsonElement input) =>
+        input.ValueKind != JsonValueKind.Object
+            ? []
+            : input.EnumerateObject().Select(p => p.Name)
+                .Where(n => n.TrimStart().StartsWith("ansible_", StringComparison.OrdinalIgnoreCase))
+                .Distinct(StringComparer.Ordinal)
+                .ToList();
+
     /// <summary>
-    /// The one password every target shares, or null. Only when EVERY target carries
-    /// that same password may it travel as ANSIBLE_SSH_PASS: that variable applies to
-    /// every host in the run, so a target without a credential (a literal `host`, or a
-    /// device with none) must not receive another device's password through it.
+    /// The known_hosts text for the run: for every target, the key it presents, only when it matches the device's
+    /// pinned fingerprint. A target with no pin, or presenting no key that matches, fails the step: the play would
+    /// otherwise have to trust whatever answered at that address. <paramref name="ct"/> is the step's deadline: a
+    /// cancellation (the step's timeout or the caller's) ends the scans and propagates.
     /// </summary>
-    internal static string? SharedPassword(IReadOnlyList<Target> targets)
+    internal async Task<(string KnownHosts, SnippetResult? Failure)> VerifiedKnownHostsAsync(
+        IReadOnlyList<Target> targets, CancellationToken ct)
     {
-        if (targets.Count == 0) return null;
-        var first = targets[0].Password;
-        if (string.IsNullOrEmpty(first)) return null;
-        return targets.All(t => t.Password == first) ? first : null;
+        var lines = new StringBuilder();
+        foreach (var target in targets)
+        {
+            var name = target.Device ?? target.Host;
+            if (string.IsNullOrWhiteSpace(target.HostKeyFingerprint))
+            {
+                _logger.LogWarning("workflow.ansible.host_key_unpinned device={Device}", name);
+                return (string.Empty, SnippetResult.Fail(
+                    $"device '{name}' has no pinned SSH host key, so an Ansible run cannot verify it — connect to it once "
+                    + "with an ssh step or device_connect (which pins the key it sees), or have an Admin set the pin",
+                    HostKeyUnverifiedCode));
+            }
+            IReadOnlyList<SshHostKey> presented;
+            try
+            {
+                presented = await _hostKeys.ScanAsync(target.Host, 22, target.PythonEnvironmentId, ct);
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                _logger.LogWarning("workflow.ansible.host_key_scan_failed device={Device} error={Error}", name, ex.GetType().Name);
+                presented = [];
+            }
+            var matching = presented.Where(k => SshHostKeyPins.Matches(target.HostKeyFingerprint, k.Fingerprint)).ToList();
+            if (matching.Count == 0)
+            {
+                _logger.LogWarning("workflow.ansible.host_key_unverified device={Device} presented={Count}", name, presented.Count);
+                return (string.Empty, SnippetResult.Fail(
+                    $"device '{name}' did not present the SSH host key it is pinned to (or could not be reached to "
+                    + "check it); the play was not started", HostKeyUnverifiedCode));
+            }
+            foreach (var key in matching) lines.Append(target.Host).Append(' ').Append(key.KeyType).Append(' ').Append(key.KeyBase64).Append('\n');
+        }
+        return (lines.ToString(), null);
+    }
+
+    /// <summary>Paths inside the run's temp dir that stand in for the host's own.</summary>
+    internal sealed record RunLayout(string Root, string Home, string Temp, string KnownHostsFile, string ConfigFile);
+
+    // An isolated HOME (with the verified known_hosts) and TMPDIR inside the run's temp dir, and an ansible.cfg that
+    // turns host key checking on for every connection plugin. Deleted with the temp dir.
+    internal static async Task<RunLayout> PrepareRunDirectoryAsync(string root, string knownHosts, CancellationToken ct)
+    {
+        var home = Path.Combine(root, "home");
+        var ssh = Path.Combine(home, ".ssh");
+        var temp = Path.Combine(root, "tmp");
+        // Owner-only all the way down, whatever the root's own mode (the handler creates it 0700 too).
+        CreatePrivateDirectory(root);
+        CreatePrivateDirectory(home);
+        CreatePrivateDirectory(ssh);
+        CreatePrivateDirectory(temp);
+        CreatePrivateDirectory(Path.Combine(temp, "ansible-local"));
+        var knownHostsFile = Path.Combine(ssh, "known_hosts");
+        await File.WriteAllTextAsync(knownHostsFile, knownHosts, ct);
+        var config = Path.Combine(root, "ansible.cfg");
+        await File.WriteAllTextAsync(config,
+            "[defaults]\nhost_key_checking = True\n\n"
+            // The run's inventory is YAML, read by the yaml plugin alone: a file it cannot parse fails the play
+            // rather than falling through to the INI parser (or running against an empty inventory).
+            + "[inventory]\nenable_plugins = yaml\nunparsed_is_failed = True\n\n"
+            + "[paramiko_connection]\nhost_key_auto_add = False\nrecord_host_keys = False\n", ct);
+        if (!OperatingSystem.IsWindows())
+        {
+            File.SetUnixFileMode(ssh, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+            File.SetUnixFileMode(knownHostsFile, UnixFileMode.UserRead | UnixFileMode.UserWrite);
+        }
+        return new RunLayout(root, home, temp, knownHostsFile, config);
+    }
+
+    // Host variables the child may inherit as they are: what a process needs to find binaries and decode text.
+    // Everything else of the backend's environment (ConnectionStrings__*, ASPNETCORE_*, NASHIRA_*, the Data
+    // Protection keyring path, provider keys, …) is dropped.
+    internal static readonly string[] InheritedVariables = ["PATH", "LANG", "LC_ALL", "LC_CTYPE", "TZ"];
+
+    private const string DefaultPath = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
+
+    /// <summary>
+    /// The complete environment of the ansible-playbook process: the inherited allowlist, an isolated HOME/TMPDIR,
+    /// Ansible's temp dirs and host key checking ON against the run's own known_hosts. Nothing else — no password:
+    /// those are in the inventory (<see cref="Inventory"/>).
+    /// </summary>
+    internal static Dictionary<string, string> ChildEnvironment(
+        System.Collections.IDictionary hostEnvironment, RunLayout layout, string? environmentBinDir,
+        string? environmentDirectory)
+    {
+        var env = new Dictionary<string, string>(StringComparer.Ordinal);
+        foreach (var name in InheritedVariables)
+            if (hostEnvironment[name] is string value && value.Length > 0)
+                env[name] = value;
+
+        env.TryAdd("PATH", DefaultPath);
+        // ansible-core refuses to start under a non-UTF-8 locale.
+        env.TryAdd("LANG", "C.UTF-8");
+        if (environmentBinDir is not null)
+        {
+            // ansible-playbook spawns its sibling tools and its interpreter by name;
+            // the environment's bin dir first makes those the environment's too.
+            env["PATH"] = environmentBinDir + Path.PathSeparator + env["PATH"];
+            if (environmentDirectory is not null) env["VIRTUAL_ENV"] = environmentDirectory;
+        }
+
+        env["HOME"] = layout.Home;
+        env["TMPDIR"] = layout.Temp;
+        env["ANSIBLE_CONFIG"] = layout.ConfigFile;
+        env["ANSIBLE_LOCAL_TEMP"] = Path.Combine(layout.Temp, "ansible-local");
+        env["ANSIBLE_REMOTE_TEMP"] = "~/.ansible/tmp";
+        env["ANSIBLE_HOST_KEY_CHECKING"] = "True";
+        env["ANSIBLE_PARAMIKO_HOST_KEY_AUTO_ADD"] = "False";
+        env["ANSIBLE_PARAMIKO_RECORD_HOST_KEYS"] = "False";
+        env["ANSIBLE_SSH_COMMON_ARGS"] =
+            $"-o StrictHostKeyChecking=yes -o UserKnownHostsFile={layout.KnownHostsFile} -o GlobalKnownHostsFile=/dev/null";
+        env["ANSIBLE_STDOUT_CALLBACK"] = "default";
+        return env;
+    }
+
+    /// <summary>The process to start, with its environment replaced (not merged) by <paramref name="environment"/>.</summary>
+    internal static ProcessStartInfo StartInfo(
+        string fileName, IEnumerable<string> arguments, string workingDirectory, IReadOnlyDictionary<string, string> environment)
+    {
+        var psi = new ProcessStartInfo
+        {
+            FileName = fileName,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+            UseShellExecute = false,
+            CreateNoWindow = true,
+            WorkingDirectory = workingDirectory,
+        };
+        foreach (var a in arguments) psi.ArgumentList.Add(a);
+        // ProcessStartInfo starts from a copy of this process's environment: clear it, then add only what was chosen.
+        psi.Environment.Clear();
+        foreach (var (k, v) in environment) psi.Environment[k] = v;
+        return psi;
+    }
+
+    /// <summary>
+    /// The run's YAML inventory: every target in the <c>targets</c> group, with its own <c>ansible_user</c> and
+    /// <c>ansible_password</c> host variables — what Ansible's ssh and paramiko connection plugins read the login from
+    /// (with the ssh plugin the password then reaches ssh through sshpass's file descriptor, not the command line). A
+    /// password is per host, so a target without a credential (a device with none) is never handed another device's
+    /// password, shared or not.
+    /// </summary>
+    /// <remarks>
+    /// Every value reaches the connection plugin exactly as stored. Each is a double-quoted YAML scalar, so the parser
+    /// never resolves it to another type (<c>1_000</c>, <c>1e6</c>, <c>0x1234</c>, <c>None</c>, <c>true</c> and
+    /// <c>1:20</c> stay strings) and quotes, backslashes, <c>#</c> and <c>key=value</c> text stay part of it. Each is
+    /// also tagged <c>!unsafe</c>, so Ansible never templates it (<c>a{{ 2 }}b</c> stays as written). A value a
+    /// one-line double-quoted scalar cannot carry exactly (see <see cref="IsInventoryRepresentable"/>) throws here;
+    /// the run refuses such a target before anything is written (<see cref="InventoryRefusal"/>).
+    /// </remarks>
+    internal static string Inventory(IReadOnlyList<Target> targets)
+    {
+        var inventory = new StringBuilder();
+        inventory.Append("targets:\n  hosts:\n");
+        foreach (var t in targets)
+        {
+            var user = string.IsNullOrWhiteSpace(t.Username) ? null : t.Username;
+            var password = string.IsNullOrEmpty(t.Password) ? null : t.Password;
+            inventory.Append("    ").Append(YamlString(t.Host)).Append(':');
+            if (user is null && password is null)
+            {
+                inventory.Append(" {}\n");
+                continue;
+            }
+            inventory.Append('\n');
+            if (user is not null)
+                inventory.Append("      ansible_user: !unsafe ").Append(YamlString(user)).Append('\n');
+            if (password is not null)
+                inventory.Append("      ansible_password: !unsafe ").Append(YamlString(password)).Append('\n');
+        }
+        return inventory.ToString();
+    }
+
+    /// <summary>The code for a target whose login the inventory cannot carry exactly.</summary>
+    public const string CredentialNotRepresentableCode = "credential_not_representable";
+
+    /// <summary>
+    /// The step's failure when any target's address, username or password cannot be written to the inventory exactly
+    /// as it is, or a username is one OpenSSH would not log in with as stored (<see cref="IsSshUsernameSupported"/>);
+    /// otherwise null. The message is fixed: it never repeats the value (or any part of it).
+    /// </summary>
+    internal static SnippetResult? InventoryRefusal(IReadOnlyList<Target> targets)
+    {
+        if (!targets.All(t => IsInventoryRepresentable(t.Host)
+                              && (t.Username is null || IsInventoryRepresentable(t.Username))
+                              && (t.Password is null || IsInventoryRepresentable(t.Password))))
+            return SnippetResult.Fail(
+                "a target device's credential has a username or password with a control character, line break or "
+                + "other character the play's inventory cannot carry exactly — change the credential and retry",
+                CredentialNotRepresentableCode);
+        // A username the inventory carries, but OpenSSH (the ssh connection plugin's transport) would not log in with
+        // as stored. The inventory leaves out a blank username (Inventory), so there is nothing to check for one.
+        if (!targets.All(t => string.IsNullOrWhiteSpace(t.Username) || IsSshUsernameSupported(t.Username)))
+            return SnippetResult.Fail(
+                "a target device's credential has a username OpenSSH cannot log in with as stored (whitespace, a "
+                + "leading '-', or one of ' ` \" \\ ; & < > | ( ) { } $ %) — change the credential and retry",
+                CredentialNotRepresentableCode);
+        return null;
+    }
+
+    // Characters OpenSSH's ssh refuses in a remote username, or that the ssh connection plugin's `-o User="…"` cannot
+    // carry: quotes and the backslash break (or are consumed by) OpenSSH's own argument quoting; the rest are the shell
+    // metacharacters ssh rejects ("remote username contains invalid characters", OpenSSH 8.9p1 with the CVE-2023-51385
+    // fix and 9.6p1 alike); `%` is a token-expansion character in ssh's configuration, kept out so the login does not
+    // depend on whether the image's OpenSSH expands tokens in User.
+    private const string SshUsernameRefused = "'`\"\\;&<>|(){}$%";
+
+    /// <summary>
+    /// Whether the ssh connection plugin's default transport (OpenSSH, given <c>-o User="&lt;username&gt;"</c>) logs in
+    /// as exactly <paramref name="username"/>. Refused: whitespace (ssh rejects a space before '-', and a login with
+    /// spaces is not portable), a leading '-', and <see cref="SshUsernameRefused"/>. Kept: letters (non-ASCII too),
+    /// digits and <c>. _ - @ # + = , : / ~ ! ? * [ ] ^</c> — a DOMAIN-qualified login is written <c>user@domain</c>.
+    /// Checked by evaluating OpenSSH's configuration offline (<c>ssh -G</c>) in the tests.
+    /// </summary>
+    internal static bool IsSshUsernameSupported(string username)
+    {
+        if (username.Length == 0 || username[0] == '-') return false;
+        foreach (var c in username)
+            if (char.IsWhiteSpace(c) || SshUsernameRefused.Contains(c)) return false;
+        return true;
+    }
+
+    /// <summary>
+    /// Whether <paramref name="value"/> survives a one-line double-quoted YAML scalar exactly. Refused: C0 and C1
+    /// control characters (tab, line feed and carriage return included) and DEL, the Unicode line and paragraph
+    /// separators (YAML 1.1 line breaks), the byte-order mark, U+FFFE/U+FFFF, and an unpaired surrogate — characters
+    /// YAML folds, strips or rejects, or that no SSH login carries as typed.
+    /// </summary>
+    internal static bool IsInventoryRepresentable(string value)
+    {
+        for (var i = 0; i < value.Length; i++)
+        {
+            var c = value[i];
+            if (char.IsHighSurrogate(c))
+            {
+                if (i + 1 < value.Length && char.IsLowSurrogate(value[i + 1])) { i++; continue; }
+                return false;
+            }
+            if (char.IsLowSurrogate(c)) return false;
+            int code = c;
+            if (code < 0x20 || code is >= 0x7F and <= 0x9F || code is 0x2028 or 0x2029 or 0xFEFF or 0xFFFE or 0xFFFF)
+                return false;
+        }
+        return true;
+    }
+
+    // A double-quoted YAML scalar: `\` and `"` are the only characters it escapes; everything else is literal.
+    private static string YamlString(string value)
+    {
+        if (!IsInventoryRepresentable(value))
+            throw new ArgumentException("the value cannot be written to the inventory exactly", nameof(value));
+        var quoted = new StringBuilder(value.Length + 2).Append('"');
+        foreach (var c in value)
+        {
+            if (c is '\\' or '"') quoted.Append('\\');
+            quoted.Append(c);
+        }
+        return quoted.Append('"').ToString();
+    }
+
+    // `content` in a new file that is owner-only (0600) from the moment it exists, so no other user can open it in
+    // between (an existing file at that path is replaced). Windows has no such mode: there it is a plain file.
+    internal static async Task WritePrivateFileAsync(string path, string content, CancellationToken ct)
+    {
+        var options = new FileStreamOptions { Mode = FileMode.Create, Access = FileAccess.Write };
+        if (!OperatingSystem.IsWindows()) options.UnixCreateMode = UnixFileMode.UserRead | UnixFileMode.UserWrite;
+        await using var stream = new FileStream(path, options);
+        await using var writer = new StreamWriter(stream, new UTF8Encoding(encoderShouldEmitUTF8Identifier: false));
+        await writer.WriteAsync(content.AsMemory(), ct);
     }
 
     public const string Redacted = "[redacted]";
 
     /// <summary>
-    /// <paramref name="text"/> with every literal occurrence of each password replaced by
-    /// <c>[redacted]</c>; longest first, so a password containing another is not left
-    /// half-visible. Passwords shorter than 4 characters are skipped: replacing them would
-    /// shred the output.
+    /// <paramref name="text"/> with every occurrence of each password (and each stored-credential username: the
+    /// handler passes both) replaced by <c>[redacted]</c>, in each
+    /// representation the play's output renders it in (<see cref="PasswordForms"/>): one left-to-right pass, longest
+    /// match first, so a password containing another is not left half-visible. Passwords shorter than 4 characters
+    /// are skipped: replacing them would shred the output.
     /// </summary>
     /// <remarks>
     /// Defence in depth against accidental disclosure (a verbose module, a failed task
@@ -378,15 +794,96 @@ public sealed class AnsiblePlaybookSnippetHandler : ISnippetHandler
     internal static string RedactPasswords(string? text, IEnumerable<string?> passwords)
     {
         if (string.IsNullOrEmpty(text)) return text ?? string.Empty;
-        foreach (var secret in passwords
-                     .Where(p => p is { Length: >= 4 })
-                     .Distinct(StringComparer.Ordinal)
-                     .OrderByDescending(p => p!.Length))
-        {
-            text = text.Replace(secret!, Redacted, StringComparison.Ordinal);
-        }
-        return text;
+        var forms = passwords
+            .Where(p => p is { Length: >= 4 })
+            .Distinct(StringComparer.Ordinal)
+            .SelectMany(p => PasswordForms(p!))
+            .Distinct(StringComparer.Ordinal)
+            .ToList();
+        return forms.Count == 0 ? text : SecretRedactor.Redact(text, forms) ?? string.Empty;
     }
+
+    /// <summary>
+    /// The ways the play's output can spell <paramref name="password"/>: as it is; as the body of a JSON string the way
+    /// Ansible's callbacks write results (Python's <c>json.dumps</c>: quotes, backslashes and control characters
+    /// escaped, non-ASCII as it is or, with <c>ensure_ascii</c>, as <c>\uXXXX</c>); as the body of a Python <c>repr</c>
+    /// (a module's arguments in a traceback or a <c>msg</c>, in either quote style); single-quoted for YAML and for a
+    /// shell (<c>'</c> doubled, and <c>'"'"'</c>); and each of those once more inside a JSON string (a result whose
+    /// text is itself JSON or a repr).
+    /// </summary>
+    internal static IReadOnlyList<string> PasswordForms(string password)
+    {
+        var first = new List<string>
+        {
+            password,
+            JsonBody(password, asciiOnly: false),
+            JsonBody(password, asciiOnly: true),
+            PythonReprBody(password, '\''),
+            PythonReprBody(password, '"'),
+            password.Replace("'", "''", StringComparison.Ordinal),
+            password.Replace("'", "'\"'\"'", StringComparison.Ordinal),
+        };
+        var forms = new List<string>(first);
+        foreach (var form in first)
+        {
+            forms.Add(JsonBody(form, asciiOnly: false));
+            forms.Add(JsonBody(form, asciiOnly: true));
+        }
+        return forms.Distinct(StringComparer.Ordinal).ToList();
+    }
+
+    // The body of a JSON string as Python's json.dumps writes it: `"` and `\` escaped, \n \r \t \b \f by name, other
+    // C0 controls as \u00XX; with ensure_ascii (asciiOnly) every non-ASCII UTF-16 unit as \uXXXX too.
+    private static string JsonBody(string value, bool asciiOnly)
+    {
+        var sb = new StringBuilder(value.Length + 8);
+        foreach (var c in value)
+        {
+            switch (c)
+            {
+                case '"': sb.Append("\\\""); break;
+                case '\\': sb.Append("\\\\"); break;
+                case '\n': sb.Append("\\n"); break;
+                case '\r': sb.Append("\\r"); break;
+                case '\t': sb.Append("\\t"); break;
+                case '\b': sb.Append("\\b"); break;
+                case '\f': sb.Append("\\f"); break;
+                default:
+                    if (c < 0x20 || (asciiOnly && c > 0x7E)) sb.Append("\\u").Append(((int)c).ToString("x4"));
+                    else sb.Append(c);
+                    break;
+            }
+        }
+        return sb.ToString();
+    }
+
+    // The body of Python's repr() of a str quoted with `quote`: the backslash and that quote escaped, \t \n \r by name,
+    // and what Python does not print as is (controls, format and private-use characters, separators other than the
+    // space, unassigned code points) as \xXX, \uXXXX or \UXXXXXXXX.
+    private static string PythonReprBody(string value, char quote)
+    {
+        var sb = new StringBuilder(value.Length + 8);
+        foreach (var rune in value.EnumerateRunes())
+        {
+            var v = rune.Value;
+            if (v == '\\' || v == quote) sb.Append('\\').Append((char)v);
+            else if (v == '\t') sb.Append("\\t");
+            else if (v == '\n') sb.Append("\\n");
+            else if (v == '\r') sb.Append("\\r");
+            else if (v == ' ' || (v < 0x7F && v >= 0x20)) sb.Append((char)v);
+            else if (!PythonPrintable(rune))
+                sb.Append(v < 0x100 ? $"\\x{v:x2}" : v < 0x10000 ? $"\\u{v:x4}" : $"\\U{v:x8}");
+            else sb.Append(rune.ToString());
+        }
+        return sb.ToString();
+    }
+
+    private static bool PythonPrintable(System.Text.Rune rune) =>
+        System.Text.Rune.GetUnicodeCategory(rune) is not (System.Globalization.UnicodeCategory.Control
+            or System.Globalization.UnicodeCategory.Format or System.Globalization.UnicodeCategory.Surrogate
+            or System.Globalization.UnicodeCategory.PrivateUse or System.Globalization.UnicodeCategory.OtherNotAssigned
+            or System.Globalization.UnicodeCategory.LineSeparator or System.Globalization.UnicodeCategory.ParagraphSeparator
+            or System.Globalization.UnicodeCategory.SpaceSeparator);
 
     // The inventory references the payload names, and whether it asked for `all`.
     // `hosts` (canonical) and `targets` (alias) take an array or a lone string;
@@ -425,17 +922,26 @@ public sealed class AnsiblePlaybookSnippetHandler : ISnippetHandler
         return (refs.Distinct(StringComparer.Ordinal).ToList(), all);
     }
 
-    private sealed record PlayRecap(string Raw, int Ok, int Changed, int Unreachable, int Failed);
+    internal sealed record PlayRecap(string Raw, int Ok, int Changed, int Unreachable, int Failed);
 
-    private static PlayRecap? ParsePlayRecap(string stdout, string host)
+    // A PLAY RECAP line is `<host> : ok=N changed=N …` (the host padded with spaces to a column). The line belongs to
+    // `host` only when it starts with the whole address followed by that delimiter — optional whitespace, a colon,
+    // whitespace, `ok=` — so an address's own colons (IPv6: 2001:db8::1) are part of it, and neither 198.51.100.1
+    // vs 198.51.100.10 nor 2001:db8::1 vs 2001:db8::10 can claim each other's line.
+    internal static PlayRecap? ParsePlayRecap(string stdout, string host)
     {
+        var recapLine = new System.Text.RegularExpressions.Regex(
+            "^" + System.Text.RegularExpressions.Regex.Escape(host) + @"\s*:\s+ok=",
+            System.Text.RegularExpressions.RegexOptions.IgnoreCase | System.Text.RegularExpressions.RegexOptions.CultureInvariant);
         foreach (var line in stdout.Split('\n', StringSplitOptions.RemoveEmptyEntries))
         {
             var trimmed = line.Trim();
-            if (!trimmed.StartsWith(host, StringComparison.OrdinalIgnoreCase)) continue;
-            if (!trimmed.Contains("ok=", StringComparison.Ordinal)) continue;
-            return new PlayRecap(trimmed, Count(trimmed, "ok="), Count(trimmed, "changed="),
-                Count(trimmed, "unreachable="), Count(trimmed, "failed="));
+            var match = recapLine.Match(trimmed);
+            if (!match.Success) continue;
+            // The counts are read after the delimiter only: nothing in the host field can be taken for one.
+            var counts = trimmed[(match.Length - "ok=".Length)..];
+            return new PlayRecap(trimmed, Count(counts, "ok="), Count(counts, "changed="),
+                Count(counts, "unreachable="), Count(counts, "failed="));
         }
         return null;
     }
@@ -449,9 +955,6 @@ public sealed class AnsiblePlaybookSnippetHandler : ISnippetHandler
         while (end < recap.Length && char.IsDigit(recap[end])) end++;
         return int.TryParse(recap[start..end], out var n) ? n : 0;
     }
-
-    // INI inventory values: single quotes, with embedded quotes escaped.
-    private static string Quote(string s) => "'" + s.Replace("'", "'\"'\"'") + "'";
 
     private static string? Str(JsonElement e, string k) =>
         e.ValueKind == JsonValueKind.Object && e.TryGetProperty(k, out var v) && v.ValueKind == JsonValueKind.String

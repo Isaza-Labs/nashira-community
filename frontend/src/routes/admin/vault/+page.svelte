@@ -1395,7 +1395,7 @@
 						disabled={saving}
 						rows={3}
 						placeholder={'10.0.0.0/24\ncore-sw.example.net'}
-						hint="One per line: IP addresses, CIDR networks or exact hostnames. Device SSH refuses to send this credential anywhere else. Blank = not restricted, and only Admins can link it."
+						hint="Required for device use. One per line: IP addresses, CIDR networks or exact hostnames. SSH steps, device_connect and Ansible steps refuse to send this credential anywhere else. Blank = no hosts: the credential is never sent to a device (only Admins can link it, and the link stays inert until hosts are added)."
 					/>
 					<Checkbox
 						label="Operators may assign this credential"

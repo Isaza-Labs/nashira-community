@@ -319,7 +319,7 @@ export const workflows: DocSection[] = [
 					{ value: 'email_send', desc: 'Send mail through a named email channel or the default relay — cc/bcc, HTML and base64 attachments. Non-reversible.' },
 					{ value: 'email_mailbox', desc: 'Operate on the inbound (IMAP) side of an email channel: list, read, mark read/unread, move, archive or delete messages. A list step\'s `uids` output feeds the acting steps.' },
 					{ value: 'slack_message', desc: 'Post text to Slack. A Slack **messaging channel** (bot token) is used when one exists — the only path that can reply into a thread. Otherwise it goes through a **notification channel** (Slack, Teams or webhook; pick one with `via`), which refuses a threaded post with `not_supported` rather than flattening it. The delivery is recorded against the run. Non-reversible.' },
-					{ value: 'ansible_playbook', desc: 'Run the snippet’s YAML playbook against an inventory device (environment-gated) or a literal host. Linux worker with ansible-playbook only.' },
+					{ value: 'ansible_playbook', desc: 'Run the snippet’s YAML playbook against inventory devices only (environment-gated): `hosts`/`device` name inventory devices, and `host` is an inventory device’s IP, never a literal address outside inventory. Every target needs a pinned SSH host-key fingerprint, verified before the play starts (`host_key_unverified` otherwise). Linux worker with ansible-playbook only.' },
 					{ value: 'netconf / snmp_v3', desc: 'Reserved stubs: the types exist so shared workflows validate, and fail with not_implemented until a client library lands.' }
 				]
 			},

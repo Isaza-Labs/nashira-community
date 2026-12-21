@@ -9,10 +9,11 @@ using SecretEntity = nashira_backend.Data.Models.Secret;
 namespace nashira_backend.Services.Ai.Tools.Handlers;
 
 // Stores (upserts) an encrypted secret value under a name. The value is encrypted at
-// rest and never returned. Admin-only; write → single_confirm. Mirrors
-// SecretsController.Create/Update, including the name grammar — a secret the agent
-// creates has to be referenceable by the same ${secret:secret:<name>:value} marker as
-// one an admin typed.
+// rest and never returned. Admin-only. Mirrors SecretsController.Create/Update, including
+// the name grammar, so the stored row is referenced by the same
+// ${secret:secret:<name>:value} marker as one an admin typed. human_only (NOCA Phase 0):
+// the value would travel through the conversation, so the dispatcher refuses the call
+// before any handler runs and the model is never offered it; people set secrets in the Vault.
 public sealed class SetSecretHandler : IToolHandler
 {
     private static readonly JsonElement Schema = JsonDocument.Parse("""

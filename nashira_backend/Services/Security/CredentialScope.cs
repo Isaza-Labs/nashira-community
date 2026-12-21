@@ -12,7 +12,13 @@ namespace nashira_backend.Services.Security;
 //   a CIDR network       10.0.0.0/24, fd00::/8   (stored as its network address)
 //   an exact hostname    core-sw.lab.example     (case-insensitive, no wildcards)
 // Stored canonical: entries joined by '\n', in the order first written, de-duplicated.
-// Null (or blank) is "unscoped": the credential behaves as it did before scopes.
+// Null (or blank) is "unscoped", and an unscoped credential may be sent NOWHERE: the
+// send-time checks (Covers/Permits) fail closed. Before NOCA Phase 0 a blank scope
+// meant "unrestricted", which let any credential an Admin never scoped be sent to any
+// address a device row (or a step payload) named. Compatibility: an existing
+// credential with no allowed hosts stops working for device SSH, device_connect and
+// Ansible until an Admin gives it a scope; IsScoped (assignability, R1/R3/R4) is
+// unchanged.
 //
 // Matching never resolves names. A device addressed by IP is matched only against IP
 // and CIDR entries; a device addressed by name only against hostname entries. That is
@@ -80,18 +86,22 @@ public static partial class CredentialScope
 
     public static bool IsScoped(Credential credential) => !string.IsNullOrWhiteSpace(credential.AllowedHosts);
 
-    /// <summary>True when the credential may be sent to <paramref name="host"/>; an unscoped credential may.</summary>
-    public static bool Permits(Credential credential, string? host) => Covers(credential.AllowedHosts, host);
+    /// <summary>
+    /// True when the credential may be sent to <paramref name="host"/>. An unscoped credential (no allowed hosts)
+    /// may be sent nowhere: fail closed.
+    /// </summary>
+    public static bool Permits(Credential? credential, string? host) =>
+        credential is not null && Covers(credential.AllowedHosts, host);
 
     /// <summary>
     /// Whether <paramref name="host"/> (a device address: IP or hostname) falls inside
-    /// <paramref name="allowedHosts"/>. Null/blank scope covers everything; a scope
-    /// covers nothing it does not literally list. Entries that do not parse are ignored,
-    /// so a damaged row fails closed.
+    /// <paramref name="allowedHosts"/>. A null/blank scope covers NOTHING (fail closed);
+    /// a scope covers nothing it does not literally list. Entries that do not parse are
+    /// ignored, so a damaged row fails closed too.
     /// </summary>
     public static bool Covers(string? allowedHosts, string? host)
     {
-        if (string.IsNullOrWhiteSpace(allowedHosts)) return true;
+        if (string.IsNullOrWhiteSpace(allowedHosts)) return false;
         var target = (host ?? string.Empty).Trim();
         if (target.Length == 0) return false;
 

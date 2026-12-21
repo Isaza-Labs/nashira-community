@@ -389,6 +389,8 @@ public class DeviceTrustPolicyTests
     public async Task An_admin_step_naming_a_credential_uses_it()
     {
         using var w = new World();
+        // An unscoped credential is sent nowhere (CredentialScope fails closed): scoped to the device here.
+        await w.ScopeAsync("break-glass", "10.0.0.9");
         var (handler, runner) = w.Ssh(Admin);
 
         var result = await handler.ExecuteAsync(
@@ -404,6 +406,7 @@ public class DeviceTrustPolicyTests
     public async Task An_operator_step_still_uses_the_devices_own_linked_credential()
     {
         using var w = new World();
+        await w.ScopeAsync("device-default", "10.0.0.9");
         var (handler, runner) = w.Ssh(Operator);
 
         var result = await handler.ExecuteAsync(
@@ -752,15 +755,54 @@ public class DeviceTrustPolicyTests
         Assert.Equal("ops-pw", runner.Last!.Password);
     }
 
+    // NOCA Phase 0: payload material used to skip the credential entirely ("needs no credential row and no
+    // scope"), so a username plus a ${secret:…} password could send any stored secret to any device. Now a
+    // payload reference must name a stored credential whose scope covers the device; other sources are refused.
     [Fact]
-    public async Task Payload_material_needs_no_credential_row_and_no_scope()
+    public async Task Payload_material_from_a_source_with_no_scope_is_refused()
     {
         using var w = new World();
-        var (handler, runner) = w.Ssh(Operator);
+        var (handler, runner) = w.Ssh(Admin);
 
         var result = await handler.ExecuteAsync(Step("""
             {"device":"moved-box","command":"show version","username":"local",
              "password":"${secret:secret:box-pw:value}"}
+            """), default);
+
+        Assert.False(result.Success);
+        Assert.Equal(SshSnippetHandler.UnscopedSecretSourceCode, result.ErrorCode);
+        Assert.Equal(0, runner.Calls);
+    }
+
+    [Theory]
+    [InlineData("password", "${secret:credential:ops-ssh:password}")]
+    [InlineData("private_key", "${secret:credential:ops-ssh:private_key}")]
+    [InlineData("key_passphrase", "${secret:credential:ops-ssh:passphrase}")]
+    [InlineData("enable_secret", "${secret:credential:ops-ssh:password}")]
+    public async Task Payload_material_from_a_credential_out_of_scope_is_refused_even_with_an_explicit_username(
+        string key, string reference)
+    {
+        using var w = new World();
+        var (handler, runner) = w.Ssh(Admin);
+
+        // moved-box (203.0.113.7) is outside ops-ssh's 10.0.0.0/24.
+        var input = new Dictionary<string, object> { ["device"] = "moved-box", ["command"] = "show version", ["username"] = "local", [key] = reference };
+        var result = await handler.ExecuteAsync(Step(JsonSerializer.Serialize(input)), default);
+
+        Assert.False(result.Success);
+        Assert.Equal(CredentialScope.OutOfScopeCode, result.ErrorCode);
+        Assert.Equal(0, runner.Calls);
+    }
+
+    [Fact]
+    public async Task Payload_material_from_a_credential_in_scope_is_sent()
+    {
+        using var w = new World();
+        var (handler, runner) = w.Ssh(Admin);
+
+        var result = await handler.ExecuteAsync(Step("""
+            {"device":"scoped-box","command":"show version","username":"local",
+             "password":"${secret:credential:ops-ssh:password}"}
             """), default);
 
         Assert.True(result.Success, result.Error);
@@ -850,9 +892,15 @@ public class DeviceTrustPolicyTests
         var device = new AnsiblePlaybookSnippetHandler.Target("10.0.0.20", "ops", "ops-pw");
         var literal = new AnsiblePlaybookSnippetHandler.Target("198.51.100.1", null, null);
 
-        Assert.Equal("ops-pw", AnsiblePlaybookSnippetHandler.SharedPassword([device, device with { Host = "10.0.0.21" }]));
-        Assert.Null(AnsiblePlaybookSnippetHandler.SharedPassword([device, literal]));
-        Assert.Null(AnsiblePlaybookSnippetHandler.SharedPassword([literal, device]));
+        // Every password is the host's own inventory variable: a host without one gets none, whatever the others share.
+        var inventory = AnsiblePlaybookSnippetHandler.Inventory([device, device with { Host = "10.0.0.21" }, literal]);
+
+        Assert.Equal(
+            "targets:\n  hosts:\n"
+            + "    \"10.0.0.20\":\n      ansible_user: !unsafe \"ops\"\n      ansible_password: !unsafe \"ops-pw\"\n"
+            + "    \"10.0.0.21\":\n      ansible_user: !unsafe \"ops\"\n      ansible_password: !unsafe \"ops-pw\"\n"
+            + "    \"198.51.100.1\": {}\n",
+            inventory);
     }
 
     // ─── R5: an Ansible step hands the device password to the playbook ───
@@ -935,7 +983,7 @@ public class DeviceTrustPolicyTests
     }
 
     [Fact]
-    public async Task Ansible_lets_an_operator_target_devices_without_a_usable_credential_and_literal_hosts()
+    public async Task Ansible_lets_an_operator_target_devices_without_a_usable_credential_but_never_a_literal_host()
     {
         using var w = new World();
         using (var db = w.Db())
@@ -946,12 +994,12 @@ public class DeviceTrustPolicyTests
                 new Credential
                 {
                     CredentialId = keyId, Name = "key-cred", AuthMethod = Credential.AuthMethodKey,
-                    Username = "k", IsActive = true,
+                    Username = "k", IsActive = true, AllowedHosts = "10.0.0.60",
                 },
                 new Credential
                 {
                     CredentialId = noUserId, Name = "no-user", AuthMethod = Credential.AuthMethodPassword,
-                    EncryptedPassword = w.Protector.Encrypt("nouser-pw"), IsActive = true,
+                    EncryptedPassword = w.Protector.Encrypt("nouser-pw"), IsActive = true, AllowedHosts = "10.0.0.61",
                 });
             db.Devices.AddRange(
                 new Device
@@ -967,26 +1015,30 @@ public class DeviceTrustPolicyTests
             await db.SaveChangesAsync();
         }
 
+        // `host` names an inventory device by IP (here bare-box again, which counts once).
         var (targets, failure) = await w.Ansible(Operator).ResolveTargetsAsync(
-            Args("""{"hosts":["bare-box","key-box","nouser-box"],"host":"198.51.100.1"}"""), "draft", default);
+            Args("""{"hosts":["bare-box","key-box","nouser-box"],"host":"10.0.0.50"}"""), "draft", default);
 
         Assert.Null(failure);
         Assert.Equal(
-            new[] { "10.0.0.50", "10.0.0.60", "10.0.0.61", "198.51.100.1" },
+            new[] { "10.0.0.50", "10.0.0.60", "10.0.0.61" },
             targets.Select(t => t.Host).ToArray());
         Assert.All(targets, t => Assert.Null(t.Password));
         Assert.Equal(0, w.Protector.Decrypts);
 
+        // NOCA Phase 0: a literal address outside inventory used to become a target with no checks at all.
         var (literalOnly, literalFailure) = await w.Ansible(Operator).ResolveTargetsAsync(
             Args("""{"host":"198.51.100.1"}"""), "draft", default);
-        Assert.Null(literalFailure);
-        Assert.Equal("198.51.100.1", Assert.Single(literalOnly).Host);
+        Assert.NotNull(literalFailure);
+        Assert.Equal("not_found", literalFailure!.ErrorCode);
+        Assert.Empty(literalOnly);
     }
 
     [Fact]
     public async Task Ansible_hands_an_admin_the_device_password()
     {
         using var w = new World();
+        await w.ScopeAsync("device-default", "10.0.0.9");
 
         var (targets, failure) = await w.Ansible(Admin).ResolveTargetsAsync(
             Args("""{"hosts":["core-sw","scoped-box"]}"""), "draft", default);
@@ -1305,6 +1357,16 @@ public class DeviceTrustPolicyTests
         public AnsiblePlaybookSnippetHandler Ansible(HardeningTestUser? user = null) =>
             new(Db(), _protector, user ?? new HardeningTestUser("admin"),
                 NullLogger<AnsiblePlaybookSnippetHandler>.Instance);
+
+        // Gives a fixture credential allowed hosts: since CredentialScope fails closed, a credential is only ever
+        // sent to an address its scope covers, so a test about something else scopes the one it sends.
+        public async Task ScopeAsync(string credentialName, string hosts)
+        {
+            using var db = Db();
+            var row = await db.Credentials.SingleAsync(c => c.Name == credentialName);
+            row.AllowedHosts = CredentialScope.Normalize(hosts);
+            await db.SaveChangesAsync();
+        }
 
         public CredentialController Credentials(CapturingAudit? audit = null) =>
             new(Db(), _protector, new HardeningTestUser("admin"), audit ?? new CapturingAudit());

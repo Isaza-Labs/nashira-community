@@ -573,6 +573,8 @@ public class SnippetAliasTests
             Username = "netops",
             EncryptedPassword = protector.Encrypt("device-pw"),
             IsActive = true,
+            // CredentialScope fails closed: a credential is sent only where its allowed hosts say.
+            AllowedHosts = "10.0.0.9",
         };
         var other = new Credential
         {
@@ -582,8 +584,19 @@ public class SnippetAliasTests
             Username = "root",
             EncryptedPassword = protector.Encrypt("break-glass-pw"),
             IsActive = true,
+            AllowedHosts = "10.0.0.9",
         };
-        db.Credentials.AddRange(credential, other);
+        var enable = new Credential
+        {
+            CredentialId = Guid.NewGuid(),
+            Name = "enable",
+            AuthMethod = Credential.AuthMethodPassword,
+            Username = "en",
+            EncryptedPassword = protector.Encrypt("en4ble"),
+            IsActive = true,
+            AllowedHosts = "10.0.0.9",
+        };
+        db.Credentials.AddRange(credential, other, enable);
         db.Devices.Add(new Device
         {
             DeviceId = Guid.NewGuid(),
@@ -601,6 +614,10 @@ public class SnippetAliasTests
         return (new SshSnippetHandler(db, protector, secrets, runner, new AllowAll(),
             new HardeningTestUser(role), NullLogger<SshSnippetHandler>.Instance), runner, secrets, db);
     }
+
+    // The canonical reference the ssh step resolves once the named credential passed its scope check.
+    private static string CredentialRef(AppDbContext db, string name, string field) =>
+        $"${{secret:credential:{db.Credentials.Single(c => c.Name == name).CredentialId}:{field}}}";
 
     [Fact]
     public async Task Ssh_accepts_a_single_command_string_as_the_alias_of_commands()
@@ -737,7 +754,8 @@ public class SnippetAliasTests
     public async Task Ssh_takes_enable_secret_or_the_enable_alias()
     {
         var (handler, runner, secrets, db) = await NewSsh();
-        secrets.Values["${secret:credential:enable:password}"] = "en4ble";
+        // The handler resolves a payload reference by the id of the credential row it scope-checked.
+        secrets.Values[CredentialRef(db, "enable", "password")] = "en4ble";
 
         await handler.ExecuteAsync(Request(
             """{"device":"core-sw","command":"show run","enable_secret":"${secret:credential:enable:password}"}"""),
@@ -764,7 +782,7 @@ public class SnippetAliasTests
     public async Task Ssh_refuses_plain_secret_material_but_resolves_a_secret_reference()
     {
         var (handler, runner, secrets, db) = await NewSsh();
-        secrets.Values["${secret:credential:break-glass:password}"] = "resolved-pw";
+        secrets.Values[CredentialRef(db, "break-glass", "password")] = "resolved-pw";
 
         var plainPassword = await handler.ExecuteAsync(
             Request("""{"device":"core-sw","command":"show version","password":"hunter2"}"""), default);

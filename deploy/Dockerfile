@@ -24,8 +24,14 @@ WORKDIR /app
 # renderer, so a PDF builds without it — but with no monospace font on the image the
 # code blocks in a report fall back to a proportional face, and pasted CLI output
 # loses the column alignment that made it worth pasting. ~1.5 MB for that.
+#
+# openssh-client and sshpass are the runtime dependencies of an ansible_playbook step's password login:
+# Ansible's default `ssh` connection plugin runs the OpenSSH client and, for a password, hands it over
+# through sshpass (on a file descriptor, never the command line). ansible-core itself comes from the
+# Python environment the snippet names; these system tools cannot.
 RUN apt-get update \
  && apt-get install -y --no-install-recommends python3 python3-pip iputils-ping fonts-dejavu-core \
+      openssh-client sshpass \
  && rm -rf /var/lib/apt/lists/*
 
 # netmiko/paramiko back the SSH runner. Pinned to netmiko 4.x. This is the "system"

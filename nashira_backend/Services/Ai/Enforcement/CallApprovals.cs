@@ -603,20 +603,27 @@ public static class CredentialShapes
 {
     private static readonly TimeSpan Limit = TimeSpan.FromMilliseconds(100);
 
+    // Every shape with no lookaround runs on the non-backtracking engine: linear in the text's length, so an ordinary
+    // multi-kilobyte string (a long credential name, a pasted config) is checked in time rather than refused when the
+    // timeout below fires. With the backtracking engine the URL shape alone was quadratic — every letter of a long run
+    // started a scheme that ran to the run's end before failing on "://". The timeout stays as the bound.
+    private const System.Text.RegularExpressions.RegexOptions Linear = System.Text.RegularExpressions.RegexOptions.NonBacktracking;
+
     private static readonly System.Text.RegularExpressions.Regex[] Patterns =
     [
-        new(@"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b", System.Text.RegularExpressions.RegexOptions.None, Limit),
-        new(@"\bgh[pousr]_[A-Za-z0-9]{20,}", System.Text.RegularExpressions.RegexOptions.None, Limit),
-        new(@"\bxox[abprs]-[A-Za-z0-9-]{10,}", System.Text.RegularExpressions.RegexOptions.None, Limit),
-        new(@"-----BEGIN [A-Z ]*PRIVATE KEY-----", System.Text.RegularExpressions.RegexOptions.None, Limit),
-        new(@"(?i)\b(?:bearer|basic)\s+[A-Za-z0-9._~+/=-]{12,}", System.Text.RegularExpressions.RegexOptions.None, Limit),
-        new(@"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}", System.Text.RegularExpressions.RegexOptions.None, Limit),
-        new(@"\bsk-[A-Za-z0-9]{20,}", System.Text.RegularExpressions.RegexOptions.None, Limit),
-        // key=value secrets inside a connection string or query string (Password=...;  pwd=...&).
+        new(@"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b", Linear, Limit),
+        new(@"\bgh[pousr]_[A-Za-z0-9]{20,}", Linear, Limit),
+        new(@"\bxox[abprs]-[A-Za-z0-9-]{10,}", Linear, Limit),
+        new(@"-----BEGIN [A-Z ]*PRIVATE KEY-----", Linear, Limit),
+        new(@"(?i)\b(?:bearer|basic)\s+[A-Za-z0-9._~+/=-]{12,}", Linear, Limit),
+        new(@"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}", Linear, Limit),
+        new(@"\bsk-[A-Za-z0-9]{20,}", Linear, Limit),
+        // key=value secrets inside a connection string or query string (Password=...;  pwd=...&). The lookbehind needs
+        // the backtracking engine; every attempt starts with a fixed keyword, so it stays linear too.
         new(@"(?i)(?<![a-z])(?:password|passwd|pwd|pw|secret|token|api[_-]?key|access[_-]?key|client[_-]?secret|sharedaccesskey|accountkey)\s*[=:]\s*[^\s;&,]+",
             System.Text.RegularExpressions.RegexOptions.None, Limit),
         // user:password@ in a URL.
-        new(@"[a-z][a-z0-9+.-]*://[^/\s:@]+:[^/\s@]+@", System.Text.RegularExpressions.RegexOptions.IgnoreCase, Limit),
+        new(@"[a-z][a-z0-9+.-]*://[^/\s:@]+:[^/\s@]+@", System.Text.RegularExpressions.RegexOptions.IgnoreCase | Linear, Limit),
     ];
 
     /// <summary>

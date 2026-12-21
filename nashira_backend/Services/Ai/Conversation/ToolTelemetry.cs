@@ -29,14 +29,53 @@ public static class ToolTelemetry
     private const int MaxTotalChars = 128_000;
     public const int MaxTextChars = 16_000;
 
-    // Argument names whose VALUE is secret material. Matched case-insensitively on the
-    // whole name, not as a substring: `api_key_header` names a header, and redacting it
-    // would hide the very thing an operator is trying to diagnose.
-    private static readonly HashSet<string> SecretArgumentNames = new(StringComparer.OrdinalIgnoreCase)
+    // Argument names whose VALUE is secret material. Matched on the whole name, not as a
+    // substring (`api_key_header` names a header, and redacting it would hide the very
+    // thing an operator is trying to diagnose), compared as the executor's write-only
+    // screening compares names: without case, separators or punctuation
+    // (WriteOnlyFields.NormalizeName), so `webhookUrl`, `Key-Passphrase` and `VALUE` are
+    // the same names as `webhook_url`, `key_passphrase` and `value`.
+    //
+    // Audited against every tool schema and snippet input that carries material
+    // (NOCA Phase 0): `key_passphrase` (create/update_credential, the ssh step) was
+    // missing, so an SSH key's passphrase reached the turn record, the audit row and
+    // the replayed ToolRunRecord verbatim. The siblings below are the other spellings
+    // the platform's own tools and snippets accept for the same kinds of material.
+    //
+    // Every write-only field the shipped self-API schemas declare (WriteOnlyFields) is in
+    // the set too: an `execute_operation` the executor refuses for carrying one (a
+    // secret's `value`, a channel's `webhook_url`, …) is recorded, shown and replayed
+    // with that field redacted.
+    internal static readonly HashSet<string> SecretArgumentNames = BuildSecretArgumentNames();
+
+    private static HashSet<string> BuildSecretArgumentNames()
     {
-        "value", "password", "new_password", "current_password", "token", "api_key", "apikey",
-        "secret", "client_secret", "private_key", "passphrase", "credential_value",
-    };
+        var names = new HashSet<string>(NormalizedNameComparer.Instance)
+        {
+            "value", "password", "new_password", "current_password", "old_password", "confirm_password",
+            "token", "access_token", "refresh_token", "id_token", "auth_token", "bearer_token", "session_token",
+            "api_key", "apikey", "api_token", "api_secret",
+            "secret", "client_secret", "secret_value", "credential_value",
+            "private_key", "private_key_pem", "ssh_private_key", "ssh_key",
+            "passphrase", "key_passphrase", "private_key_passphrase",
+            "enable_secret", "enable_password",
+            "jwt", "cookie", "authorization",
+            // A Slack or Teams incoming-webhook URL is the credential itself (na_notifications).
+            "webhook_url",
+        };
+        names.UnionWith(Enforcement.WriteOnlyFields.AllFieldNames);
+        return names;
+    }
+
+    private sealed class NormalizedNameComparer : IEqualityComparer<string>
+    {
+        public static readonly NormalizedNameComparer Instance = new();
+        public bool Equals(string? x, string? y) =>
+            x is null || y is null
+                ? ReferenceEquals(x, y)
+                : string.Equals(Enforcement.WriteOnlyFields.NormalizeName(x), Enforcement.WriteOnlyFields.NormalizeName(y), StringComparison.Ordinal);
+        public int GetHashCode(string obj) => Enforcement.WriteOnlyFields.NormalizeName(obj).GetHashCode(StringComparison.Ordinal);
+    }
 
     public static string Serialize(IReadOnlyList<ToolTelemetryEntry> calls)
     {
@@ -71,6 +110,15 @@ public static class ToolTelemetry
             });
         return slim.ToJsonString();
     }
+
+    /// <summary>
+    /// A call's arguments as they are shown (the <c>tool_start</c> event) and replayed: every secret-named value
+    /// redacted at any depth, exactly as the turn's records redact it, and nothing capped.
+    /// </summary>
+    public static JsonElement RedactedArguments(JsonElement args) =>
+        args.ValueKind is JsonValueKind.Undefined or JsonValueKind.Null
+            ? args
+            : System.Text.Json.JsonSerializer.SerializeToElement(RedactNode(args));
 
     // Replaces secret values anywhere in the argument object, at any depth, and caps
     // what survives. Returns a node rather than a string so the stored JSON stays

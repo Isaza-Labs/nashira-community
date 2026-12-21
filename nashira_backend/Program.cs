@@ -381,6 +381,8 @@ try
     builder.Services.AddScoped<nashira_backend.Services.Worker.Python.PythonEnvironmentService>();
     // Per-command SSH governance (Phase 5.5): classify + block destructive commands.
     builder.Services.AddSingleton<ISshCommandPolicy, SshCommandPolicy>();
+    // Reads the host key a device presents, so an Ansible run can verify it against the device's pin (NOCA Phase 0).
+    builder.Services.AddSingleton<ISshHostKeyScanner, ParamikoHostKeyScanner>();
 
     // Git integration (Phase 4): LibGit2Sharp working copies + git tools.
     builder.Services.AddScoped<IGitService, GitService>();

@@ -20,7 +20,10 @@ namespace nashira_backend.Services.Ai.Tools;
 //   1. Role check (PermissionClassifier.IsAllowed).
 //   2. Per-user resource permissions — the grants an administrator configured for
 //      this user on this domain and on the specific system the call names.
-//   3. Autonomy tier — human_only tools are never executed by the agent.
+//   3. Autonomy tier — human_only tools are never executed by the agent. This one
+//      runs FIRST, before the arguments are inspected or anything is resolved, so
+//      a human_only call (secret authoring: set_secret, create/update_credential)
+//      is refused deterministically whatever its arguments or the caller's role.
 //   4. Mutation budget — a per-scope counter of non-autonomous calls, so a
 //      runaway loop can't burn through many mutations in one turn.
 // A ToolDispatcher lives for one chat turn (scoped), so the budget resets per turn.
@@ -150,6 +153,9 @@ public sealed class ToolDispatcher
         string toolName, JsonElement args, CancellationToken ct)
     {
         toolName = CanonicalName(toolName);
+        // A human_only call is refused by dispatch whatever is approved: asking the user first would only show them
+        // a confirmation for a call that can never run.
+        if (IsHumanOnly(toolName)) return null;
         // Arguments that cannot be read are refused by dispatch before anything else, whatever the call
         // would reach: nothing about them is looked up here either, and nothing is asked first.
         if (!ArgumentText.Readable(args)) return null;
@@ -189,6 +195,10 @@ public sealed class ToolDispatcher
                 new { tool = toolName }, error: "unknown tool");
             return ToolCallOutput.Error($"unknown tool: {toolName}");
         }
+
+        // human_only: refused before anything else looks at the arguments (they may carry the very material the
+        // tool exists to store) and before any handler is resolved. The trace names the tool, never the arguments.
+        if (IsHumanOnly(toolName)) return HumanOnlyRefusal(toolName);
 
         // A call that reaches a hub connection is the gate's from the first check to the last: role,
         // access, manifest, grants, the legacy deny rows and the arguments, in that order, each outcome
@@ -245,14 +255,8 @@ public sealed class ToolDispatcher
             return ToolCallOutput.Error(denial);
         }
 
-        var permission = _permissions.GetPermission(toolName);
-        if (string.Equals(permission.Tier, PermissionClassifier.TierHumanOnly, StringComparison.OrdinalIgnoreCase))
-        {
-            _trace.Event(TraceEvent.CategoryTool, $"tool.{toolName}",
-                new { tool = toolName, gate = "autonomy" }, error: "human_only — the agent may never run this");
-            return ToolCallOutput.Error(
-                $"{toolName} is human_only — the agent cannot execute it. Tell the user to do it from the UI.");
-        }
+        // Checked again here (defence in depth): nothing between the first check and this one may run a handler.
+        if (IsHumanOnly(toolName)) return HumanOnlyRefusal(toolName);
 
         var counts = _permissions.CountsAgainstMutationBudget(toolName);
         if (counts && _mutationsUsed >= MutationBudget)
@@ -524,6 +528,18 @@ public sealed class ToolDispatcher
         }
         catch (JsonException) { }
         return result;
+    }
+
+    private bool IsHumanOnly(string toolName) =>
+        string.Equals(_permissions.GetPermission(toolName).Tier, PermissionClassifier.TierHumanOnly, StringComparison.OrdinalIgnoreCase);
+
+    private ToolCallOutput HumanOnlyRefusal(string toolName)
+    {
+        _trace.Event(TraceEvent.CategoryTool, $"tool.{toolName}",
+            new { tool = toolName, gate = "autonomy" }, error: "human_only — the agent may never run this");
+        _logger.LogWarning("ai.tool.dispatch.human_only tool={Tool}", toolName);
+        return ToolCallOutput.Error(
+            $"{toolName} is human_only — the agent cannot execute it. Tell the user to do it from the UI.");
     }
 
     private async Task AuditAsync(string toolName, JsonElement args, bool ok, string? error, CancellationToken ct)

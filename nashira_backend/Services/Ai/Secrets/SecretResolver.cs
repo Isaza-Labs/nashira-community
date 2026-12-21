@@ -243,6 +243,38 @@ public sealed partial class SecretResolver : ISecretResolver
         return sb.ToString();
     }
 
+    /// <summary>
+    /// <paramref name="template"/> with each <c>${secret:…}</c> marker substituted through <paramref name="resolver"/>,
+    /// every marker resolved exactly once (one lookup, one decryption, one access record), and the value each marker
+    /// resolved to added to <paramref name="resolved"/>. What is recorded is what went into the returned text, from the
+    /// same resolution: a caller that masks a response with it never depends on a second lookup that could answer
+    /// differently (a rotation in between). The template's literal text (configuration, not a secret) is not
+    /// recorded, and neither is a marker left unresolved (left literal).
+    /// </summary>
+    public static async Task<string> SubstituteRecordingAsync(
+        ISecretResolver resolver, string template, bool allowSessionRefs, ICollection<string> resolved, CancellationToken ct)
+    {
+        if (string.IsNullOrEmpty(template) || !template.Contains("${secret:", StringComparison.Ordinal))
+            return template;
+        var matches = TokenRegex().Matches(template);
+        if (matches.Count == 0) return template;
+
+        var sb = new StringBuilder(template.Length);
+        var cursor = 0;
+        foreach (Match m in matches)
+        {
+            sb.Append(template, cursor, m.Index - cursor);
+            // The marker alone: the resolver substitutes it as it would inside the template (unresolved: left as is).
+            var value = await resolver.SubstituteAsync(m.Value, allowSessionRefs, ct);
+            if (!string.IsNullOrEmpty(value) && !string.Equals(value, m.Value, StringComparison.Ordinal))
+                resolved.Add(value);
+            sb.Append(value);
+            cursor = m.Index + m.Length;
+        }
+        sb.Append(template, cursor, template.Length - cursor);
+        return sb.ToString();
+    }
+
     // ─── per-source lookups ─────────────────────────────────────────────
 
     private async Task<string?> ResolveSecretAsync(

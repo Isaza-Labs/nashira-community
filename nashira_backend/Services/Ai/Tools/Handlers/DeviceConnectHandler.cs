@@ -2,6 +2,7 @@ using System.Text.Json;
 using Microsoft.EntityFrameworkCore;
 using nashira_backend.Data.Db;
 using nashira_backend.Data.Models;
+using nashira_backend.Services.Ai.Secrets;
 using nashira_backend.Services.Security;
 using nashira_backend.Services.Ssh;
 using nashira_backend.Services.Identity;
@@ -162,10 +163,17 @@ public sealed class DeviceConnectHandler : IToolHandler
         };
 
         var outcome = await _runner.RunAsync(request, ct);
+        // The material this session presented, masked out of whatever the device (or the runner's error) sends back:
+        // a device that echoes its login must not hand the decrypted credential to the model (NOCA Phase 0). Values
+        // only: the property names are this tool's result contract (the dispatcher reads `error` to know the call
+        // failed), so a short password that collides with one must not rename it. And untrusted values only: the
+        // status identifiers this backend writes (error_kind, device, …: SshRunOutcome.ControlledFields) are kept, so
+        // a password "auth_failed" cannot rewrite the failure's classification.
+        string[] material = [.. new[] { password, privateKey, keyPassphrase }.OfType<string>()];
         if (!outcome.Ok || outcome.Result is null)
         {
             _logger.LogWarning("ssh.exec.failed device={Device} kind={Kind}", device.DeviceName, outcome.ErrorKind);
-            return JsonSerializer.SerializeToElement(new
+            return SecretRedactor.RedactValues(JsonSerializer.SerializeToElement(new
             {
                 error = outcome.Error ?? "SSH execution failed",
                 error_kind = outcome.ErrorKind,
@@ -174,7 +182,7 @@ public sealed class DeviceConnectHandler : IToolHandler
                 python_environment = outcome.PythonEnvironment,
                 ssh_env_fallback = outcome.SshEnvFallback,
                 ssh_env_fallback_error = outcome.SshEnvFallbackError,
-            });
+            }), material, SshRunOutcome.ControlledFields);
         }
 
         var result = outcome.Result;
@@ -190,7 +198,7 @@ public sealed class DeviceConnectHandler : IToolHandler
             parsed = structured ? r.Parsed : null,
         });
 
-        return JsonSerializer.SerializeToElement(new
+        return SecretRedactor.RedactValues(JsonSerializer.SerializeToElement(new
         {
             device = device.DeviceName,
             host = device.IpAddress,
@@ -203,7 +211,7 @@ public sealed class DeviceConnectHandler : IToolHandler
             python_environment = outcome.PythonEnvironment,
             ssh_env_fallback = outcome.SshEnvFallback,
             ssh_env_fallback_error = outcome.SshEnvFallbackError,
-        });
+        }), material, SshRunOutcome.ControlledFields);
     }
 
     // Trust-on-first-use: pin the SSH host key the first time we see it so later

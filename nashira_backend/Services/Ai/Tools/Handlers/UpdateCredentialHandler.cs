@@ -9,7 +9,9 @@ using CredentialEntity = nashira_backend.Data.Models.Credential;
 namespace nashira_backend.Services.Ai.Tools.Handlers;
 
 // Updates a credential (resolved by id or name). Admin. Secrets encrypted, never returned.
-// Write → single_confirm. Mirrors CredentialController.Update.
+// Mirrors CredentialController.Update. human_only (NOCA Phase 0): refused by the dispatcher
+// before any handler runs and not offered to the model, like create_credential; people edit
+// credentials in the Vault.
 public sealed class UpdateCredentialHandler : IToolHandler
 {
     private static readonly JsonElement Schema = JsonDocument.Parse("""
@@ -29,7 +31,7 @@ public sealed class UpdateCredentialHandler : IToolHandler
           "client_secret":{"type":"string","description":"oauth2 only"},
           "token_url":{"type":"string","description":"oauth2 only: token endpoint URL"},
           "scopes":{"type":"string","description":"oauth2 only: space-separated scopes"},
-          "allowed_hosts":{"type":"string","description":"Hosts device SSH may send this credential to: IPs, CIDR networks (10.0.0.0/24) or exact hostnames, comma/newline separated. Blank = unrestricted. Empty string clears it."},
+          "allowed_hosts":{"type":"string","description":"Hosts device SSH may send this credential to: IPs, CIDR networks (10.0.0.0/24) or exact hostnames, comma/newline separated. Required for device use: blank means no host (the credential is never sent to a device). Empty string clears it."},
           "operator_assignable":{"type":"boolean","description":"Let Operators link this credential to devices within allowed_hosts. Requires allowed_hosts."}
         },"additionalProperties":false}
         """).RootElement.Clone();

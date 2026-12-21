@@ -32,7 +32,7 @@ persists — no half-configured integration left behind for someone to find late
 
 Step by step, when they are not:
 
-1. **Credential** with the material (`create_credential`).
+1. **Credential** with the material, entered by the user in the Vault (`create_credential` is human-only).
 2. **Integration**: `base_url`, `type`, a **relative** `health_check_path` (`/status/`),
    and `auth_credential_id`.
 3. **Health check** (`/api/integrations/{id}/check`) — see the status table below.

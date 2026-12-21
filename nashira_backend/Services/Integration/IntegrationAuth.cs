@@ -1,3 +1,4 @@
+using System.Net;
 using System.Net.Http.Headers;
 using System.Text;
 using System.Text.Json;
@@ -170,6 +171,76 @@ public static class IntegrationCredentialAuth
         string.IsNullOrWhiteSpace(preferred) ? candidate : preferred;
 }
 
+/// <summary>
+/// The resolved authentication material attached to an outgoing request, recorded by whoever attaches it — the spec's
+/// auth, an integration's credential (under whatever header name an administrator configured), a token from an OAuth
+/// grant, a secret reference resolved into the base URL — so a response that echoes the request can be masked
+/// without guessing which header names or URL parts carry a credential.
+/// </summary>
+public static class AppliedAuthMaterial
+{
+    private static readonly HttpRequestOptionsKey<HashSet<string>> Key = new("nashira.applied_auth_material");
+
+    /// <summary>Everything recorded on <paramref name="request"/> so far.</summary>
+    public static IReadOnlyCollection<string> Of(HttpRequestMessage request) =>
+        request.Options.TryGetValue(Key, out var values) ? values : [];
+
+    /// <summary>A value sent as it is (a header value, an API key).</summary>
+    public static void Record(HttpRequestMessage request, string? value)
+    {
+        if (string.IsNullOrEmpty(value)) return;
+        if (!request.Options.TryGetValue(Key, out var values))
+        {
+            values = new HashSet<string>(StringComparer.Ordinal);
+            request.Options.Set(Key, values);
+        }
+        values.Add(value);
+    }
+
+    /// <summary>A credential sent after an authentication scheme: the credential, and the header value as sent.</summary>
+    public static void RecordScheme(HttpRequestMessage request, string scheme, string credential)
+    {
+        Record(request, credential);
+        Record(request, $"{scheme} {credential}");
+    }
+
+    /// <summary>Each of <paramref name="values"/> as it is (the values secret references resolved to).</summary>
+    public static void RecordAll(HttpRequestMessage request, IEnumerable<string> values)
+    {
+        foreach (var value in values) Record(request, value);
+    }
+
+    /// <summary>
+    /// A Basic credential: its encoded form as sent, and the decoded <c>user:password</c> and password; and the
+    /// username alone when <paramref name="userResolved"/> (it came from a secret reference, so it is material). A
+    /// literal username is configuration: masking it would garble every response that names the account.
+    /// </summary>
+    public static void RecordBasic(HttpRequestMessage request, string? user, string? password, string encoded, bool userResolved)
+    {
+        RecordScheme(request, "Basic", encoded);
+        Record(request, $"{user}:{password}");
+        Record(request, password);
+        if (userResolved) Record(request, user);
+    }
+
+    /// <summary>
+    /// A value placed in the request's URL: as resolved, percent-encoded (as a data value, as a form value), and as
+    /// <see cref="Uri"/> writes it inside a URL (escaped, and as display text) — the forms a server may echo the
+    /// request line in.
+    /// </summary>
+    public static void RecordUrlValue(HttpRequestMessage request, string? value)
+    {
+        if (string.IsNullOrEmpty(value)) return;
+        Record(request, value);
+        Record(request, Uri.EscapeDataString(value));
+        Record(request, WebUtility.UrlEncode(value));
+        if (!Uri.TryCreate("http://host.invalid/" + value, UriKind.Absolute, out var inUrl)) return;
+        // The request line as sent (AbsoluteUri), and as text (ToString: escapes only what is unsafe to show).
+        foreach (var format in new[] { UriFormat.UriEscaped, UriFormat.SafeUnescaped })
+            Record(request, inUrl.GetComponents(UriComponents.PathAndQuery | UriComponents.Fragment, format)[1..]);
+    }
+}
+
 public interface IIntegrationAuthApplier
 {
     // Applies the integration's static headers and credentials to the request.
@@ -258,42 +329,48 @@ public sealed class IntegrationAuthApplier : IIntegrationAuthApplier
         {
             case IntegrationAuthConfig.MethodToken:
             {
-                var token = await Resolve(auth.Token, ct);
+                var (token, _) = await Resolve(request, auth.Token, ct);
                 if (!string.IsNullOrEmpty(token))
                 {
                     var prefix = string.IsNullOrWhiteSpace(auth.Prefix) ? "Token" : auth.Prefix!;
                     request.Headers.Authorization = new AuthenticationHeaderValue(prefix, token);
+                    AppliedAuthMaterial.RecordScheme(request, prefix, token);
                 }
                 break;
             }
 
             case IntegrationAuthConfig.MethodBearer:
             {
-                var token = await Resolve(auth.Token, ct);
+                var (token, _) = await Resolve(request, auth.Token, ct);
                 if (!string.IsNullOrEmpty(token))
+                {
                     request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token);
+                    AppliedAuthMaterial.RecordScheme(request, "Bearer", token);
+                }
                 break;
             }
 
             case IntegrationAuthConfig.MethodBasic:
             {
-                var user = await Resolve(auth.Username, ct);
-                var pass = await Resolve(auth.Password, ct);
+                var (user, userResolved) = await Resolve(request, auth.Username, ct);
+                var (pass, _) = await Resolve(request, auth.Password, ct);
                 if (!string.IsNullOrEmpty(user))
                 {
                     var raw = Convert.ToBase64String(Encoding.UTF8.GetBytes($"{user}:{pass}"));
                     request.Headers.Authorization = new AuthenticationHeaderValue("Basic", raw);
+                    AppliedAuthMaterial.RecordBasic(request, user, pass, raw, userResolved);
                 }
                 break;
             }
 
             case IntegrationAuthConfig.MethodApiKey:
             {
-                var token = await Resolve(auth.Token, ct);
+                var (token, _) = await Resolve(request, auth.Token, ct);
                 if (!string.IsNullOrEmpty(token))
                 {
                     var header = string.IsNullOrWhiteSpace(auth.Header) ? "X-API-Key" : auth.Header!;
                     request.Headers.TryAddWithoutValidation(header, token);
+                    AppliedAuthMaterial.Record(request, token);
                 }
                 break;
             }
@@ -302,6 +379,7 @@ public sealed class IntegrationAuthApplier : IIntegrationAuthApplier
             {
                 var token = await _oauth.GetAccessTokenAsync(integration, auth, _user, ct);
                 request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token);
+                AppliedAuthMaterial.RecordScheme(request, "Bearer", token);
                 break;
             }
 
@@ -310,8 +388,17 @@ public sealed class IntegrationAuthApplier : IIntegrationAuthApplier
         }
     }
 
-    private async Task<string?> Resolve(string? value, CancellationToken ct) =>
-        string.IsNullOrEmpty(value) ? value : await _secrets.SubstituteAsync(value, ct);
+    // The value with each secret reference resolved once, every value a reference resolved to recorded on the request
+    // from that same resolution, and whether there was any: a username a reference resolved is material, a literal
+    // one (typed into auth_config, or a credential's username) is configuration.
+    private async Task<(string? Value, bool Resolved)> Resolve(HttpRequestMessage request, string? value, CancellationToken ct)
+    {
+        if (string.IsNullOrEmpty(value)) return (value, false);
+        var pieces = new List<string>();
+        var resolved = await SecretResolver.SubstituteRecordingAsync(_secrets, value, allowSessionRefs: false, pieces, ct);
+        AppliedAuthMaterial.RecordAll(request, pieces);
+        return (resolved, pieces.Count > 0);
+    }
 
     private static void ApplyStaticHeaders(HttpRequestMessage request, string? headersJson)
     {

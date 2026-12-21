@@ -84,7 +84,15 @@ public sealed record CheckedOperation(Guid ConnectionId, string ToolSha256);
 
 // Executes one operation against the live API. The target base URL + auth come
 // from the AiApiSpec row (self-contained, admin-configured). ${secret:...} refs
-// in the base URL, auth, and body are resolved right before the wire.
+// are resolved right before the wire ONLY in what an admin configured: the base URL
+// and the spec's declared auth slots (or the linked integration's credential). The
+// model-authored parts — path_params, query_params, body — are never expanded: a
+// reference there is refused by screening (ArgScreening.CheckOperation for every
+// ungated origin, the gate's own screening for hub calls; for an ungated origin its
+// destination-independent part runs before the base URL's references are resolved,
+// so a refused call decrypts nothing), and the auth material
+// attached to the request is masked out of whatever comes back (SecretRedactor), so
+// an upstream that echoes the request cannot hand a resolved secret to the model.
 //
 // One spec family has no host an admin could sensibly type: the built-in na_*
 // documents describe *this* backend. Those rows are left with no base URL and fall
@@ -213,9 +221,34 @@ public sealed class RestOperationExecutor : IRestOperationExecutor
         if (string.IsNullOrWhiteSpace(rawBaseUrl))
             return Fail($"neither spec '{op.Api}' nor integration '{integration!.Name}' has a base_url configured");
 
+        // The arguments are screened for what does not depend on the destination (secret-named and write-only fields,
+        // credential-shaped values, stored-secret references) BEFORE anything stored for the destination is read: a
+        // secret reference in the base URL is decrypted, and its secret.access recorded, only for a call these
+        // arguments allow. What is known of the destination before resolution is whether the URL, as written, is this
+        // process (a reference in its host leaves it unknown: not a self-call, the stricter reading). When the origin
+        // is written out literally (references only in the path or query), the destination is already known, so the
+        // destination checks (an argument URL on a foreign host) run here too and such a refusal decrypts nothing
+        // either; a templated origin is checked for destination only once resolved. The whole check, destination
+        // included, runs again below on the resolved URL in every case.
+        var writeOnly = WriteOnlyFields.For(op.Method, op.Path);
+        if (gated is null)
+        {
+            var origin = usedSelfBaseUrl ? rawBaseUrl : LiteralOrigin(rawBaseUrl);
+            var provisionalSelf = usedSelfBaseUrl || origin is not null && IsSameOrigin(origin, _selfBaseUrl);
+            var early = origin is not null && Uri.TryCreate(origin, UriKind.Absolute, out var originUri)
+                ? ArgScreening.CheckOperation(pathParams, queryParams, body, op.Method, originUri.IdnHost, provisionalSelf,
+                    BodyShape(op), writeOnly)
+                : ArgScreening.CheckOperationArguments(pathParams, queryParams, body, provisionalSelf, BodyShape(op), writeOnly);
+            if (early.Refuse) return ScreenRefused(operationId, early);
+        }
+
+        // Each secret reference an administrator put in the base URL (an API key in its query, a tenant token in its
+        // path) is resolved once, and the value that went into the URL is recorded from that same resolution: masked
+        // out of the response like any other auth material, whatever part of the URL it sits in.
+        var baseUrlSecrets = new List<string>();
         var baseUrl = usedSelfBaseUrl
             ? rawBaseUrl
-            : await _secrets.SubstituteAsync(rawBaseUrl, cts.Token);
+            : await SecretResolver.SubstituteRecordingAsync(_secrets, rawBaseUrl, allowSessionRefs: false, baseUrlSecrets, cts.Token);
 
         // Whether this request lands on Nashira itself. Two ways to get there: the
         // fallback above, or an admin who typed our own address into the spec — both
@@ -238,6 +271,20 @@ public sealed class RestOperationExecutor : IRestOperationExecutor
                 $"{string.Join(", ", unresolved.Select(p => "'" + p + "'"))}. Pass them via the `path_params` argument.");
 
         var fullUrl = CombineUrl(baseUrl, path, query);
+
+        // Every origin is screened (NOCA Phase 0). A hub call was screened by the gate, on exactly these canonical
+        // parts, before it got here; everything else (a legacy integration, a spec with no integration, the na_*
+        // self-API; from chat or a workflow step) is screened here, before any credential is read or anything sent.
+        if (gated is null)
+        {
+            var verdict = ArgScreening.CheckOperation(pathParams, queryParams, body, op.Method,
+                Uri.TryCreate(baseUrl, UriKind.Absolute, out var baseUri) ? baseUri.IdnHost : null, isSelfCall,
+                BodyShape(op), writeOnly);
+            if (verdict.Refuse) return ScreenRefused(operationId, verdict);
+            if (verdict.Flagged)
+                _logger.LogInformation("rest.executor.screen_flagged operation_id={OperationId} check={Check} category={Category}",
+                    operationId, verdict.Label, verdict.Category);
+        }
 
         // Whichever row supplied the base URL supplies its SSRF policy, same
         // pairing rule as verify_ssl. The hardcoded `allowPrivate: true` this
@@ -264,10 +311,13 @@ public sealed class RestOperationExecutor : IRestOperationExecutor
         }
 
         using var msg = new HttpRequestMessage(new HttpMethod(op.Method), fullUrl);
+        foreach (var value in baseUrlSecrets) Services.Integration.AppliedAuthMaterial.RecordUrlValue(msg, value);
         if (body.ValueKind is JsonValueKind.Object or JsonValueKind.Array)
         {
-            var bodyText = await _secrets.SubstituteAsync(body.GetRawText(), isSelfCall, cts.Token);
-            msg.Content = new StringContent(bodyText, Encoding.UTF8, "application/json");
+            // Sent as written: a model-authored body is never a template. (It used to be passed through the secret
+            // resolver, which let a body like {"note":"${secret:credential:x:password}"} have a stored secret sent —
+            // and echoed back by any endpoint that returns what it stores.)
+            msg.Content = new StringContent(body.GetRawText(), Encoding.UTF8, "application/json");
         }
         // The spec's own auth wins when it declares one AND actually carries the
         // material for it. Declaring `auth_type: token` with an empty auth_config used
@@ -337,6 +387,11 @@ public sealed class RestOperationExecutor : IRestOperationExecutor
                 op.Api, spec.AuthType);
         }
 
+        // What was attached to authenticate the request, masked out of the response before anyone reads it: every
+        // resolved value recorded where it was applied (spec auth, the integration's credential under any header
+        // name, an OAuth token, base-URL references), plus static integration headers whose names carry credentials.
+        var appliedSecrets = AppliedSecretMaterial(msg);
+
         // Self-calls use the trusted self-call transport, which may reach loopback but only the
         // Ai:SelfBaseUrl endpoint; everything else uses the pinned client for the spec's policy.
         var client = _httpFactory.CreateClient(isSelfCall
@@ -358,8 +413,13 @@ public sealed class RestOperationExecutor : IRestOperationExecutor
             var (raw, truncated) = await ReadBoundedAsync(resp.Content, ResultScreening.MaxResultChars, cts.Token);
             // A cut body keeps only what can be screened whole: the cut can leave the start of a secret that no longer
             // looks like one, so what is unfinished at the cut is dropped, and a body that cannot be cut back safely
-            // (not text, not decodable, not lexable) is withheld entirely.
-            var kept = truncated && TruncatedText.Textual(resp.Content.Headers.ContentType?.MediaType) ? TruncatedText.SafePrefix(raw) : null;
+            // (not text, not decodable, not lexable) is withheld entirely. The request's own authentication material
+            // is masked on the whole cut text BEFORE that (every complete echo, in any encoding), and an ending that is
+            // the start of one of those values is dropped: a cut through an echoed password of ordinary words leaves
+            // a part the exact-value masking below can no longer recognise, and nothing else knows it is material.
+            var kept = truncated && TruncatedText.Textual(resp.Content.Headers.ContentType?.MediaType)
+                ? CutBack(SecretRedactor.RedactCut(raw, appliedSecrets), appliedSecrets)
+                : null;
             if (truncated)
                 _logger.LogInformation("rest.executor.truncated operation_id={OperationId} withheld={Withheld}", operationId, kept is null);
 
@@ -388,14 +448,18 @@ public sealed class RestOperationExecutor : IRestOperationExecutor
                     operationId, (int)resp.StatusCode, msg.Headers.Authorization!.Scheme);
             }
 
+            var responseBody = truncated
+                ? JsonSerializer.SerializeToElement(new { raw = (kept ?? string.Empty) + TruncatedMarker })
+                : TryParseJson(raw);
             return new RestExecutionResult
             {
                 Method = op.Method,
                 StatusCode = (int)resp.StatusCode,
                 // A cut body is never parsed (its prefix could still read as different JSON): it is text, marked.
-                Body = truncated ? JsonSerializer.SerializeToElement(new { raw = (kept ?? string.Empty) + TruncatedMarker }) : TryParseJson(raw),
+                Body = RedactedBody(responseBody, appliedSecrets),
                 Truncated = truncated,
-                Headers = headers,
+                Headers = headers.ToDictionary(h => h.Key, h => SecretRedactor.Redact(h.Value, appliedSecrets) ?? string.Empty,
+                    StringComparer.OrdinalIgnoreCase),
                 Diagnosis = diagnosis,
             };
         }
@@ -445,46 +509,132 @@ public sealed class RestOperationExecutor : IRestOperationExecutor
         if (type == "none") return false;
 
         var cfg = ParseAuthConfig(spec.AuthConfig);
-        async Task<string?> Resolve(string key) =>
-            cfg.TryGetValue(key, out var v) ? await _secrets.SubstituteAsync(v, isSelfCall, ct) : null;
+        // Each field resolved once; every value a secret reference resolved to is recorded on the request as it is
+        // applied (whatever header carries it), from that same resolution. `resolved` says whether a field carried
+        // any: a literal username is configuration, a resolved one is material.
+        async Task<(string? Value, bool Resolved)> Resolve(string key)
+        {
+            if (!cfg.TryGetValue(key, out var raw)) return (null, false);
+            var pieces = new List<string>();
+            var value = await SecretResolver.SubstituteRecordingAsync(_secrets, raw, isSelfCall, pieces, ct);
+            Services.Integration.AppliedAuthMaterial.RecordAll(msg, pieces);
+            return (value, pieces.Count > 0);
+        }
 
         switch (type)
         {
             case "bearer":
-                if (await Resolve("value") is { Length: > 0 } bearer)
+                if ((await Resolve("value")).Value is { Length: > 0 } bearer)
                 {
                     msg.Headers.Authorization = new AuthenticationHeaderValue("Bearer", bearer);
+                    Services.Integration.AppliedAuthMaterial.RecordScheme(msg, "Bearer", bearer);
                     return true;
                 }
                 break;
             case "token":
-                if (await Resolve("value") is { Length: > 0 } token)
+                if ((await Resolve("value")).Value is { Length: > 0 } token)
                 {
-                    msg.Headers.TryAddWithoutValidation(
-                        cfg.GetValueOrDefault("header", "Authorization"),
-                        cfg.GetValueOrDefault("prefix", "Token ") + token);
+                    var tokenValue = cfg.GetValueOrDefault("prefix", "Token ") + token;
+                    msg.Headers.TryAddWithoutValidation(cfg.GetValueOrDefault("header", "Authorization"), tokenValue);
+                    Services.Integration.AppliedAuthMaterial.Record(msg, token);
+                    Services.Integration.AppliedAuthMaterial.Record(msg, tokenValue);
                     return true;
                 }
                 break;
             case "basic":
-                var user = await Resolve("username");
-                var pass = await Resolve("password");
+                var (user, userResolved) = await Resolve("username");
+                var (pass, _) = await Resolve("password");
                 if (!string.IsNullOrEmpty(user) || !string.IsNullOrEmpty(pass))
                 {
-                    msg.Headers.Authorization = new AuthenticationHeaderValue(
-                        "Basic", Convert.ToBase64String(Encoding.UTF8.GetBytes($"{user}:{pass}")));
+                    var encoded = Convert.ToBase64String(Encoding.UTF8.GetBytes($"{user}:{pass}"));
+                    msg.Headers.Authorization = new AuthenticationHeaderValue("Basic", encoded);
+                    Services.Integration.AppliedAuthMaterial.RecordBasic(msg, user, pass, encoded, userResolved);
                     return true;
                 }
                 break;
             case "header":
-                if (await Resolve("value") is { Length: > 0 } headerVal)
+                if ((await Resolve("value")).Value is { Length: > 0 } headerVal)
                 {
                     msg.Headers.TryAddWithoutValidation(cfg.GetValueOrDefault("header", "X-API-Key"), headerVal);
+                    Services.Integration.AppliedAuthMaterial.Record(msg, headerVal);
                     return true;
                 }
                 break;
         }
         return false;
+    }
+
+    private RestExecutionResult ScreenRefused(string operationId, ArgVerdict verdict)
+    {
+        // The category only: never the argument text.
+        _logger.LogWarning("rest.executor.screen_refused operation_id={OperationId} check={Check} category={Category}",
+            operationId, verdict.Label, verdict.Category);
+        return Fail(ToolCallRefusal.Message(ToolCallRefusal.ScreenRefused) + $" ({verdict.Category})",
+            ToolCallRefusal.ScreenRefused);
+    }
+
+    // The built-in workflow API's definition writes (na_workflows: POST /api/workflows, PUT /api/workflows/{id}): their
+    // body is a workflow definition, whose nodes name credentials by NAME (NodeReferences). Matched on the operation's
+    // method and path in the built-in spec, not on its id, so a renamed operationId cannot widen or drop the rule.
+    // Screening honours the shape on a self-call only.
+    private const string WorkflowsApi = "na_workflows";
+
+    internal static ArgScreening.OperationBody BodyShape(Specs.ApiOperation op)
+    {
+        if (!string.Equals(op.Api, WorkflowsApi, StringComparison.OrdinalIgnoreCase)) return ArgScreening.OperationBody.Opaque;
+        var path = op.Path.TrimEnd('/');
+        var create = op.Method.Equals("POST", StringComparison.OrdinalIgnoreCase)
+            && path.Equals("/api/workflows", StringComparison.OrdinalIgnoreCase);
+        var update = op.Method.Equals("PUT", StringComparison.OrdinalIgnoreCase)
+            && path.StartsWith("/api/workflows/{", StringComparison.OrdinalIgnoreCase)
+            && path.IndexOf('/', "/api/workflows/".Length) < 0;
+        return create || update ? ArgScreening.OperationBody.WorkflowDefinition : ArgScreening.OperationBody.Opaque;
+    }
+
+    // Header names that carry credentials: Authorization itself, and any name that says it holds a key, token,
+    // secret, session, cookie, password, signature or credential (X-API-Key, PRIVATE-TOKEN, X-Vault-Token, …). Only a
+    // supplement now, for an integration's static headers (literal values, never resolved): every resolved value is
+    // recorded where it is applied (Services.Integration.AppliedAuthMaterial), whatever its header is called.
+    private static readonly string[] CredentialHeaderWords =
+        ["auth", "key", "token", "secret", "session", "cookie", "pass", "signature", "credential"];
+
+    internal static bool CarriesCredential(string headerName) =>
+        CredentialHeaderWords.Any(w => headerName.Contains(w, StringComparison.OrdinalIgnoreCase));
+
+    /// <summary>
+    /// Every piece of authentication material the request carries: each resolved value recorded where it was applied
+    /// (<see cref="Services.Integration.AppliedAuthMaterial"/>: the spec's auth, the integration's credential under any header
+    /// name, an OAuth token, base-URL references and their encoded forms), and every value in a credential-named
+    /// header (an integration's static headers), with the forms an upstream could echo it in: the whole header value,
+    /// the credential after its scheme, and a Basic credential decoded (user:password and the password alone).
+    /// Ordinary headers (Accept, Content-Type) are not secret material and are not collected.
+    /// </summary>
+    internal static IReadOnlyCollection<string> AppliedSecretMaterial(HttpRequestMessage msg)
+    {
+        var values = new HashSet<string>(Services.Integration.AppliedAuthMaterial.Of(msg), StringComparer.Ordinal);
+        foreach (var header in msg.Headers)
+        {
+            if (!CarriesCredential(header.Key)) continue;
+            foreach (var value in header.Value)
+            {
+                if (string.IsNullOrEmpty(value)) continue;
+                values.Add(value);
+                var space = value.IndexOf(' ');
+                if (space <= 0 || space >= value.Length - 1) continue;
+                var parameter = value[(space + 1)..].Trim();
+                if (parameter.Length > 0) values.Add(parameter);
+                if (!value[..space].Equals("Basic", StringComparison.OrdinalIgnoreCase)) continue;
+                try
+                {
+                    var decoded = Encoding.UTF8.GetString(Convert.FromBase64String(parameter));
+                    values.Add(decoded);
+                    var colon = decoded.IndexOf(':');
+                    if (colon >= 0 && colon < decoded.Length - 1) values.Add(decoded[(colon + 1)..]);
+                }
+                catch (FormatException) { /* not base64: the raw forms above still cover it */ }
+            }
+        }
+        return values;
     }
 
     private static Dictionary<string, string> ParseAuthConfig(string? json)
@@ -574,6 +724,22 @@ public sealed class RestOperationExecutor : IRestOperationExecutor
     // Scheme + host + port. Path is deliberately not compared: a proxy-prefixed self URL
     // and a bare one are the same destination for the purpose of "may this request carry
     // the caller's own token".
+    /// <summary>
+    /// The scheme and authority of a configured base URL when they are written out literally (any secret reference is
+    /// in the path or query only), else null: a reference anywhere before the path (host, port, user information)
+    /// means the destination is known only once it is resolved.
+    /// </summary>
+    internal static string? LiteralOrigin(string url)
+    {
+        var t = url.Trim();
+        var scheme = t.IndexOf("://", StringComparison.Ordinal);
+        if (scheme <= 0) return null;
+        var end = t.IndexOfAny(['/', '\\', '?', '#'], scheme + 3);
+        var origin = end < 0 ? t : t[..end];
+        if (origin.Contains('$') || origin.Contains('{') || origin.Contains('}')) return null;
+        return Uri.TryCreate(origin, UriKind.Absolute, out var u) && u.Host.Length > 0 ? origin : null;
+    }
+
     internal static bool IsSameOrigin(string a, string b) =>
         Uri.TryCreate(a, UriKind.Absolute, out var ua)
         && Uri.TryCreate(b, UriKind.Absolute, out var ub)
@@ -592,6 +758,22 @@ public sealed class RestOperationExecutor : IRestOperationExecutor
     }
 
     internal const string TruncatedMarker = "…[truncated]";
+
+    // TruncatedText.SafePrefix of an already masked cut body, with any ending that is the start of the request's
+    // material dropped again after each pass (SafePrefix reads escapes decoded and strips invisible characters, which
+    // can bring such an ending to the end). Null when the body has to be withheld.
+    internal static string? CutBack(string masked, IReadOnlyCollection<string> secrets)
+    {
+        var text = masked;
+        for (var round = 0; round < 4; round++)
+        {
+            if (TruncatedText.SafePrefix(text) is not { } safe) return null;
+            var trimmed = SecretRedactor.TrimPartialEcho(safe, secrets);
+            if (trimmed.Length == safe.Length) return safe;
+            text = trimmed;
+        }
+        return null;
+    }
 
     /// <summary>
     /// The body as text, reading at most <paramref name="maxBytes"/> bytes of it (plus one, to know there is more):
@@ -632,6 +814,24 @@ public sealed class RestOperationExecutor : IRestOperationExecutor
         using var reader = new StreamReader(kept, encoding, detectEncodingFromByteOrderMarks: true);
         var text = await reader.ReadToEndAsync(ct);
         return (truncated ? text.TrimEnd('�') : text, truncated);
+    }
+
+    /// <summary>
+    /// The response body with the request's auth material masked, schema intact. JSON is redacted value by value:
+    /// property names are the upstream's schema, read by name by downstream <c>rest_call</c> expressions, so a secret
+    /// that merely collides with one (a token "status") renames nothing and cannot merge two properties into
+    /// duplicates. A non-JSON (or cut) body is text in the <c>{ raw }</c> wrapper, masked as text. A name that holds
+    /// credential-length material (<see cref="SecretRedactor.EchoedNameMinLength"/>) is not a collision but the
+    /// secret echoed: that body is withheld whole rather than renamed or passed on.
+    /// </summary>
+    internal static JsonElement RedactedBody(JsonElement body, IReadOnlyCollection<string> secrets)
+    {
+        if (SecretRedactor.NameEchoesSecret(body, secrets))
+            return JsonSerializer.SerializeToElement(new
+            {
+                withheld = "the response carried the request's credential in a property name; it is not returned",
+            });
+        return SecretRedactor.RedactValues(body, secrets);
     }
 
     private static JsonElement TryParseJson(string raw)

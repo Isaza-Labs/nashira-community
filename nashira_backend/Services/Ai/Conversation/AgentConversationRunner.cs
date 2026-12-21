@@ -75,6 +75,36 @@ public sealed class AgentConversationRunner
         _logger = logger;
     }
 
+    /// <summary>
+    /// The tools offered to the model: every registered tool except the human_only ones (the dispatcher refuses those
+    /// anyway). An advertised secret-authoring tool invites the model to put raw secret material into its own
+    /// arguments, where it is already in the transcript before any refusal.
+    /// </summary>
+    internal static List<ToolDefinition> ModelToolDefinitions(ToolRegistry registry) =>
+        registry.ToDefinitions(registry.All
+            .Where(t => !Permissions.PermissionClassifier.IsHumanOnly(t.Name))
+            .Select(t => t.Name)
+            .ToList());
+
+    /// <summary>
+    /// A tool call as the next round's history replays it to the model. A human_only call (secret authoring) is
+    /// refused by the dispatcher before anything runs and its arguments are secret material by definition, so it is
+    /// replayed with them redacted — as the turn's records and the ToolRunRecord of later turns carry it — rather than
+    /// handed back to the model verbatim. An <c>execute_operation</c> call is replayed redacted the same way: it is
+    /// the model's route to the self-API's secret writes, whose write-only fields (a secret's <c>value</c>, a
+    /// channel's <c>webhook_url</c>, …) the executor refuses and every record redacts. Every other call is replayed
+    /// as made.
+    /// </summary>
+    internal static ToolCallResult ReplayedCall(ToolCallResult call) =>
+        Permissions.PermissionClassifier.IsHumanOnly(call.Name)
+        || string.Equals(call.Name, "execute_operation", StringComparison.OrdinalIgnoreCase)
+            ? new ToolCallResult
+            {
+                Id = call.Id, Name = call.Name, Arguments = ToolTelemetry.RedactedArguments(call.Arguments),
+                ThoughtSignature = call.ThoughtSignature,
+            }
+            : call;
+
     public async Task RunAsync(AgentTurnRequest request, IAgentEventSink sink, CancellationToken ct)
     {
         // An all-zero id is no conversation: the turn starts a new one, as without an id.
@@ -107,7 +137,7 @@ public sealed class AgentConversationRunner
         var model = resolved.Model;
         await sink.ModelAsync(resolved.ProviderId, resolved.ProviderName, model, ct);
 
-        var tools = _registry.ToDefinitions();
+        var tools = ModelToolDefinitions(_registry);
         var toolListText = tools.Count == 0
             ? "(none)"
             : string.Join("\n", tools.Select(t => $"- {t.Name}: {t.Description}"));
@@ -344,7 +374,10 @@ public sealed class AgentConversationRunner
                     break; // model answered with no tool calls -> final
                 }
 
-                messages.Add(new LlmMessage { Role = "assistant", Content = content.ToString(), ToolCalls = pending });
+                messages.Add(new LlmMessage
+                {
+                    Role = "assistant", Content = content.ToString(), ToolCalls = pending.Select(ReplayedCall).ToList(),
+                });
 
                 // Skill text auto-loaded by a call waits until every result of this round is
                 // in. Anthropic needs a parallel round's tool_result blocks to lead the user
@@ -372,7 +405,9 @@ public sealed class AgentConversationRunner
                             finalText.Append(ask);
                             await sink.TextAsync(ask, ct);
                         }
-                        await sink.ConfirmationRequiredAsync(tc.Name, tc.Arguments, tier, ct);
+                        // The confirmation shows the call as every record of the turn does: secret-named and
+                        // write-only values redacted (ToolTelemetry), never the material a model put into it.
+                        await sink.ConfirmationRequiredAsync(tc.Name, ToolTelemetry.RedactedArguments(tc.Arguments), tier, ct);
                         awaitingConfirmation = true;
                         break;
                     }
@@ -380,7 +415,9 @@ public sealed class AgentConversationRunner
                     // A hub call's arguments are shown and recorded only as their redacted preview, and
                     // its tool_start comes when it actually runs (not before a refusal or an approval).
                     var hubDisplay = await _dispatcher.HubDisplayArgsAsync(tc.Name, tc.Arguments, streamCt);
-                    if (hubDisplay is null) await sink.ToolStartAsync(tc.Name, tc.Arguments, ct);
+                    // Any other call's tool_start shows its arguments as every record of the turn does: secret-named
+                    // values redacted (ToolTelemetry), so material a model put into a call is not echoed back out.
+                    if (hubDisplay is null) await sink.ToolStartAsync(tc.Name, ToolTelemetry.RedactedArguments(tc.Arguments), ct);
                     var callWatch = System.Diagnostics.Stopwatch.StartNew();
                     var output = await _dispatcher.DispatchAsync(tc.Name, tc.Arguments, streamCt,
                         hubDisplay is null ? null : shown => sink.ToolStartAsync(tc.Name, shown, ct));
