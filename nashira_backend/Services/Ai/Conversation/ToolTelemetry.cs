@@ -155,7 +155,8 @@ public static class ToolTelemetry
     // The depth budget, counted as argument screening counts it (Enforcement.ArgScreening.MaxDepth): from the tool
     // call's argument object (depth 0), so an execute_operation's parts (path_params, query_params, body) sit at
     // depth 1 in both, and a JSON document in a string continues from the string's own depth.
-    private const int MaxRedactDepth = Enforcement.ArgScreening.MaxDepth;
+    // A node is past it where Enforcement.ArgumentText.PastDepth says so: the one predicate the readability check, argument
+    // screening and these records share, so a node exactly at the budget is judged the same way by all three.
 
     // Authentication containers (an auth_config's "value" slot, every member of secret_headers, a credential-named
     // member of headers) are read as argument screening reads them: Enforcement.SecretRedaction.AuthContainerOf.
@@ -166,7 +167,7 @@ public static class ToolTelemetry
     private static JsonNode? RedactNode(JsonElement el, ref bool redacted, ref bool exceeded, int depth = 0,
         Enforcement.SecretRedaction.AuthContainer container = Enforcement.SecretRedaction.AuthContainer.None)
     {
-        if (depth > MaxRedactDepth)
+        if (Enforcement.ArgumentText.PastDepth(depth))
         {
             redacted = true;
             exceeded = true;

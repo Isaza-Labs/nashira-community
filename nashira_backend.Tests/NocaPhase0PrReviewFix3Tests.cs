@@ -41,11 +41,13 @@ public partial class NocaPhase0PrReviewFixTests
     // ═══ M1 (B6). JSON-in-a-string past the inspection limits is withheld from every record, as screening refuses it ═══
 
     // The auth document's own object plus `levels` nested ones, as execute_operation carries it: in the body (depth 1),
-    // the string at depth 2, its root at 3, the innermost leaf at 4 + levels. Up to a leaf at the depth budget (64, so
-    // 60 levels) it is read (the value slot is redacted, the rest kept); past it the whole string is withheld, at the
-    // same level the screening refuses an auth_config with no material in it for its depth alone.
+    // the string at depth 2, its root at 3, the innermost leaf at 4 + levels. Up to a leaf just inside the depth budget
+    // (63, so 59 levels; a node at 64 is past it, ArgumentText.PastDepth) it is read (the value slot is redacted, the
+    // rest kept); past it the whole string is withheld, at the same level the screening refuses an auth_config with no
+    // material in it for its depth alone.
     [Theory]
     [InlineData(1)]
+    [InlineData(59)]
     [InlineData(60)]
     [InlineData(61)]
     [InlineData(62)]
@@ -63,7 +65,7 @@ public partial class NocaPhase0PrReviewFixTests
 
         AssertWithheldEverywhere(args, $"auth_config nested {levels}");
         var shown = ToolTelemetry.RedactedArguments(args).GetProperty("body").GetProperty("auth_config").GetString();
-        if (levels <= 60)
+        if (levels <= 59)
             Assert.Contains("bearer", shown);
         else
             Assert.Equal(ToolTelemetry.RedactedMarker, shown);

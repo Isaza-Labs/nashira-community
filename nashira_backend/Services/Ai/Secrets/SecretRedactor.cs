@@ -295,6 +295,14 @@ internal static class SecretRedactor
             yield return form;
             // A JSON writer that escapes the solidus (PHP's json_encode, some Java ones) writes "/" as "\/".
             if (form.Contains('/')) yield return form.Replace("/", "\\/", StringComparison.Ordinal);
+            // A writer that spells \uXXXX escapes with lower-case hex digits (+, <: Python's json, Go's
+            // encoding/json, most JavaScript ones), where .NET writes upper case.
+            var lower = LowerUnicodeEscapes(form);
+            if (!string.Equals(lower, form, StringComparison.Ordinal))
+            {
+                yield return lower;
+                if (lower.Contains('/')) yield return lower.Replace("/", "\\/", StringComparison.Ordinal);
+            }
         }
         if (secret.Contains('/')) yield return secret.Replace("/", "\\/", StringComparison.Ordinal);
         // Percent-encoded as a URI component (upper- and lower-case hex) and as a form value (space as '+').
@@ -304,6 +312,23 @@ internal static class SecretRedactor
         var form1 = System.Net.WebUtility.UrlEncode(secret);
         yield return form1;
         yield return LowerHex(form1);
+    }
+
+    // + → +: every \uXXXX escape of a JSON-escaped form with lower-case hex digits. Escapes are read in pairs,
+    // so an escaped backslash followed by "u" (a literal backslash and "u0041") is left as it is.
+    internal static string LowerUnicodeEscapes(string escaped)
+    {
+        if (!escaped.Contains("\\u", StringComparison.Ordinal)) return escaped;
+        var chars = escaped.ToCharArray();
+        for (var i = 0; i < chars.Length - 1; i++)
+        {
+            if (chars[i] != '\\') continue;
+            if (chars[i + 1] == 'u' && i + 5 < chars.Length)
+                for (var k = i + 2; k <= i + 5; k++)
+                    chars[k] = char.ToLowerInvariant(chars[k]);
+            i++;
+        }
+        return new string(chars);
     }
 
     // %2F → %2f: a percent-encoded form with lower-case hex digits, as some servers write it.

@@ -93,7 +93,7 @@ public sealed partial class SshSnippetHandler : ISnippetHandler
         if (!policy.Allowed)
             return SnippetResult.Fail(
                 "blocked by SSH command policy — destructive command(s) not permitted: " +
-                string.Join(", ", policy.Blocked), "policy_blocked");
+                string.Join(", ", policy.Blocked), PolicyBlockedCode);
 
         // Naming a stored credential is using stored secret material: Admin only, as
         // in SecretResolver, unless an Admin made that credential assignable and gave
@@ -440,6 +440,9 @@ public sealed partial class SshSnippetHandler : ISnippetHandler
 
     /// <summary>The code (and fixed text) of a session whose output still held its credential after masking.</summary>
     public const string OutputWithheldCode = "output_withheld";
+
+    /// <summary>A command the SSH command policy refuses (destructive, with destructive commands not enabled).</summary>
+    public const string PolicyBlockedCode = "policy_blocked";
     public const string OutputWithheldMessage =
         "The device output was withheld: it echoed the session's credential in a way that could not be masked.";
 

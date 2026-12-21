@@ -64,16 +64,43 @@ public sealed class SshCommandPolicy : ISshCommandPolicy
     // the most severe one decides.
     private static readonly char[] LineBreaks = ['\r', '\n', '\v', '\f', (char)0x85, (char)0x2028, (char)0x2029];
 
+    // Inline separators a shell (a Linux or network-OS shell behind the SSH session) reads as the end of one command:
+    // "show version; delete /force flash:vlan.dat" is two commands, classified on their own like lines are.
+    // Deliberately quote-unaware: device CLIs and shells disagree about quoting (IOS has none, a shell has several
+    // forms and escapes), so no one reading of quotes is safe for every target. A separator inside a quoted pattern
+    // splits too, which can only make a command more severe: `show logging | include "a; b"` counts as a mutation, and
+    // `show logging | include "x; reload"` as destructive (refused unless destructive commands are allowed).
+    private static readonly Regex InlineSeparators = new(@";|&&|\|\|", RegexOptions.Compiled | RegexOptions.CultureInvariant);
+
+    // Cisco's "do" runs an exec command from configuration mode: "do delete flash:vlan.dat" deletes, so the prefix
+    // (repeated or not) is read past before the command after it is classified.
+    private static readonly Regex DoPrefix = R(@"^\s*(?:do\s+)+");
+
     public string Classify(string command)
     {
         var c = command ?? string.Empty;
-        if (c.IndexOfAny(LineBreaks) < 0) return ClassifyLine(c);
-        var lines = c.Split(LineBreaks);
-        if (lines.Any(l => ClassifyLine(l) == Destructive)) return Destructive;
+        // A control character other than a tab or a line break is an editing or session key to a device's line editor
+        // (^H and DEL erase, ^U kills the line, ^Z ends configuration mode, ^C interrupts, ESC starts a sequence): what
+        // the device runs is then not the text that was classified ("show version^Udelete /force flash:vlan.dat" runs
+        // the delete). C0, DEL and C1 alike: refused as destructive, whatever the rest of the text says.
+        if (HasControlCharacter(c)) return Destructive;
+        var segments = c.Split(LineBreaks).SelectMany(l => InlineSeparators.Split(l)).Select(StripDo).ToList();
+        if (segments.Any(l => ClassifyLine(l) == Destructive)) return Destructive;
         // Blank lines (a trailing newline) add nothing; a command that is nothing but line breaks is still unknown.
-        var meaningful = lines.Where(l => !string.IsNullOrWhiteSpace(l)).ToList();
+        var meaningful = segments.Where(l => !string.IsNullOrWhiteSpace(l)).ToList();
         if (meaningful.Count == 0) return Mutation;
         return meaningful.All(l => ClassifyLine(l) == Read) ? Read : Mutation;
+    }
+
+    private static string StripDo(string segment) => DoPrefix.Replace(segment, string.Empty, 1);
+
+    // C0 (U+0000–U+001F), DEL (U+007F) and C1 (U+0080–U+009F), except a tab and the line breaks (which split commands).
+    private static bool HasControlCharacter(string c)
+    {
+        foreach (var ch in c)
+            if (char.IsControl(ch) && ch != '\t' && Array.IndexOf(LineBreaks, ch) < 0)
+                return true;
+        return false;
     }
 
     private static string ClassifyLine(string c)

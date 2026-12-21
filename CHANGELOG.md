@@ -50,7 +50,19 @@ closed. **Read the compatibility notes before upgrading.**
   `device_connect` reports an out-of-scope credential with `error_code`
   `credential_out_of_scope`, which, like a screening refusal (`screen_refused`), the dispatcher
   treats as final: it is neither corrected nor re-run, and the refused arguments never reach
-  self-correction.
+  self-correction. So are a command the SSH command policy blocks (`policy_blocked`) and a
+  session whose output was withheld because it still held its credential after masking
+  (`output_withheld`, the commands already ran): `device_connect` now reports both as
+  `error_code`. The SSH command policy also reads a command the way a device's line editor or
+  shell does: a control character other than a tab or a line break (`^H`, `^U`, `^Z`, ESC,
+  DEL, a C1 control) makes the whole command destructive; `;`, `&&` and `||` separate commands
+  like a line break does (`show version; delete /force flash:vlan.dat` is destructive); and
+  Cisco's `do` prefix is read past (`do delete flash:vlan.dat` is destructive, `do show …` is
+  still a read). *Compatibility:* the split does not read quotes, on purpose (device CLIs and
+  shells quote differently): a read command with `;`, `&&` or `||` inside a quoted search
+  pattern is classified by each part, so `show logging | include "a; b"` counts as a mutation
+  and `show logging | include "x; reload"` is refused as destructive. Write such a search
+  pattern without the separator.
 - **Ansible steps run isolated and verified.** The `ansible-playbook` process gets an explicit
   environment allowlist (PATH, locale, an isolated HOME/TMPDIR, Ansible temp and config
   variables) instead of the backend's environment, so connection strings, `ASPNETCORE_*`,
@@ -108,7 +120,10 @@ closed. **Read the compatibility notes before upgrading.**
   play or its temp dir. A target password that cannot be decrypted fails the step before any
   host-key scan or process (`decrypt_failed`) instead of running the play with no password.
   Target addresses are compared as IP addresses, so `2001:db8::1` and `2001:0db8::1`, or
-  `10.0.0.1` and `::ffff:10.0.0.1`, are one address (`duplicate_target_address`). An IPv6
+  `10.0.0.1` and `::ffff:10.0.0.1`, are one address (`duplicate_target_address`), both between
+  targets and when a `host`, `device` or `hosts` entry is looked up in inventory by address:
+  any spelling finds the device, and an address two devices share in different spellings is
+  refused before either credential is read. An IPv6
   zone is part of the address: `fe80::1%eth0` and `fe80::1%eth1` are two destinations, while
   an address written without a zone counts as the same as the zoned one. The run's known_hosts
   path is quoted for both Ansible's `shlex.split` and OpenSSH's own word splitting, so a temp
@@ -156,15 +171,23 @@ closed. **Read the compatibility notes before upgrading.**
   `metadata`) is a coincidence and the name is kept.
   A field that holds a JSON object or array as a string (`auth_config`, `headers`) is screened
   as the JSON it will be parsed into. One past the inspection limits is refused rather than
-  read as text: nested past 64 levels, or longer than 1,048,576 UTF-16 characters once leading
-  and trailing whitespace is trimmed. Text that only starts with `{` or `[` stays text. One
+  read as text: nested to depth 64 or deeper (counted from the tool call's arguments, the same
+  predicate that makes outer arguments unreadable, so a leaf and a populated object at that
+  depth are judged alike), or longer than 1,048,576 UTF-16 characters once leading and trailing
+  whitespace is trimmed. Text that only starts with `{` or `[` stays text; a document after
+  leading `//` or `/* */` comments (which the parser skips) is read as the document it is.
+  Every walk refuses at the same depth: a hub call's credential-value and secret-reference
+  screening refuses one it cannot read to the end (`past_limits`) instead of screening only the
+  part it reached, and the spec tools count an `auth_config`'s depth from the tool call's
+  arguments as the rest do. One
   holding a name or string that does not decode (an escaped unpaired surrogate such as
   `\ud800`) is screened with that character read as U+FFFD instead of aborting the call, and
   is refused when it is an authentication container. An authentication container's material is refused whatever its member is
   called: an `auth_config`'s `value` slot, every `secret_headers` member, and a `headers`
   member whose name says it carries a credential (`Authorization`, `Cookie`, `X-API-Key`,
   `PRIVATE-TOKEN`, …). Header names are judged by whole words, so ordinary headers such as
-  `Idempotency-Key`, `X-Cache-Key` or `X-Request-Id` still pass. Under a
+  `Idempotency-Key`, `X-Cache-Key` or `X-Request-Id` still pass; camelCase splits words
+  (`AuthHeader`) and a word's trailing digits do not hide its ending (`X-ApiKey1`, `X-Token2`). Under a
   secret name a GUID is material too; only `credential` and `credentials` (a row's id) treat one
   as a reference.
   On a self-call the write-only fields are those of the path the request actually reaches (the
@@ -172,7 +195,14 @@ closed. **Read the compatibility notes before upgrading.**
   resolved), not only the spec's template, and `imap_password` and `webhook_url` are secret
   names everywhere. A hub-gated API operation is refused for a secret-named field too, by the
   gate before an approval can be minted and again by the executor (with the reached path's
-  write-only fields on a self-call).
+  write-only fields on a self-call). The gate also refuses a value in a write-only field (a
+  secret's `value`) of the self-API path a hub operation reaches, before an approval can be
+  minted, whenever its base URL may be this backend (`Ai:SelfBaseUrl`'s origin, or an origin
+  known only once a secret reference in it is resolved). A host written with a trailing root
+  dot (`host.`) is the same origin as `host`. A response cut at the read cap whose echo of a
+  request value is written with lower-case `\u` escapes (`\u0026`, `\u002b`, `\u003c`, as
+  Python and Go write them) is masked too: the escaped forms include them, and the cut body's
+  escaped strings and names are written back decoded before it is masked again.
 - **Secret authoring is human-only.** `set_secret`, `create_credential`,
   `update_credential`, `create_ai_provider` and `update_ai_provider` (the last two take the
   provider's plaintext `api_key`) are `human_only`: refused by the dispatcher before anything
@@ -187,6 +217,16 @@ closed. **Read the compatibility notes before upgrading.**
   Any value counts, an empty or whitespace-only string included (the credential API clears
   material on an empty string; the secret store keeps whitespace as the value). Metadata edits
   that omit those fields (or send them as null) still run.
+  The `create_spec` and `update_spec` tools screen the spec's `auth_config` and `base_url` the
+  same way, before anything is validated or stored (`screen_refused`, final): an `auth_config`
+  must be a JSON object whose `value` slot and secret-named members hold nothing, null or
+  `${secret:…}` references (one scheme word before them, as `Token ${secret:…}`, is kept; a
+  word after a reference or between two is refused), with no credential-shaped string anywhere,
+  written as plain JSON (no comments or trailing commas: the executor parses the stored string
+  with the parser's defaults, and one it could not read would run as anonymous); a `base_url`
+  may not carry user information or a key in its query except as a `${secret:…}` reference.
+  *Compatibility:* store the secret first and reference it; a literal credential in a spec now
+  has to be entered by an Admin.
 - **Telemetry redaction.** `key_passphrase` and the other secret-bearing argument spellings
   (`access_token`, `refresh_token`, `enable_secret`, `ssh_private_key`, …), `webhook_url` and
   every write-only field above (`imap_password` included) are redacted from turn telemetry, audit
@@ -207,7 +247,18 @@ closed. **Read the compatibility notes before upgrading.**
   would be redacted once decoded), in which case it is withheld whole. Arguments that cannot be
   read at all (an escaped unpaired surrogate) are withheld (`unreadable_arguments`), and the
   call is refused as before; the rest of the round still runs. A hub call's preview is built
-  from the redacted arguments before it is cut to 2,000 characters.
+  from the redacted arguments before it is cut to 2,000 characters, and so is an exact-call
+  approval's preview: what `call_approvals` stores and the `confirmation_required` card shows
+  never carries a write-only, authentication-container or JSON-in-a-string value (the approval
+  still binds the hash of the canonical arguments, not the preview). A string past the limits
+  that does not read as JSON to the end (a stray character before the document, a syntax error
+  in it) is read again tolerantly for the same things, so an escaped secret name or an
+  `auth_config` further on still withholds it whole, whichever way a stray quote pairs the
+  quoted runs; comments are skipped as the parser skips them. A read that cannot finish (a
+  quoted run or a `/* */` comment left open) withholds it whole too. A large log or text that
+  quotes nothing secret is still shown. The two credential patterns that read the most text (a
+  `key=value` secret, a long token run) are compiled, so redacting a megabyte of ordinary text
+  stays well inside their time limit instead of falling back to withholding it.
   A string argument with nothing to redact is shown in the `tool_start` and
   `confirmation_required` events, and replayed to the model in the same turn, exactly as
   written and uncapped, so a `git_write_file`'s JSON content keeps its formatting, comments,

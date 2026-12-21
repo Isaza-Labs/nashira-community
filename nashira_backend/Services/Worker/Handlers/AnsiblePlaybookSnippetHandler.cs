@@ -401,6 +401,8 @@ public sealed class AnsiblePlaybookSnippetHandler : ISnippetHandler
         var hostRef = Str(input, "host")?.Trim();
         if (!string.IsNullOrWhiteSpace(hostRef)) lookups.Add((hostRef!, true));
 
+        // The active devices' addresses, read the first time a reference is looked up by address (below).
+        List<AddressRow>? addresses = null;
         foreach (var (deviceRef, byIpOnly) in lookups)
         {
             // A name names one device. An address can be shared by several active devices (inventory allows it), and
@@ -410,20 +412,36 @@ public sealed class AnsiblePlaybookSnippetHandler : ISnippetHandler
                 : await _db.Devices.AsNoTracking().FirstOrDefaultAsync(d => d.IsActive && d.DeviceName == deviceRef, ct);
             if (device is null)
             {
-                var byAddress = await _db.Devices.AsNoTracking()
-                    .Where(d => d.IsActive && d.IpAddress == deviceRef)
-                    .OrderBy(d => d.DeviceName)
-                    .Take(2)
+                // Matched as one destination is matched everywhere else in this step (SameAddress): 2001:db8::1 and
+                // 2001:0db8::1, or 192.0.2.1 and ::ffff:192.0.2.1, are one address, so neither the lookup nor the
+                // ambiguity check can be passed by spelling it differently. Compared in memory (a canonical IP
+                // comparison has no SQL form) over the active devices' ids, names and addresses, read once for this
+                // resolution and reused for every address target; the one device chosen is then read whole.
+                addresses ??= await _db.Devices.AsNoTracking()
+                    .Where(d => d.IsActive)
+                    .Select(d => new AddressRow(d.DeviceId, d.DeviceName, d.IpAddress))
                     .ToListAsync(ct);
-                if (byAddress.Count > 1)
+                var matches = addresses
+                    .Where(d => SameAddress(d.IpAddress, deviceRef))
+                    .OrderBy(d => d.DeviceName, StringComparer.Ordinal)
+                    .Take(2)
+                    .ToList();
+                if (matches.Count > 1)
                 {
                     _logger.LogWarning("workflow.ansible.ambiguous_address devices={First},{Second}",
-                        byAddress[0].DeviceName, byAddress[1].DeviceName);
+                        matches[0].DeviceName, matches[1].DeviceName);
                     return (targets, SnippetResult.Fail(
-                        $"'{deviceRef}' is the address of more than one inventory device ('{byAddress[0].DeviceName}', "
-                        + $"'{byAddress[1].DeviceName}', …) — name the device instead", DuplicateTargetAddressCode));
+                        $"'{deviceRef}' is the address of more than one inventory device ('{matches[0].DeviceName}', "
+                        + $"'{matches[1].DeviceName}', …) — name the device instead", DuplicateTargetAddressCode));
                 }
-                device = byAddress.FirstOrDefault();
+                if (matches.Count == 1)
+                {
+                    // Still the device the address matched when its full record is read: active, and at that address
+                    // (deactivated or readdressed since the projection was read, it is not found rather than used).
+                    var id = matches[0].DeviceId;
+                    var row = await _db.Devices.AsNoTracking().FirstOrDefaultAsync(d => d.DeviceId == id && d.IsActive, ct);
+                    device = row is not null && SameAddress(row.IpAddress, deviceRef) ? row : null;
+                }
             }
             if (device is null)
                 return (targets, byIpOnly
@@ -572,6 +590,8 @@ public sealed class AnsiblePlaybookSnippetHandler : ISnippetHandler
     /// the same name. An address written without a zone cannot be told apart from the same address with one, so the two
     /// count as one destination (the run refuses rather than guesses).
     /// </summary>
+    private sealed record AddressRow(Guid DeviceId, string DeviceName, string IpAddress);
+
     internal static bool SameAddress(string? a, string? b)
     {
         if (a is null || b is null) return a == b;

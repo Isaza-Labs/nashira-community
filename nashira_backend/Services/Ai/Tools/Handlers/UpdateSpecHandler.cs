@@ -53,6 +53,7 @@ public sealed class UpdateSpecHandler : IToolHandler
 
     public async Task<JsonElement> ExecuteAsync(JsonElement args, CancellationToken ct)
     {
+        if (CreateSpecHandler.ScreenAuthAndBaseUrl(args) is { } refused) return refused;
         var row = await ResolveAsync(args, ct);
         if (row is null) return Err("api spec not found (pass a valid spec_id or api)");
 

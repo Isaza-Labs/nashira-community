@@ -54,6 +54,7 @@ public sealed class CreateSpecHandler : IToolHandler
 
     public async Task<JsonElement> ExecuteAsync(JsonElement args, CancellationToken ct)
     {
+        if (ScreenAuthAndBaseUrl(args) is { } refused) return refused;
         var apiRaw = Str(args, "api");
         if (string.IsNullOrWhiteSpace(apiRaw)) return Err("api is required");
         var content = Str(args, "content");
@@ -108,6 +109,40 @@ public sealed class CreateSpecHandler : IToolHandler
             return Err($"spec failed validation: {errors}");
         }
         return null;
+    }
+
+    // auth_config and base_url are screened as every other route that writes a spec's is (ArgScreening): a literal
+    // secret in a material slot, or a credential-shaped base URL, is refused before anything is validated, read or
+    // stored; only stored-secret references may stand there. An auth_config the executor could not parse (comments,
+    // trailing commas: it reads with the parser's defaults) is refused too, rather than stored and run as anonymous. Coded and final (ToolFailure), like every screening refusal.
+    internal static JsonElement? ScreenAuthAndBaseUrl(JsonElement args)
+    {
+        if (args.ValueKind != JsonValueKind.Object) return null;
+        var authConfig = args.TryGetProperty("auth_config", out var a) ? a : default;
+        // A value that is not a string, or a string that does not decode (an unpaired surrogate), is refused, never read.
+        var authRefused = authConfig.ValueKind switch
+        {
+            JsonValueKind.Undefined or JsonValueKind.Null => false,
+            JsonValueKind.String => Text(authConfig) is not { } text || Enforcement.ArgScreening.SpecAuthConfigCarriesMaterial(text),
+            _ => true,
+        };
+        var baseUrlRefused = args.TryGetProperty("base_url", out var b) && b.ValueKind == JsonValueKind.String
+            && (Text(b) is not { } url || Enforcement.ArgScreening.SpecBaseUrlCarriesMaterial(url));
+        if (!authRefused && !baseUrlRefused) return null;
+        return JsonSerializer.SerializeToElement(new
+        {
+            error = authRefused
+                ? "auth_config must be a plain JSON object (no comments or trailing commas) and may not carry secret material "
+                  + "from chat: store the secret first and reference it as ${secret:secret:<name>:value}"
+                : "base_url may not carry secret material from chat: store the secret first and reference it as ${secret:secret:<name>:value}",
+            error_code = Enforcement.ToolCallRefusal.ScreenRefused,
+        });
+
+        static string? Text(JsonElement e)
+        {
+            try { return e.GetString(); }
+            catch (InvalidOperationException) { return null; }
+        }
     }
 
     // Shared with update_spec. Mirrors the controller's NormalizeAuthType (null => "none").

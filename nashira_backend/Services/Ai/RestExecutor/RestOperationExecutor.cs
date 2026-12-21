@@ -671,6 +671,9 @@ public sealed class RestOperationExecutor : IRestOperationExecutor
         return result;
     }
 
+    /// <summary>The operation's path with its path parameters filled in, as the request is built (no query).</summary>
+    internal static string FilledPath(string template, JsonElement pathParams) => BuildPathAndQuery(template, pathParams, default).path;
+
     private static (string path, List<KeyValuePair<string, string>> query) BuildPathAndQuery(
         string template, JsonElement pathParams, JsonElement queryParams)
     {
@@ -764,7 +767,8 @@ public sealed class RestOperationExecutor : IRestOperationExecutor
         && string.Equals(ua.Scheme, ub.Scheme, StringComparison.OrdinalIgnoreCase)
         // IdnHost, as the self-call transport compares: a Unicode and a punycode
         // spelling of one host are one origin, and a homoglyph is not.
-        && string.Equals(ua.IdnHost, ub.IdnHost, StringComparison.OrdinalIgnoreCase)
+        // A fully qualified name's trailing root dot ("host." and "host") names the same host.
+        && string.Equals(ua.IdnHost.TrimEnd('.'), ub.IdnHost.TrimEnd('.'), StringComparison.OrdinalIgnoreCase)
         && ua.Port == ub.Port;
 
     private static string CombineUrl(string baseUrl, string path, List<KeyValuePair<string, string>> query)

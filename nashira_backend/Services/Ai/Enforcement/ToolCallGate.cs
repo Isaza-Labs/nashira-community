@@ -142,15 +142,22 @@ public sealed class ToolCallGate : IToolCallGate
     // one is then refused.
     private readonly CallApprovalService? _approvals;
 
+    // This backend's own origin (Ai:SelfBaseUrl, as the executor resolves it): a hub API connection whose base URL is
+    // this origin reaches the self-API. Null through the internal constructor: every hub operation is then read as a
+    // possible self-call (the stricter reading).
+    private readonly string? _selfBaseUrl;
+
     /// <summary>The model stage of result screening (P6). None in P1.</summary>
     internal IResultClassifier? Classifier { get; init; }
 
     public ToolCallGate(
         AppDbContext db, ICurrentUser user, PermissionClassifier permissions, IToolResourceGuard resources,
-        IAuditLogger audit, IApiSpecIndex specs, ILogger<ToolCallGate> logger, CallApprovalService approvals)
+        IAuditLogger audit, IApiSpecIndex specs, ILogger<ToolCallGate> logger, CallApprovalService approvals,
+        IConfiguration? configuration = null)
         : this(db, user, permissions, resources, audit, specs, logger)
     {
         _approvals = approvals ?? throw new ArgumentNullException(nameof(approvals));
+        _selfBaseUrl = configuration is null ? null : RestExecutor.RestOperationExecutor.ResolveSelfBaseUrl(configuration);
     }
 
     internal ToolCallGate(
@@ -325,6 +332,38 @@ public sealed class ToolCallGate : IToolCallGate
         return Uri.TryCreate(url, UriKind.Absolute, out var u) ? u.IdnHost : null;
     }
 
+    // The write-only fields of the self-API operation a hub API call reaches, when it may reach this backend: those of
+    // the spec's template and those of the path it resolves to (its base URL's path, path parameters filled in), as the
+    // executor reads them (WriteOnlyFields.ForResolvedUrl). A call whose base URL names another origin literally is not
+    // a self-call and is not screened for them; an operation that does not resolve runs nowhere.
+    private async Task<bool> SelfWriteOnlyFieldsCarryValueAsync(HubToolCall call, JsonElement canonical, CancellationToken ct)
+    {
+        if (!call.ToolName.StartsWith("operation:", StringComparison.Ordinal)) return false;
+        var op = await Specs.OperationResolution.ResolveAsync(_db, _specs, _user, call.ToolName["operation:".Length..], call.Source,
+            includeHidden: true, ct);
+        if (op is null) return false;
+        var connectionId = call.Connection.Id;
+        var specBase = await _db.AiApiSpecs.AsNoTracking()
+            .Where(s => s.Api == op.Api && s.IsActive && s.IntegrationId == connectionId)
+            .Select(s => s.BaseUrl).FirstOrDefaultAsync(ct);
+        var rawBase = string.IsNullOrWhiteSpace(specBase)
+            ? await _db.Integrations.AsNoTracking().Where(i => i.IntegrationId == connectionId).Select(i => i.BaseUrl).FirstOrDefaultAsync(ct)
+            : specBase;
+        var origin = string.IsNullOrWhiteSpace(rawBase) ? null : RestExecutor.RestOperationExecutor.LiteralOrigin(rawBase);
+        var maybeSelf = _selfBaseUrl is null || origin is null || RestExecutor.RestOperationExecutor.IsSameOrigin(origin, _selfBaseUrl);
+        if (!maybeSelf) return false;
+
+        JsonElement Part(string name) =>
+            canonical.ValueKind == JsonValueKind.Object && canonical.TryGetProperty(name, out var v) ? v : default;
+        var pathParams = Part("path_params");
+        var fields = new HashSet<string>(WriteOnlyFields.For(op.Method, op.Path), StringComparer.Ordinal);
+        var path = RestExecutor.RestOperationExecutor.FilledPath(op.Path, pathParams);
+        var basePath = string.IsNullOrWhiteSpace(rawBase) ? string.Empty
+            : Uri.TryCreate(rawBase.Trim(), UriKind.Absolute, out var b) ? b.AbsolutePath : rawBase.Trim();
+        fields.UnionWith(WriteOnlyFields.ForResolvedUrl(op.Method, basePath.TrimEnd('/') + "/" + path.TrimStart('/')));
+        return ArgScreening.WriteOnlyFieldsCarryValue(pathParams, Part("query_params"), Part("body"), fields);
+    }
+
     public IQueryable<IntegrationEntity> VisibleIntegrations(IQueryable<IntegrationEntity> integrations) =>
         integrations.VisibleTo(_user);
 
@@ -426,6 +465,12 @@ public sealed class ToolCallGate : IToolCallGate
         // is refused before an approval can be minted. The executor checks it again, with the write-only fields of the
         // path a self-call reaches.
         if (!verdict.Refuse && c.Kind == ConnectionKind.Api && ArgScreening.SecretNamedFieldsCarryValue(canonical))
+            verdict = ArgVerdict.Refused("credential", "secret_field");
+        // A hub operation that may land on this backend (its base URL is the self origin, or is known only once a secret
+        // reference in its origin is resolved) is screened for the write-only fields of the self-API path it reaches
+        // (a secret's "value", a channel's webhook_url, …) here, before any approval can be minted for it: the executor
+        // refuses such a call regardless, so an approval for it would only show the approver a secret.
+        if (!verdict.Refuse && c.Kind == ConnectionKind.Api && await SelfWriteOnlyFieldsCarryValueAsync(call, canonical, ct))
             verdict = ArgVerdict.Refused("credential", "secret_field");
         if (verdict.Label is not null)
         {

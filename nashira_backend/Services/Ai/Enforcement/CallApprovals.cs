@@ -510,10 +510,15 @@ public static class ArgsPreview
     /// <summary>
     /// The preview an approval is asked for: the whole of it, or false when it would exceed <see cref="MaxChars"/>.
     /// A call whose arguments cannot be shown in full is not approvable (what the approver does not see must not run).
+    /// Rendered from the arguments as the conversation records redact them (<c>ToolTelemetry.RedactedArguments</c>,
+    /// as the hub preview is): a write-only or authentication-container value (a secret's <c>value</c>, an
+    /// <c>auth_config</c>'s value slot, a credential-named header), and one inside a JSON document sent as a string, is
+    /// never persisted with the approval or streamed on its card. The approval itself binds the canonical arguments'
+    /// hash, not this preview.
     /// </summary>
     public static bool TryForApproval(JsonElement args, out string preview)
     {
-        preview = Render(args);
+        preview = Render(Conversation.ToolTelemetry.RedactedArguments(args));
         return preview.Length <= MaxChars;
     }
 
@@ -625,9 +630,11 @@ public static class CredentialShapes
         new(@"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}", Linear, Limit),
         new(@"\bsk-[A-Za-z0-9]{20,}", Linear, Limit),
         // key=value secrets inside a connection string or query string (Password=...;  pwd=...&). The lookbehind needs
-        // the backtracking engine; every attempt starts with a fixed keyword, so it stays linear too.
+        // the backtracking engine; every attempt starts with a fixed keyword, so it stays linear too. Compiled: the
+        // interpreter needs about the whole time limit for a megabyte of ordinary text (every letter of the keywords'
+        // first characters starts an attempt), so such a text was withheld whenever the machine was a little slow.
         new(@"(?i)(?<![a-z])(?:password|passwd|pwd|pw|secret|token|api[_-]?key|access[_-]?key|client[_-]?secret|sharedaccesskey|accountkey)\s*[=:]\s*[^\s;&,]+",
-            System.Text.RegularExpressions.RegexOptions.None, Limit),
+            System.Text.RegularExpressions.RegexOptions.Compiled, Limit),
         // user:password@ in a URL.
         new(@"[a-z][a-z0-9+.-]*://[^/\s:@]+:[^/\s@]+@", System.Text.RegularExpressions.RegexOptions.IgnoreCase | Linear, Limit),
     ];

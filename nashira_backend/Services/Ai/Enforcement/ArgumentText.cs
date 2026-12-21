@@ -15,6 +15,15 @@ public static class ArgumentText
     public const int MaxDepth = 64;
 
     /// <summary>
+    /// Whether a node at <paramref name="depth"/> (the arguments' root object at 0, each member or item one deeper) is
+    /// past the depth budget: at <see cref="MaxDepth"/> or deeper. The one predicate shared by this check, argument
+    /// screening (<c>ArgScreening</c>, which continues the count into a JSON document sent as a string) and the
+    /// conversation records (<c>ToolTelemetry</c>), so a node exactly at the budget, a populated object or a leaf, is
+    /// read the same way by all three.
+    /// </summary>
+    public static bool PastDepth(int depth) => depth >= MaxDepth;
+
+    /// <summary>
     /// Whether the named string fields of an object decode (a field that is absent or not a string is
     /// fine). For handlers that read selector fields before the whole input is checked: an unpaired
     /// surrogate there is answered as bad input, the same for every target, instead of throwing.
@@ -49,7 +58,7 @@ public static class ArgumentText
 
     private static bool Readable(JsonElement e, int depth)
     {
-        if (depth >= MaxDepth) return false;
+        if (PastDepth(depth)) return false;
         switch (e.ValueKind)
         {
             case JsonValueKind.Object:

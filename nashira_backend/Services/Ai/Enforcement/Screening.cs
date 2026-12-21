@@ -32,7 +32,10 @@ public static class ArgScreening
     {
         var mutating = tier is Data.Models.ToolRiskTier.Write or Data.Models.ToolRiskTier.Destructive;
         var strings = new List<string>();
-        Collect(canonical, strings);
+        // Arguments the walk cannot read to the end (a JSON document in a string nested past the depth budget, or past
+        // the inspection limits) are refused, as every other walk that looks for material refuses them: what is past
+        // the limit is never inspected, so it is never let through as if nothing were there.
+        if (!Collect(canonical, strings)) return ArgVerdict.Refused("credential", "past_limits");
 
         // Credentials go nowhere from here, whatever the tier.
         foreach (var s in strings)
@@ -149,7 +152,7 @@ public static class ArgScreening
 
         // The value checks of Check that need no destination: credential shapes and ${secret:…} references.
         var strings = new List<string>();
-        Collect(Canonical(pathParams, queryParams, body), strings);
+        if (!Collect(Canonical(pathParams, queryParams, body), strings)) return ArgVerdict.Refused("credential", "past_limits");
         foreach (var s in strings)
             if (SensitiveValue(s))
                 return ArgVerdict.Refused("credential", "credential_value");
@@ -180,7 +183,7 @@ public static class ArgScreening
     // array is refused from the model whatever a given controller would make of it.
     private static bool WriteOnlyFieldCarriesValue(JsonElement e, IReadOnlySet<string> fields, int depth)
     {
-        if (depth > MaxDepth) return true;
+        if (ArgumentText.PastDepth(depth)) return true;
         switch (e.ValueKind)
         {
             case JsonValueKind.Object:
@@ -231,13 +234,128 @@ public static class ArgScreening
     /// </summary>
     public static bool SecretNamedFieldsCarryValue(JsonElement arguments) => SecretNamedField(arguments, 0);
 
+    // A stored-secret reference as the resolver reads one (SecretResolver: ${secret:<source>:<id|name>:<field>}).
+    private const string SecretReferencePattern = @"\$\{secret:[a-z_]+:[^:}]+:[^}]+\}";
+
+    private static readonly System.Text.RegularExpressions.Regex SecretReference = new(
+        SecretReferencePattern,
+        System.Text.RegularExpressions.RegexOptions.IgnoreCase | System.Text.RegularExpressions.RegexOptions.CultureInvariant,
+        TimeSpan.FromMilliseconds(100));
+
+    // What a material slot may hold, as one ordered expression over the whole value: an optional scheme word, then one or
+    // more references, whitespace around and between them ("Bearer ${secret:…}", "${secret:…}"). A word after a
+    // reference, between two, or two words, is not this form.
+    private static readonly System.Text.RegularExpressions.Regex ReferencesOnly = new(
+        @"^\s*(?:[A-Za-z][A-Za-z0-9-]{0,31}\s*)?" + SecretReferencePattern + @"(?:\s*" + SecretReferencePattern + @")*\s*\z",
+        System.Text.RegularExpressions.RegexOptions.IgnoreCase | System.Text.RegularExpressions.RegexOptions.CultureInvariant,
+        TimeSpan.FromMilliseconds(100));
+
+    /// <summary>
+    /// A spec's <c>auth_config</c> as the <c>create_spec</c> and <c>update_spec</c> tools take it (a JSON object in a
+    /// string), screened as every other route that writes one is: true (refuse) unless it is a JSON object the
+    /// screening can read in which every material slot (an <c>auth_config</c>'s <c>value</c>, a secret-named member,
+    /// at any depth) holds nothing, null or stored-secret references (with at most one scheme word before them, as
+    /// "Bearer ${secret:…}"), and no string anywhere is credential-shaped. A model can point a spec at a secret an
+    /// administrator stored; it cannot author the secret. Empty or absent: false. Never throws on its input.
+    /// </summary>
+    public static bool SpecAuthConfigCarriesMaterial(string? authConfig)
+    {
+        if (string.IsNullOrWhiteSpace(authConfig)) return false;
+        // The executor reads a stored auth_config with the parser's defaults (RestOperationExecutor.ParseAuthConfig: no
+        // comments, no trailing commas) and runs one it cannot read as anonymous. Both handlers store the string as
+        // sent, so one only the lenient embedded-JSON reader accepts is refused: what is stored is what the executor
+        // parses.
+        if (!ParsesWithDefaults(authConfig)) return true;
+        try
+        {
+            // Depths counted from the tool call's arguments, as every walk counts them: auth_config is a member of the
+            // argument object (depth 1), its document's root one deeper.
+            if (InspectEmbeddedJson(authConfig, SpecArgumentDepth, out var inner) != Embedded.Parsed || inner.ValueKind != JsonValueKind.Object)
+                return true;
+            return Carries(inner, SpecArgumentDepth + 1);
+        }
+        catch (System.Text.RegularExpressions.RegexMatchTimeoutException)
+        {
+            return true;
+        }
+
+        static bool Carries(JsonElement e, int depth)
+        {
+            if (ArgumentText.PastDepth(depth)) return true;
+            switch (e.ValueKind)
+            {
+                case JsonValueKind.Object:
+                    foreach (var p in e.EnumerateObject())
+                    {
+                        var material = SecretRedaction.AuthContainerMemberIsMaterial(SecretRedaction.AuthContainer.AuthConfig, p.Name)
+                                       || SecretRedaction.SensitiveName(p.Name);
+                        if (SensitiveValue(p.Name)) return true;
+                        if (material ? !OnlyReferences(p.Value) : Carries(p.Value, depth + 1)) return true;
+                    }
+                    return false;
+                case JsonValueKind.Array:
+                    foreach (var item in e.EnumerateArray())
+                        if (Carries(item, depth + 1)) return true;
+                    return false;
+                case JsonValueKind.String:
+                    return SensitiveValue(SecretReference.Replace(e.GetString()!, string.Empty));
+                default:
+                    return false;
+            }
+        }
+
+        // The whole value against the ordered expression: nothing, or an optional scheme word, then one or more
+        // references (ReferencesOnly). Not the references removed and the rest checked: that would let the word stand
+        // after them ("${secret:…} pw-…") or between them.
+        static bool OnlyReferences(JsonElement v)
+        {
+            if (v.ValueKind is JsonValueKind.Null) return true;
+            if (v.ValueKind != JsonValueKind.String) return false;
+            var text = v.GetString()!;
+            return string.IsNullOrWhiteSpace(text) || ReferencesOnly.IsMatch(text);
+        }
+
+        static bool ParsesWithDefaults(string text)
+        {
+            try
+            {
+                using var _ = JsonDocument.Parse(text);
+                return true;
+            }
+            catch (Exception ex) when (ex is JsonException or ArgumentException)
+            {
+                return false;
+            }
+        }
+    }
+
+    // A spec tool's auth_config and base_url are members of the tool call's argument object.
+    private const int SpecArgumentDepth = 1;
+
+    /// <summary>
+    /// A spec's <c>base_url</c> as the spec tools take it: true (refuse) when, its stored-secret references set aside, it
+    /// is credential-shaped (user information in the URL, a key or token in its query). Never throws on its input.
+    /// </summary>
+    public static bool SpecBaseUrlCarriesMaterial(string? baseUrl)
+    {
+        if (string.IsNullOrWhiteSpace(baseUrl)) return false;
+        try
+        {
+            return SensitiveValue(SecretReference.Replace(baseUrl, string.Empty));
+        }
+        catch (System.Text.RegularExpressions.RegexMatchTimeoutException)
+        {
+            return true;
+        }
+    }
+
     /// <summary>
     /// The depth budget of every walk that looks for material in a call's arguments: this screening, and the
     /// conversation records (<c>ToolTelemetry</c>), which count it the same way — from the tool call's argument object
     /// (depth 0), each object member or array item one deeper, and a JSON document in a string continuing from the
     /// string's own depth (its root one deeper). A node past it is refused here and withheld there.
     /// </summary>
-    internal const int MaxDepth = 64;
+    internal const int MaxDepth = ArgumentText.MaxDepth;
 
     // An operation's parts (path_params, query_params, body) are members of execute_operation's argument object, so
     // they sit at depth 1: the depth the records count them at, and the depth Canonical (below) gives them.
@@ -265,8 +383,9 @@ public static class ArgScreening
 
     /// <summary>
     /// A string holding a JSON object or array, parsed (depth-bounded) into <paramref name="inner"/>; <paramref name="depth"/>
-    /// is the string's own depth in the outer document. Text: the string is not one (it does not start with { or [, or
-    /// does not parse even without the depth bound). PastLimits: it may be one, but inspecting it is past a limit — longer
+    /// is the string's own depth in the outer document. Text: the string is not one (its first token, after whitespace
+    /// and any leading // or /* */ comments the parser skips, is not { or [; or it does not parse even without the depth
+    /// bound). PastLimits: it may be one, but inspecting it is past a limit — longer
     /// than <see cref="MaxEmbeddedJsonChars"/> UTF-16 characters once trimmed, nested past MaxDepth counted from the outer
     /// document, or nested past the parser's own MaxDepth — which every caller that looks for material fails closed on,
     /// rather than reading as text a document the controller would parse.
@@ -275,9 +394,9 @@ public static class ArgScreening
     {
         inner = default;
         var trimmed = text.AsSpan().Trim();
-        if (trimmed.Length < 2 || trimmed[0] is not ('{' or '[')) return Embedded.Text;
+        if (!JsonShaped(trimmed)) return Embedded.Text;
         if (trimmed.Length > MaxEmbeddedJsonChars) return Embedded.PastLimits;
-        if (depth + 1 > MaxDepth) return Embedded.PastLimits;
+        if (ArgumentText.PastDepth(depth + 1)) return Embedded.PastLimits;
         try
         {
             inner = ParseEmbedded(text);
@@ -300,6 +419,33 @@ public static class ArgScreening
             inner = default;
             return Embedded.PastLimits;
         }
+    }
+
+    /// <summary>
+    /// Whether text may be a JSON object or array as the embedded-JSON parser reads it: its first token, after
+    /// whitespace and any <c>//</c> line and <c>/* */</c> block comments (the parser skips them), is <c>{</c> or <c>[</c>.
+    /// A comment left open is not a document.
+    /// </summary>
+    internal static bool JsonShaped(ReadOnlySpan<char> text)
+    {
+        var t = text.TrimStart();
+        while (t.Length >= 2 && t[0] == '/')
+        {
+            if (t[1] == '/')
+            {
+                var eol = t.IndexOfAny('\n', '\r');
+                if (eol < 0) return false;
+                t = t[(eol + 1)..].TrimStart();
+            }
+            else if (t[1] == '*')
+            {
+                var close = t[2..].IndexOf("*/".AsSpan(), StringComparison.Ordinal);
+                if (close < 0) return false;
+                t = t[(close + 4)..].TrimStart();
+            }
+            else return false;
+        }
+        return t.Length >= 2 && t[0] is '{' or '[';
     }
 
     private static JsonElement ParseEmbedded(string text)
@@ -454,10 +600,8 @@ public static class ArgScreening
                         string value;
                         try { value = reader.GetString()!; }
                         catch (InvalidOperationException) { return true; }
-                        var trimmed = value.AsSpan().Trim();
-                        var jsonShaped = trimmed.Length >= 2 && trimmed[0] is '{' or '[';
                         // A value written without escapes is in the raw text as it reads, where the text rule sees it.
-                        if ((reader.ValueIsEscaped || jsonShaped) && valueChanges(value, depth + 1 + reader.CurrentDepth))
+                        if ((reader.ValueIsEscaped || JsonShaped(value)) && valueChanges(value, depth + 1 + reader.CurrentDepth))
                             return true;
                         break;
                     }
@@ -467,9 +611,136 @@ public static class ArgScreening
         }
         catch (JsonException)
         {
-            // Not a JSON document (or not one past this point): what was read so far held nothing, and the rest is text.
-            return false;
+            // Not a JSON document past this point, or a document with a syntax error in it (a stray character before a
+            // whole object of names spelled in escapes, an auth_config further on). Argument screening refuses such a
+            // string where it looks for material, and the text rule cannot read an escaped name or an authentication
+            // container's slot: the whole text is read again, tolerantly (ReadLoosely), for the same things. What that
+            // read could not finish (a quoted run or block comment left open) is withheld as material is: an
+            // inspection that did not complete never counts as one that found nothing. A log or prose that only starts
+            // with "[" and quotes nothing secret stays text.
+            return ReadLoosely(text, depth, secretName, valueChanges) != LooseRead.Clean;
         }
+    }
+
+    /// <summary>What the tolerant read of a syntax-broken document found.</summary>
+    internal enum LooseRead
+    {
+        /// <summary>The whole text was read, and nothing in it is material.</summary>
+        Clean,
+
+        /// <summary>Something in it is material: a secret-named, authentication-container or credential-shaped name, a value redaction would change, or a quoted run that does not decode.</summary>
+        Material,
+
+        /// <summary>The read could not finish: a quoted run or a block comment is left open, so what follows it cannot be told apart from what it holds.</summary>
+        Inconclusive,
+    }
+
+    /// <summary>
+    /// The tolerant read of <see cref="OpaqueDocumentHoldsMaterial"/> for text that is not (or not wholly) valid JSON.
+    /// Two passes, both linear in the text and neither throwing on its input:
+    /// <list type="number">
+    /// <item>As the embedded-JSON parser tokenizes it: outside a quoted run, a <c>//</c> comment runs to the end of its
+    /// line and a <c>/* */</c> comment to its close (as <see cref="JsonShaped"/> and the parser skip them); every
+    /// quoted run is read as a JSON string, one followed by a colon as a name and any other as a value (its depth taken
+    /// as the shallowest it could have). A run that does not decode is material; a run or block comment left open
+    /// makes the read <see cref="LooseRead.Inconclusive"/>.</item>
+    /// <item>Every two consecutive unescaped double quotes, comments not skipped, read the same way: a stray quote
+    /// in a broken document shifts which runs the first pass pairs as strings, and this pass reads both pairings (and
+    /// what a comment quotes) whatever the shift. A run here that does not decode (the punctuation and line breaks
+    /// between two strings) is not a string in either pairing and is passed over.</item>
+    /// </list>
+    /// </summary>
+    internal static LooseRead ReadLoosely(
+        string text, int depth, Func<string, bool> secretName, Func<string, int, bool> valueChanges)
+    {
+        // Pass 1: tokenized as the parser tokenizes.
+        var i = 0;
+        while (i < text.Length)
+        {
+            var c = text[i];
+            if (c == '/' && i + 1 < text.Length && text[i + 1] == '/')
+            {
+                var eol = text.AsSpan(i + 2).IndexOfAny('\n', '\r');
+                if (eol < 0) break;
+                i += eol + 3;
+                continue;
+            }
+            if (c == '/' && i + 1 < text.Length && text[i + 1] == '*')
+            {
+                var close = text.AsSpan(i + 2).IndexOf("*/".AsSpan(), StringComparison.Ordinal);
+                if (close < 0) return LooseRead.Inconclusive;
+                i += close + 4;
+                continue;
+            }
+            if (c != '"')
+            {
+                i++;
+                continue;
+            }
+            var end = i + 1;
+            var escaped = false;
+            while (end < text.Length && text[end] != '"')
+            {
+                if (text[end] == '\\')
+                {
+                    escaped = true;
+                    end++;
+                }
+                end++;
+            }
+            if (end >= text.Length) return LooseRead.Inconclusive;
+            if (LooseRun(text, i, end, escaped, strict: true, depth, secretName, valueChanges)) return LooseRead.Material;
+            i = end + 1;
+        }
+
+        // Pass 2: every pair of consecutive unescaped quotes (a quote after an odd run of backslashes is escaped).
+        var open = -1;
+        var backslashes = 0;
+        var escapedSinceOpen = false;
+        for (var k = 0; k < text.Length; k++)
+        {
+            var c = text[k];
+            if (c == '\\')
+            {
+                backslashes++;
+                if (open >= 0) escapedSinceOpen = true;
+                continue;
+            }
+            if (c == '"' && backslashes % 2 == 0)
+            {
+                if (open >= 0 && LooseRun(text, open, k, escapedSinceOpen, strict: false, depth, secretName, valueChanges))
+                    return LooseRead.Material;
+                open = k;
+                escapedSinceOpen = false;
+            }
+            backslashes = 0;
+        }
+        return LooseRead.Clean;
+    }
+
+    // The quoted run text[start..end] (both quotes included) read as a JSON string and checked as a name (followed by a
+    // colon) or a value. One that does not decode is material when `strict`, and passed over otherwise.
+    private static bool LooseRun(
+        string text, int start, int end, bool escaped, bool strict, int depth,
+        Func<string, bool> secretName, Func<string, int, bool> valueChanges)
+    {
+        string? decoded;
+        try
+        {
+            decoded = JsonSerializer.Deserialize<string>(text.AsSpan(start, end - start + 1));
+        }
+        catch (Exception ex) when (ex is JsonException or InvalidOperationException or ArgumentException)
+        {
+            decoded = null;
+        }
+        if (decoded is null) return strict;
+        var k = end + 1;
+        while (k < text.Length && char.IsWhiteSpace(text[k])) k++;
+        if (k < text.Length && text[k] == ':')
+            return secretName(decoded) || SecretRedaction.SensitiveName(decoded)
+                   || SecretRedaction.AuthContainerOf(decoded) != SecretRedaction.AuthContainer.None
+                   || SensitiveValue(decoded);
+        return (escaped || JsonShaped(decoded)) && valueChanges(decoded, depth + 1);
     }
 
     // The keys of a workflow node's config_overrides that name a stored row by NAME (NodeReferences): their value is a
@@ -566,7 +837,7 @@ public static class ArgScreening
 
     private static bool SecretNamedField(JsonElement e, int depth)
     {
-        if (depth > MaxDepth) return true;
+        if (ArgumentText.PastDepth(depth)) return true;
         switch (e.ValueKind)
         {
             case JsonValueKind.Object:
@@ -595,26 +866,37 @@ public static class ArgScreening
         }
     }
 
-    private static void Collect(JsonElement e, List<string> into, int depth = 0)
+    // Every name and string of the arguments, JSON documents in strings read through. False when the walk could not
+    // read everything: a node past the depth budget (ArgumentText.PastDepth, the predicate SecretNamedField refuses on),
+    // or a string that may be a JSON document past the inspection limits. The caller refuses then, as SecretNamedField
+    // does, rather than screening the part it could read.
+    private static bool Collect(JsonElement e, List<string> into, int depth = 0)
     {
-        if (depth > MaxDepth) return;
+        if (ArgumentText.PastDepth(depth)) return false;
         switch (e.ValueKind)
         {
             case JsonValueKind.String:
                 into.Add(e.GetString()!);
                 // The members of a stringified JSON object too, so a value checked by shape is checked as it will be read.
-                if (EmbeddedJson(e, depth, out var inner) is Embedded.Parsed or Embedded.Undecodable) Collect(inner, into, depth + 1);
-                break;
+                return EmbeddedJson(e, depth, out var inner) switch
+                {
+                    Embedded.Parsed or Embedded.Undecodable => Collect(inner, into, depth + 1),
+                    Embedded.PastLimits => false,
+                    _ => true,
+                };
             case JsonValueKind.Object:
                 foreach (var p in e.EnumerateObject())
                 {
                     into.Add(p.Name);
-                    Collect(p.Value, into, depth + 1);
+                    if (!Collect(p.Value, into, depth + 1)) return false;
                 }
-                break;
+                return true;
             case JsonValueKind.Array:
-                foreach (var v in e.EnumerateArray()) Collect(v, into, depth + 1);
-                break;
+                foreach (var v in e.EnumerateArray())
+                    if (!Collect(v, into, depth + 1)) return false;
+                return true;
+            default:
+                return true;
         }
     }
 
@@ -991,8 +1273,9 @@ public static class SecretRedaction
         }
     }
 
-    // Unbroken runs of the characters a token is written in (base64, base64url, JWT), long enough to be one.
-    private static readonly Regex Runs = new(@"[A-Za-z0-9+/=_~.\-]{32,}", RegexOptions.None, Limit);
+    // Unbroken runs of the characters a token is written in (base64, base64url, JWT), long enough to be one. Compiled,
+    // as CredentialShapes' key=value pattern is: interpreted, a megabyte of ordinary text took half its time limit.
+    private static readonly Regex Runs = new(@"[A-Za-z0-9+/=_~.\-]{32,}", RegexOptions.Compiled, Limit);
 
     // A secret-named field written as JSON inside text: "access_token": "...".
     private static readonly Regex QuotedPairs = new(@"""([^""\\]{1,64})""(\s*:\s*)""(?:[^""\\]|\\.)*""", RegexOptions.None, Limit);
@@ -1064,15 +1347,29 @@ public static class SecretRedaction
     /// credential (X-Auth-Token, PRIVATE-TOKEN, X-Vault-Token, X-CSRF-Token, X-Session-Id), and any key that is not
     /// one of the ordinary kinds (X-API-Key, Ocp-Apim-Subscription-Key; not Idempotency-Key or X-Cache-Key). Judged by
     /// whole words, so an ordinary header that merely contains one of those letters runs (X-Author, Idempotency-Key).
+    /// Words are split at separators and at camelCase boundaries (AuthHeader is "auth" and "header"; APIKey is "api" and
+    /// "key"), and a word's trailing digits are not part of its ending (X-ApiKey1, X-Token2); a whole word is matched as
+    /// written, digits included (Auth0-Client is not "auth").
     /// </summary>
     public static bool CredentialRequestHeaderName(string headerName)
     {
         var words = new List<string>();
         var sb = new StringBuilder();
-        foreach (var c in ResultScreening.Strip(headerName))
+        var text = ResultScreening.Strip(headerName);
+        for (var k = 0; k < text.Length; k++)
         {
+            var c = text[k];
             if (char.IsAsciiLetterOrDigit(c))
             {
+                // A camelCase boundary: an upper-case letter after a lower-case letter or a digit (authHeader, key1Token),
+                // or the last upper-case letter of a run that a lower-case letter follows (APIKey: "API", "Key").
+                if (sb.Length > 0 && char.IsAsciiLetterUpper(c)
+                    && (char.IsAsciiLetterLower(text[k - 1]) || char.IsAsciiDigit(text[k - 1])
+                        || char.IsAsciiLetterUpper(text[k - 1]) && k + 1 < text.Length && char.IsAsciiLetterLower(text[k + 1])))
+                {
+                    words.Add(sb.ToString());
+                    sb.Clear();
+                }
                 sb.Append(char.ToLowerInvariant(c));
                 continue;
             }
@@ -1085,10 +1382,12 @@ public static class SecretRedaction
         {
             var w = words[i];
             if (CredentialHeaderWholeWords.Contains(w)) return true;
-            if (CredentialHeaderWordEndings.Any(e => w.EndsWith(e, StringComparison.Ordinal))) return true;
-            if (!w.EndsWith("key", StringComparison.Ordinal)) continue;
+            var core = w.TrimEnd('0', '1', '2', '3', '4', '5', '6', '7', '8', '9');
+            if (core.Length == 0) continue;
+            if (CredentialHeaderWordEndings.Any(e => core.EndsWith(e, StringComparison.Ordinal))) return true;
+            if (!core.EndsWith("key", StringComparison.Ordinal)) continue;
             // What the key is keyed by: the rest of this word (IdempotencyKey), or the word before it (Idempotency-Key).
-            var qualifier = w.Length > 3 ? w[..^3] : i > 0 ? words[i - 1] : string.Empty;
+            var qualifier = core.Length > 3 ? core[..^3] : i > 0 ? words[i - 1] : string.Empty;
             if (!OrdinaryKeyQualifiers.Any(q => qualifier.EndsWith(q, StringComparison.Ordinal))) return true;
         }
         return false;
@@ -1350,8 +1649,10 @@ public static class TruncatedText
                     // The name as the complete-body screening writes it: screened decoded (a name spelled in escapes is
                     // read as what it says), and one that is secret material replaced by a numbered marker, so the
                     // object keeps distinct names. As written when screening finds nothing in it.
+                    // A name written with escapes is written back decoded (re-serialized) even when screening changes
+                    // nothing, as a string is: what masks the request's material after this reads the name as it says.
                     var shown = ResultScreening.SanitizeText(name);
-                    if (shown == name) o.Append(s, i, end - i);
+                    if (shown == name && s.IndexOf('\\', i, end - i) < 0) o.Append(s, i, end - i);
                     else if (Serialized(shown.Contains(ResultScreening.Redacted, StringComparison.Ordinal) ? $"{ResultScreening.Redacted}#{++hidden}" : shown) is { } written) o.Append(written);
                     else return null;
                     (i, expect) = (end, Expect.Colon);
@@ -1435,16 +1736,17 @@ public static class TruncatedText
         }
     }
 
-    // A closed string with escapes: as written, unless screening its decoded text (exactly as the complete-body screening
-    // screens a string: stripped, then redacted) changes it, which is then written instead. Without escapes the text as
-    // written is what the screening that follows reads.
+    // A closed string with escapes: its decoded text screened (exactly as the complete-body screening screens a string:
+    // stripped, then redacted) and written back with the relaxed encoder, whether or not the screening changed it. So
+    // an escape the writer chose (\u0026, \u002b, \u003c in either case, \/) is never handed on as written: what masks
+    // the request's material after this (RestOperationExecutor.CutBack) reads the string as it says, not as an escaped
+    // spelling it has no form for. Without escapes the text as written is what the screening that follows reads.
     private static string? ScreenedString(string quoted)
     {
         if (quoted.IndexOf('\\') < 0) return quoted;
         var text = Decode(quoted);
         if (text is null) return null;
-        var screened = ResultScreening.SanitizeText(text);
-        return screened == text ? quoted : Serialized(screened);
+        return Serialized(ResultScreening.SanitizeText(text));
     }
 
     // A string as JSON text, or null when it cannot be written safely (then the body is withheld).

@@ -82,9 +82,14 @@ internal static class NocaPhase0
     internal sealed class Protector : ISecretProtector
     {
         public int Decrypts;
+
+        /// <summary>Run before each decryption: lets a test change the store between two steps of one resolution.</summary>
+        public Action? OnDecrypt;
+
         public byte[]? Encrypt(string? plaintext) => plaintext is null ? null : Encoding.UTF8.GetBytes(plaintext);
         public string? Decrypt(byte[]? ciphertext)
         {
+            OnDecrypt?.Invoke();
             Decrypts++;
             return ciphertext is null ? null : Encoding.UTF8.GetString(ciphertext);
         }

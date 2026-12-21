@@ -308,7 +308,8 @@ public partial class NocaPhase0PrReviewFixTests
     // ═══ S2. one depth rule: screening and the records count from the tool call's arguments ═══
 
     // execute_operation's own envelope: the body at depth 1, its "payload" string at 2, the embedded root at 3, the leaf
-    // of `levels` nested objects at 3 + levels. At a leaf on the budget (64: 61 levels) both read it; one past, the
+    // of `levels` nested objects at 3 + levels. At a leaf just inside the budget (63: 60 levels) both read it; at the
+    // budget (64, where ArgumentText.PastDepth says a node is past it), the
     // screening refuses it and the records read the string as an opaque document — ordinary content still shown as
     // written, a secret-named field anywhere in it withheld with the whole string.
     [Theory]
@@ -320,7 +321,7 @@ public partial class NocaPhase0PrReviewFixTests
     [InlineData(70)]
     public void Ordinary_and_secret_bearing_payloads_at_the_combined_depth_boundary(int levels)
     {
-        var withinBudget = levels <= 61;
+        var withinBudget = levels <= 60;
 
         var ordinary = NestedObjects(levels, "\"edge-1\"");
         Assert.Equal(!withinBudget, Refused(BodyWithString("payload", ordinary)));
@@ -342,8 +343,8 @@ public partial class NocaPhase0PrReviewFixTests
             Assert.Equal(ToolTelemetry.RedactedMarker, shown);
     }
 
-    // An auth_config in the body with no material in it: the screening passes it while its leaf is on the budget (60
-    // levels below its x member) and refuses it one past; the records show it as written, then withhold it whole —
+    // An auth_config in the body with no material in it: the screening passes it while its leaf is just inside the
+    // budget (59 levels below its x member, the leaf at 63) and refuses it one deeper; the records show it as written, then withhold it whole —
     // at the same level. With material in it, it is refused at every depth and its value never shown.
     [Theory]
     [InlineData(1)]
@@ -354,7 +355,7 @@ public partial class NocaPhase0PrReviewFixTests
     [InlineData(80)]
     public void Auth_config_in_the_body_at_the_combined_depth_boundary(int levels)
     {
-        var withinBudget = levels <= 60;
+        var withinBudget = levels <= 59;
 
         var plain = "{\"type\":\"header\",\"header\":\"X-K\",\"x\":" + NestedObjects(levels, "1") + "}";
         Assert.Equal(!withinBudget, Refused(BodyWithString("auth_config", plain)));
@@ -378,8 +379,8 @@ public partial class NocaPhase0PrReviewFixTests
     public void Write_only_screening_counts_depth_from_the_arguments_too()
     {
         var writeOnly = new HashSet<string>(StringComparer.Ordinal) { "value" };
-        Assert.False(ArgScreening.WriteOnlyFieldsCarryValue(Empty, Empty, JsonOf(BodyWithString("payload", NestedObjects(61, "1"))), writeOnly));
-        Assert.True(ArgScreening.WriteOnlyFieldsCarryValue(Empty, Empty, JsonOf(BodyWithString("payload", NestedObjects(62, "1"))), writeOnly));
+        Assert.False(ArgScreening.WriteOnlyFieldsCarryValue(Empty, Empty, JsonOf(BodyWithString("payload", NestedObjects(60, "1"))), writeOnly));
+        Assert.True(ArgScreening.WriteOnlyFieldsCarryValue(Empty, Empty, JsonOf(BodyWithString("payload", NestedObjects(61, "1"))), writeOnly));
     }
 
     // ═══ S3. arguments that cannot be read are withheld, never read, on every surface ═══

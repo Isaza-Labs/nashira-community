@@ -69,9 +69,15 @@ public sealed class DeviceConnectHandler : IToolHandler
             return Err("commands must be a non-empty array of strings");
 
         var policy = _policy.Evaluate(commands);
+        // Coded and final (ToolFailure): only an administrator's setting changes the answer, so the call is neither
+        // corrected nor run again.
         if (!policy.Allowed)
-            return Err("blocked by SSH command policy — destructive command(s) not permitted: " +
-                $"{string.Join(", ", policy.Blocked)}. An admin must enable Ssh:AllowDestructiveCommands to run these.");
+            return JsonSerializer.SerializeToElement(new
+            {
+                error = "blocked by SSH command policy — destructive command(s) not permitted: " +
+                    $"{string.Join(", ", policy.Blocked)}. An admin must enable Ssh:AllowDestructiveCommands to run these.",
+                error_code = Worker.Handlers.SshSnippetHandler.PolicyBlockedCode,
+            });
 
         var enable = Bool(args, "enable", false);
         var structured = Bool(args, "structured", true);
@@ -226,6 +232,8 @@ public sealed class DeviceConnectHandler : IToolHandler
             {
                 error = Worker.Handlers.SshSnippetHandler.OutputWithheldMessage,
                 error_kind = Worker.Handlers.SshSnippetHandler.OutputWithheldCode,
+                // Final (ToolFailure): the commands already ran, so running them again would repeat them on the device.
+                error_code = Worker.Handlers.SshSnippetHandler.OutputWithheldCode,
                 device = device.DeviceName,
                 host = device.IpAddress,
             });

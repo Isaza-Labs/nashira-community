@@ -32,6 +32,11 @@ public static class ToolFailure
         Enforcement.ToolCallRefusal.ScreenRefused,
         // A credential whose allowed hosts do not cover the device: only an administrator can change the scope.
         Security.CredentialScope.OutOfScopeCode,
+        // A device command the SSH command policy refuses: only an administrator's setting changes that answer.
+        Worker.Handlers.SshSnippetHandler.PolicyBlockedCode,
+        // A device session whose output was withheld (it still held credential material after masking): the commands
+        // already ran on the device, so a retry would run them again.
+        Worker.Handlers.SshSnippetHandler.OutputWithheldCode,
     };
 
     public static bool IsFinalCode(string? code) => code is not null && FinalCodes.Contains(code);

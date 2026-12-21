@@ -35,10 +35,12 @@ public partial class NocaPhase0PrReviewFixTests
 
     // A document nested past the parser's own bound, alone in one string: before, the parser's exception read it as
     // plain text and it passed unread. Depth is counted from the tool call's arguments (the body at 1, the string at 2,
-    // its root at 3, the leaf at 3 + levels). The levels around the bound: 61 is read through and passes (nothing
-    // secret in it); from 62 the depth counted from the outer document is past the bound; from 65 the parser itself stops.
+    // its root at 3, the leaf at 3 + levels). The levels around the bound: 60 is read through and passes (nothing
+    // secret in it, its leaf at 63); from 61 the leaf is at the budget (64, where ArgumentText.PastDepth says a node is
+    // past it, for the outer arguments as for this) and the string is refused; from 65 the parser itself stops.
     [Theory]
-    [InlineData(61, false)]
+    [InlineData(60, false)]
+    [InlineData(61, true)]
     [InlineData(62, true)]
     [InlineData(63, true)]
     [InlineData(64, true)]
