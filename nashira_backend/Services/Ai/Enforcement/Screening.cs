@@ -23,7 +23,9 @@ public sealed record ArgVerdict(bool Refuse, bool Flagged, string? Label, string
 /// </summary>
 public static class ArgScreening
 {
-    private static readonly TimeSpan Limit = TimeSpan.FromMilliseconds(100);
+    // A bound against pathological input, not a budget for ordinary text: a pattern that runs past it fails closed
+    // (counts as a foreign URL), so a short bound turned a scheduler or GC pause on a busy host into a refusal.
+    private static readonly TimeSpan Limit = TimeSpan.FromMilliseconds(500);
     private static readonly Regex Urls = new(@"(?i)\b(?:https?|wss?|ftp)://[^\s""'<>]+", RegexOptions.None, Limit);
 
     /// <param name="inputSchemaJson">The pinned schema, or null where the manifest pins none (API operations pin method and path).</param>
@@ -119,13 +121,20 @@ public static class ArgScreening
         JsonElement pathParams, JsonElement queryParams, JsonElement body, string? method, string? connectionHost, bool selfCall,
         OperationBody bodyShape = OperationBody.Opaque, IReadOnlySet<string>? writeOnlyFields = null)
     {
-        var pre = CheckOperationArguments(pathParams, queryParams, body, selfCall, bodyShape, writeOnlyFields);
+        // The argument checks and the destination check read the same strings, collected once: the value checks
+        // (credential shapes, stored-secret references) run once, in CheckOperationArguments, and only what depends on
+        // the destination runs here. With no schema, that is all Check adds: a URL off the connection's own host.
+        var strings = new List<string>();
+        var pre = CheckOperationArguments(pathParams, queryParams, body, selfCall, bodyShape, writeOnlyFields, strings);
         if (pre.Refuse) return pre;
 
-        var tier = selfCall || !Worker.Handlers.HttpVerbs.Mutating(method)
-            ? Data.Models.ToolRiskTier.Read
-            : Data.Models.ToolRiskTier.Write;
-        return Check(Canonical(pathParams, queryParams, body), null, tier, connectionHost);
+        var mutating = !(selfCall || !Worker.Handlers.HttpVerbs.Mutating(method));
+        foreach (var s in strings)
+        {
+            if (!ForeignUrl(s, connectionHost)) continue;
+            return mutating ? ArgVerdict.Refused("url", "foreign_host") : ArgVerdict.Flag("url", "foreign_host");
+        }
+        return ArgVerdict.Clean;
     }
 
     /// <summary>
@@ -139,7 +148,13 @@ public static class ArgScreening
     /// </summary>
     public static ArgVerdict CheckOperationArguments(
         JsonElement pathParams, JsonElement queryParams, JsonElement body, bool selfCall,
-        OperationBody bodyShape = OperationBody.Opaque, IReadOnlySet<string>? writeOnlyFields = null)
+        OperationBody bodyShape = OperationBody.Opaque, IReadOnlySet<string>? writeOnlyFields = null) =>
+        CheckOperationArguments(pathParams, queryParams, body, selfCall, bodyShape, writeOnlyFields, new List<string>());
+
+    // `strings` receives every name and string of the parts (OperationStrings), for the destination check that follows.
+    private static ArgVerdict CheckOperationArguments(
+        JsonElement pathParams, JsonElement queryParams, JsonElement body, bool selfCall,
+        OperationBody bodyShape, IReadOnlySet<string>? writeOnlyFields, List<string> strings)
     {
         if (SecretNamedField(pathParams, PartDepth) || SecretNamedField(queryParams, PartDepth)) return ArgVerdict.Refused("credential", "secret_field");
         var workflowDefinition = selfCall && bodyShape == OperationBody.WorkflowDefinition;
@@ -151,8 +166,7 @@ public static class ArgScreening
             return ArgVerdict.Refused("credential", "secret_field");
 
         // The value checks of Check that need no destination: credential shapes and ${secret:…} references.
-        var strings = new List<string>();
-        if (!Collect(Canonical(pathParams, queryParams, body), strings)) return ArgVerdict.Refused("credential", "past_limits");
+        if (!OperationStrings(pathParams, queryParams, body, strings)) return ArgVerdict.Refused("credential", "past_limits");
         foreach (var s in strings)
             if (SensitiveValue(s))
                 return ArgVerdict.Refused("credential", "credential_value");
@@ -163,13 +177,19 @@ public static class ArgScreening
         return ArgVerdict.Clean;
     }
 
-    private static JsonElement Canonical(JsonElement pathParams, JsonElement queryParams, JsonElement body)
+    /// <summary>
+    /// Every name and string the caller supplied in an operation's parts (path parameters, query parameters, body),
+    /// JSON documents in strings read through, as <see cref="Collect"/> reads them. Each part is read at the depth it
+    /// has in the tool call's arguments (<see cref="PartDepth"/>), so the depth budget is the one every other walk
+    /// counts. The part names themselves ("path_params", "query_params", "body") are not the caller's text and are not
+    /// collected (a name the caller wrote inside a part, whatever it is, is). False when a part cannot be read to the
+    /// end; the caller refuses then.
+    /// </summary>
+    internal static bool OperationStrings(JsonElement pathParams, JsonElement queryParams, JsonElement body, List<string> into)
     {
-        var parts = new Dictionary<string, JsonElement>(StringComparer.Ordinal);
-        if (pathParams.ValueKind != JsonValueKind.Undefined) parts["path_params"] = pathParams;
-        if (queryParams.ValueKind != JsonValueKind.Undefined) parts["query_params"] = queryParams;
-        if (body.ValueKind != JsonValueKind.Undefined) parts["body"] = body;
-        return JsonSerializer.SerializeToElement(parts);
+        foreach (var part in new[] { pathParams, queryParams, body })
+            if (part.ValueKind != JsonValueKind.Undefined && !Collect(part, into, PartDepth)) return false;
+        return true;
     }
 
     // A property named as one of the operation's write-only fields, at any depth, holding anything but null. The rule

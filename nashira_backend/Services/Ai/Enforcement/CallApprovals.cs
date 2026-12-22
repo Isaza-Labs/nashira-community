@@ -607,7 +607,10 @@ public static class ArgsPreview
 /// <summary>Strings that look like credentials, wherever they appear. One list for previews and screening.</summary>
 public static class CredentialShapes
 {
-    private static readonly TimeSpan Limit = TimeSpan.FromMilliseconds(100);
+    // A bound against pathological input, not a budget for ordinary text: a pattern that runs past it fails closed
+    // (LooksLikeCredential returns true, Redact withholds the text), so a 100 ms bound turned a scheduler or GC pause on
+    // a busy host into a refused call. Ordinary text runs in a small fraction of this.
+    private static readonly TimeSpan Limit = TimeSpan.FromMilliseconds(500);
 
     // Every shape with no lookaround runs on the non-backtracking engine: linear in the text's length, so an ordinary
     // multi-kilobyte string (a long credential name, a pasted config) is checked in time rather than refused when the
@@ -658,11 +661,14 @@ public static class CredentialShapes
     }
 
     /// <summary>True when the text matches a credential shape, or is too costly to check (fail closed).</summary>
-    public static bool LooksLikeCredential(string s)
+    public static bool LooksLikeCredential(string s) => LooksLikeCredential(s, Patterns);
+
+    // The patterns as a parameter so the fail-closed timeout path can be exercised with one that times out.
+    internal static bool LooksLikeCredential(string s, IEnumerable<System.Text.RegularExpressions.Regex> patterns)
     {
         try
         {
-            return Patterns.Any(p => p.IsMatch(s));
+            return patterns.Any(p => p.IsMatch(s));
         }
         catch (System.Text.RegularExpressions.RegexMatchTimeoutException)
         {
