@@ -235,10 +235,15 @@ public sealed class RestOperationExecutor : IRestOperationExecutor
         {
             var origin = usedSelfBaseUrl ? rawBaseUrl : LiteralOrigin(rawBaseUrl);
             var provisionalSelf = usedSelfBaseUrl || origin is not null && IsSameOrigin(origin, _selfBaseUrl);
+            // The write-only fields are this backend's (WriteOnlyFields describes Nashira's own routes): they apply to a
+            // call that lands here, not to a third-party API whose route happens to look like one of ours. An origin
+            // written out literally is known now; a templated one (a reference in its host) may still turn out to be
+            // this backend, so it is held to them until it is resolved (the stricter reading), and checked again below.
+            var earlyWriteOnly = provisionalSelf || origin is null ? writeOnly : null;
             var early = origin is not null && Uri.TryCreate(origin, UriKind.Absolute, out var originUri)
                 ? ArgScreening.CheckOperation(pathParams, queryParams, body, op.Method, originUri.IdnHost, provisionalSelf,
-                    BodyShape(op), writeOnly)
-                : ArgScreening.CheckOperationArguments(pathParams, queryParams, body, provisionalSelf, BodyShape(op), writeOnly);
+                    BodyShape(op), earlyWriteOnly)
+                : ArgScreening.CheckOperationArguments(pathParams, queryParams, body, provisionalSelf, BodyShape(op), earlyWriteOnly);
             if (early.Refuse) return ScreenRefused(operationId, early);
         }
 
@@ -299,9 +304,10 @@ public sealed class RestOperationExecutor : IRestOperationExecutor
         // self-API; from chat or a workflow step) is screened here, before any credential is read or anything sent.
         if (gated is null)
         {
+            // On the resolved URL: this backend's write-only fields only when the call lands here, as for a gated call.
             var verdict = ArgScreening.CheckOperation(pathParams, queryParams, body, op.Method,
                 Uri.TryCreate(baseUrl, UriKind.Absolute, out var baseUri) ? baseUri.IdnHost : null, isSelfCall,
-                BodyShape(op), writeOnly);
+                BodyShape(op), isSelfCall ? writeOnly : null);
             if (verdict.Refuse) return ScreenRefused(operationId, verdict);
             if (verdict.Flagged)
                 _logger.LogInformation("rest.executor.screen_flagged operation_id={OperationId} check={Check} category={Category}",

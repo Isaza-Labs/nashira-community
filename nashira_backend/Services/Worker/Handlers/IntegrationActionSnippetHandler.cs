@@ -277,6 +277,14 @@ public sealed class IntegrationActionSnippetHandler : ISnippetHandler
                 : null;
             var code = (int)response.StatusCode;
             var ok = code is >= 200 and < 400;
+            // A body that does not decode (an escaped unpaired surrogate) is withheld whole by RedactedBody, never
+            // thrown: the step keeps the HTTP outcome it got. A plain-text body is held to the text cap once every
+            // masking pass is done (HoldTextToCap): masking and the cut-back can lengthen what the cap let through.
+            var isText = false;
+            var shownBody = Ai.RestExecutor.RestOperationExecutor.RedactedBody(truncated
+                ? Ai.RestExecutor.RestOperationExecutor.CutBody(kept)
+                : TryParse(raw, applied, out isText), echoForms);
+            if (isText) shownBody = HoldTextToCap(shownBody, applied);
 
             _logger.LogInformation(
                 "workflow.integration_action integration={Integration} action={Action} status={Status}",
@@ -292,11 +300,7 @@ public sealed class IntegrationActionSnippetHandler : ISnippetHandler
                     method = action.Method,
                     status_code = code,
                     success = ok,
-                    // A body that does not decode (an escaped unpaired surrogate) is withheld whole by RedactedBody,
-                    // never thrown: the step keeps the HTTP outcome it got.
-                    body = Ai.RestExecutor.RestOperationExecutor.RedactedBody(truncated
-                        ? Ai.RestExecutor.RestOperationExecutor.CutBody(kept)
-                        : TryParse(raw, applied), echoForms),
+                    body = shownBody,
                     headers = ResponseHeaders(response, echoForms),
                 }),
                 Error = ok ? string.Empty : $"HTTP {code}",
@@ -442,8 +446,10 @@ public sealed class IntegrationActionSnippetHandler : ISnippetHandler
         return headers;
     }
 
-    private static JsonElement TryParse(string raw, IReadOnlyCollection<string> applied)
+    // isText: the body is not JSON and was returned as { text } (held to the text cap by HoldTextToCap once masked).
+    private static JsonElement TryParse(string raw, IReadOnlyCollection<string> applied, out bool isText)
     {
+        isText = false;
         if (string.IsNullOrWhiteSpace(raw)) return JsonSerializer.SerializeToElement(new { });
         try
         {
@@ -455,17 +461,48 @@ public sealed class IntegrationActionSnippetHandler : ISnippetHandler
             // Not JSON (an HTML error page, a plain-text body). Keep it addressable
             // instead of discarding the only diagnostic the upstream gave. Capped through the shared cut-back, never a
             // raw slice: a cut through a secret leaves nothing of it for the screening that follows to miss.
-            // Text past the cap has every complete occurrence of the request's material masked BEFORE it is capped, so
-            // the cap cannot leave the start of an echoed credential that no longer matches it whole; then, only when
-            // the cap actually cut it, the cut text is cut back (CutBack: what the cut left at the end that starts one
-            // of them is dropped, the safe prefix kept). The text is complete here, so nothing is trimmed from its end
-            // before the cap: a body ending in "B" (the start of "Bearer …") is not a cut and keeps its last character.
-            // (Text within the cap is masked whole with the rest of the body.)
-            var masked = raw.Length > MaxTextChars ? SecretRedactor.Redact(raw, SecretRedactor.EchoForms(applied)) ?? raw : raw;
+            // Every complete occurrence of the request's material is masked BEFORE the text is capped, whatever its
+            // length: the cap then holds for what is shown (a text within the cap that repeats a short value would
+            // otherwise grow past it as each occurrence becomes the longer marker), and it cannot leave the start of an
+            // echoed credential that no longer matches it whole. Only when the cap actually cut it is the cut text cut
+            // back (CutBack: what the cut left at the end that starts one of them is dropped, the safe prefix kept). The
+            // text is complete here, so nothing is trimmed from its end before the cap: a body ending in "B" (the start
+            // of "Bearer …") is not a cut and keeps its last character.
+            isText = true;
+            var masked = SecretRedactor.Redact(raw, SecretRedactor.EchoForms(applied)) ?? raw;
             var (text, cut) = TruncatedText.Capped(masked, MaxTextChars);
             if (cut) text = Ai.RestExecutor.RestOperationExecutor.CutBack(text, applied) ?? string.Empty;
             return JsonSerializer.SerializeToElement(new { text = cut ? text + Ai.RestExecutor.RestOperationExecutor.TruncatedMarker : text });
         }
+    }
+
+    /// <summary>
+    /// The { text } body as shown, held to <see cref="MaxTextChars"/> once every masking pass is done. Masking can
+    /// lengthen it after the cap was applied: each occurrence of a short applied value becomes the longer marker, a value
+    /// that is part of the marker text ("dact") is found again inside the markers by RedactedBody's pass, and the
+    /// cut-back's JSON reading writes a secret-named field's short value as the quoted marker (JSON Lines). A text past
+    /// the cap is cut again from what is shown (its marker set aside), with the same safe cut-back (CutBack: what the cut
+    /// leaves at the end that starts a secret is dropped, and the kept text masked again until a pass changes nothing),
+    /// as many times as that lengthens it again, and marked. One that still does not fit is withheld whole (an empty
+    /// text, marked as cut): never shown past the cap, never unmarked when shortened. Anything else is returned as it is.
+    /// </summary>
+    internal static JsonElement HoldTextToCap(JsonElement body, IReadOnlyCollection<string> applied)
+    {
+        const string marker = Ai.RestExecutor.RestOperationExecutor.TruncatedMarker;
+        if (body.ValueKind != JsonValueKind.Object || !body.TryGetProperty("text", out var shown) || shown.ValueKind != JsonValueKind.String)
+            return body;
+        var text = shown.GetString()!;
+        var marked = text.EndsWith(marker, StringComparison.Ordinal);
+        if (text.Length <= MaxTextChars || marked && text.Length - marker.Length <= MaxTextChars) return body;
+
+        if (marked) text = text[..^marker.Length];
+        for (var round = 0; round < 4 && text.Length > MaxTextChars; round++)
+        {
+            var (capped, cut) = TruncatedText.Capped(text, MaxTextChars);
+            text = cut ? Ai.RestExecutor.RestOperationExecutor.CutBack(capped, applied) ?? string.Empty : capped;
+        }
+        if (text.Length > MaxTextChars) text = string.Empty;
+        return JsonSerializer.SerializeToElement(new { text = text + marker });
     }
 
     private static string? Str(JsonElement e, string k) =>

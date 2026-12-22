@@ -85,11 +85,14 @@ public sealed class SshCommandPolicy : ISshCommandPolicy
     // `show logging | include "x; reload"` as destructive (refused unless destructive commands are allowed).
     // A single "&" (a POSIX shell runs what precedes it in the background and goes on with what follows) is one too,
     // as is the start of a command substitution ("$(" and a backtick): the command inside it runs, whatever the
-    // command around it is, so it is classified as a command of its own. An "&" that is part of a redirection ("2>&1",
-    // "<&0", ">&-", "&>file", "&>>file") is not: it separates nothing, and the redirection is read past as one word in
-    // front of the command (CommandPosition), so "2>&1 format /dev/sda" is format. "|&" (a pipe of both streams) still
-    // splits, so what it pipes into is a command of its own.
-    private static readonly Regex InlineSeparators = new(@";|&&+|(?<![<>])&(?!>)|\|\||\$\(|`", RegexOptions.Compiled | RegexOptions.CultureInvariant);
+    // command around it is, so it is classified as a command of its own. An "&" that ends a redirection operator
+    // ("2>&1", "<&0", ">&-") is not: it separates nothing, and the redirection is read past as one word in front of the
+    // command (CommandPosition), so "2>&1 format /dev/sda" is format. An "&" before ">" ("&>file") does split: bash
+    // reads "&>" as a redirection, but a POSIX sh (dash, BusyBox ash) runs what precedes it in the background and the
+    // rest as a command, so "show version &>/dev/null format /dev/sda" runs format; the part after it starts with the
+    // ">" redirection, which is read past. "|&" (a pipe of both streams) still splits, so what it pipes into is a
+    // command of its own.
+    private static readonly Regex InlineSeparators = new(@";|&&+|(?<![<>])&|\|\||\$\(|`", RegexOptions.Compiled | RegexOptions.CultureInvariant);
 
     // Prefixes that run the command after them: Cisco's "do" (an exec command from configuration mode: "do delete
     // flash:vlan.dat" deletes), Junos' "run", and "sudo". Read past (repeated, mixed or not) before the command after
@@ -112,6 +115,10 @@ public sealed class SshCommandPolicy : ISshCommandPolicy
         // the device runs is then not the text that was classified ("show version^Udelete /force flash:vlan.dat" runs
         // the delete). C0, DEL and C1 alike: refused as destructive, whatever the rest of the text says.
         if (HasControlCharacter(c)) return Destructive;
+        // "\c`" is ANSI-C for NUL (` & 0x1F), which bash ends a $'...' word at ("re$'\c`'boot" runs reboot); and its
+        // backtick is an inline separator, so the word would be split before it could be read (AnsiC fails closed on
+        // NUL only for a word it reads whole). Refused as destructive wherever it stands: it means nothing else.
+        if (c.Contains("\\c`", StringComparison.Ordinal)) return Destructive;
         // The text as written, and as a POSIX shell reads it (continuation lines joined, then quotes and escapes
         // removed): the most severe reading decides, so a spelling only a shell undoes cannot lower the intent.
         var joined = LineContinuation.Replace(c, string.Empty);
@@ -218,8 +225,9 @@ public sealed class SshCommandPolicy : ISshCommandPolicy
     /// A shell word as the command it names receives it: outside quotes a backslash escapes the next character; '...'
     /// is literal; "..." and $"..." keep their contents with backslash escapes read; $'...' (ANSI-C quoting) reads its
     /// escapes (\n, \t, \', \\, \xHH, \uHHHH, \UHHHHHHHH, octal, \cX). A quote left open runs to the end. Null when a \u
-    /// or \U escape names no Unicode scalar value (past U+10FFFF, or a surrogate): the word cannot be read as the shell
-    /// reads it, and every caller fails closed. Linear; never throws.
+    /// or \U escape names no Unicode scalar value (past U+10FFFF, or a surrogate), or an escape decodes to NUL (which
+    /// bash ends the word at): the word cannot be read as the shell reads it, and every caller fails closed. Linear;
+    /// never throws.
     /// </summary>
     internal static string? Unquote(ReadOnlySpan<char> w)
     {
@@ -282,7 +290,7 @@ public sealed class SshCommandPolicy : ISshCommandPolicy
 
     // The contents of $'...' from `k` (after the opening quote) to its closing quote, escapes read, appended to `sb`;
     // returns the index past the closing quote (the end when it is left open), or -1 when a \u or \U escape names no
-    // Unicode scalar value.
+    // Unicode scalar value or an escape decodes to NUL.
     private static int AnsiC(ReadOnlySpan<char> w, int k, System.Text.StringBuilder sb)
     {
         while (k < w.Length && w[k] != '\'')
@@ -294,6 +302,7 @@ public sealed class SshCommandPolicy : ISshCommandPolicy
             }
             var e = w[k + 1];
             k += 2;
+            var decodedFrom = sb.Length;
             switch (e)
             {
                 case 'n': sb.Append('\n'); break;
@@ -338,6 +347,11 @@ public sealed class SshCommandPolicy : ISshCommandPolicy
                     sb.Append(e);
                     break;
             }
+            // An escape that decodes to NUL (\x00, \0, \000, \u0000, \U00000000, \c@): bash keeps $'...' as a C string,
+            // so it ends the word there ("re$'\x00'boot" runs reboot), which no reading here reproduces. Not read (fail
+            // closed): every caller then treats the command as destructive.
+            for (var d = decodedFrom; d < sb.Length; d++)
+                if (sb[d] == '\0') return -1;
         }
         return Math.Min(k + 1, w.Length);
     }
