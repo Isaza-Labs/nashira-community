@@ -85,8 +85,11 @@ public sealed class SshCommandPolicy : ISshCommandPolicy
     // `show logging | include "x; reload"` as destructive (refused unless destructive commands are allowed).
     // A single "&" (a POSIX shell runs what precedes it in the background and goes on with what follows) is one too,
     // as is the start of a command substitution ("$(" and a backtick): the command inside it runs, whatever the
-    // command around it is, so it is classified as a command of its own.
-    private static readonly Regex InlineSeparators = new(@";|&+|\|\||\$\(|`", RegexOptions.Compiled | RegexOptions.CultureInvariant);
+    // command around it is, so it is classified as a command of its own. An "&" that is part of a redirection ("2>&1",
+    // "<&0", ">&-", "&>file", "&>>file") is not: it separates nothing, and the redirection is read past as one word in
+    // front of the command (CommandPosition), so "2>&1 format /dev/sda" is format. "|&" (a pipe of both streams) still
+    // splits, so what it pipes into is a command of its own.
+    private static readonly Regex InlineSeparators = new(@";|&&+|(?<![<>])&(?!>)|\|\||\$\(|`", RegexOptions.Compiled | RegexOptions.CultureInvariant);
 
     // Prefixes that run the command after them: Cisco's "do" (an exec command from configuration mode: "do delete
     // flash:vlan.dat" deletes), Junos' "run", and "sudo". Read past (repeated, mixed or not) before the command after
@@ -137,7 +140,9 @@ public sealed class SshCommandPolicy : ISshCommandPolicy
     // A segment read with do/run/sudo stripped (as before), and as a POSIX shell and sudo read the words in front of the
     // command (CommandPosition): the more severe reading decides, so the second can only raise the intent.
     private static string ClassifySegment(string segment) =>
-        Worst(ClassifyLine(StripDo(segment)), ClassifyLine(CommandPosition(segment)));
+        CommandPosition(segment) is { } position
+            ? Worst(ClassifyLine(StripDo(segment)), ClassifyLine(position))
+            : Destructive; // a command that could not be read to its end (env -S nested past the bound): fail closed
 
     private static string StripDo(string segment) => DoPrefix.Replace(segment, string.Empty, 1);
 
@@ -149,20 +154,25 @@ public sealed class SshCommandPolicy : ISshCommandPolicy
     // command), to the command that runs. Words are read as a shell reads them, through quotes ("sudo -p \"a b\" …" is one
     // option argument). The command word itself is read without its directory ("/sbin/format" is format). One forward
     // scan, linear in the segment; never throws.
-    private static string CommandPosition(string segment)
+    private static string? CommandPosition(string segment)
     {
+        var s = segment;
         var i = 0;
+        var expansions = 0;
         while (true)
         {
-            i = SkipSpace(segment, i);
-            if (i >= segment.Length) return string.Empty;
-            if (segment[i] is '(' or '{' or '!')
+            i = SkipSpace(s, i);
+            if (i >= s.Length) return string.Empty;
+            if (s[i] is '(' or '{' or '!')
             {
                 i++;
                 continue;
             }
-            var end = WordEnd(segment, i);
-            var word = segment.AsSpan(i, end - i);
+            var end = WordEnd(s, i);
+            // The word as the shell passes it on: quotes removed, escapes read (f'o'rmat, "sudo", $'\x66ormat').
+            // An escape that names no character ($'\UFFFFFFFF', a surrogate): what the shell makes of it cannot be told,
+            // so the command is not read at all (the caller fails closed).
+            if (Unquote(s.AsSpan(i, end - i)) is not { } word) return null;
             if (IsAssignment(word))
             {
                 i = end;
@@ -170,24 +180,166 @@ public sealed class SshCommandPolicy : ISshCommandPolicy
             }
             if (IsRedirection(word, out var needsTarget))
             {
-                i = needsTarget ? WordEnd(segment, SkipSpace(segment, end)) : end;
+                i = needsTarget ? WordEnd(s, SkipSpace(s, end)) : end;
                 continue;
             }
             var name = Basename(word);
             // "command -v x" and "command -V x" look x up (print where it is, or what it is) and run nothing: the
             // segment is that lookup, classified as itself (an unknown command, so a mutation at most), never as x.
             // "command -p x" and a bare "command x" run x, and are read past as before.
-            if (name.Equals("command", StringComparison.OrdinalIgnoreCase) && CommandLooksUp(segment, end))
-                return segment[i..];
+            if (name.Equals("command", StringComparison.OrdinalIgnoreCase) && CommandLooksUp(s, end))
+                return string.Concat(name, s.AsSpan(end));
             if (WrapperOptions(name) is { } options)
             {
-                i = SkipOptions(segment, end, options.Short, options.Long);
+                i = SkipOptions(s, end, options.Short, options.Long,
+                    splitsString: name.Equals("env", StringComparison.OrdinalIgnoreCase), out var payload);
+                if (i < 0) return null; // an option word or payload that cannot be read: fail closed
+                if (payload is not null)
+                {
+                    // env -S / --split-string: its argument, split into words, is the command (followed by the rest of
+                    // the segment). Read again from its start; a payload holding another env -S is read as many times as
+                    // that nests, up to a bound past which the command is not read at all (the caller fails closed).
+                    if (++expansions > MaxSplitStrings) return null;
+                    s = string.Concat(payload, " ", s.AsSpan(i));
+                    i = 0;
+                    continue;
+                }
                 // timeout's duration comes before the command it runs.
-                if (name.Equals("timeout", StringComparison.OrdinalIgnoreCase)) i = WordEnd(segment, SkipSpace(segment, i));
+                if (name.Equals("timeout", StringComparison.OrdinalIgnoreCase)) i = WordEnd(s, SkipSpace(s, i));
                 continue;
             }
-            return name.Length == word.Length ? segment[i..] : string.Concat(name, segment.AsSpan(end));
+            return string.Concat(name, s.AsSpan(end));
         }
+    }
+
+    private const int MaxSplitStrings = 8;
+
+    /// <summary>
+    /// A shell word as the command it names receives it: outside quotes a backslash escapes the next character; '...'
+    /// is literal; "..." and $"..." keep their contents with backslash escapes read; $'...' (ANSI-C quoting) reads its
+    /// escapes (\n, \t, \', \\, \xHH, \uHHHH, \UHHHHHHHH, octal, \cX). A quote left open runs to the end. Null when a \u
+    /// or \U escape names no Unicode scalar value (past U+10FFFF, or a surrogate): the word cannot be read as the shell
+    /// reads it, and every caller fails closed. Linear; never throws.
+    /// </summary>
+    internal static string? Unquote(ReadOnlySpan<char> w)
+    {
+        var sb = new System.Text.StringBuilder(w.Length);
+        var k = 0;
+        while (k < w.Length)
+        {
+            var c = w[k];
+            if (c == '\\')
+            {
+                if (k + 1 < w.Length) sb.Append(w[k + 1]);
+                k += 2;
+                continue;
+            }
+            if (c == '\'')
+            {
+                var close = w[(k + 1)..].IndexOf('\'');
+                if (close < 0)
+                {
+                    sb.Append(w[(k + 1)..]);
+                    break;
+                }
+                sb.Append(w.Slice(k + 1, close));
+                k += close + 2;
+                continue;
+            }
+            if (c == '$' && k + 1 < w.Length && w[k + 1] == '\'')
+            {
+                k = AnsiC(w, k + 2, sb);
+                if (k < 0) return null;
+                continue;
+            }
+            if (c == '$' && k + 1 < w.Length && w[k + 1] == '"')
+            {
+                k++;
+                continue;
+            }
+            if (c == '"')
+            {
+                k++;
+                while (k < w.Length && w[k] != '"')
+                {
+                    if (w[k] == '\\' && k + 1 < w.Length)
+                    {
+                        sb.Append(w[k + 1]);
+                        k += 2;
+                    }
+                    else sb.Append(w[k++]);
+                }
+                k++;
+                continue;
+            }
+            sb.Append(c);
+            k++;
+        }
+        return sb.ToString();
+    }
+
+    private static int HexValue(char c) => c <= '9' ? c - '0' : (c | 0x20) - 'a' + 10;
+
+    // The contents of $'...' from `k` (after the opening quote) to its closing quote, escapes read, appended to `sb`;
+    // returns the index past the closing quote (the end when it is left open), or -1 when a \u or \U escape names no
+    // Unicode scalar value.
+    private static int AnsiC(ReadOnlySpan<char> w, int k, System.Text.StringBuilder sb)
+    {
+        while (k < w.Length && w[k] != '\'')
+        {
+            if (w[k] != '\\' || k + 1 >= w.Length)
+            {
+                sb.Append(w[k++]);
+                continue;
+            }
+            var e = w[k + 1];
+            k += 2;
+            switch (e)
+            {
+                case 'n': sb.Append('\n'); break;
+                case 't': sb.Append('\t'); break;
+                case 'r': sb.Append('\r'); break;
+                case 'a': sb.Append('\a'); break;
+                case 'b': sb.Append('\b'); break;
+                case 'f': sb.Append('\f'); break;
+                case 'v': sb.Append('\v'); break;
+                case 'e' or 'E': sb.Append((char)0x1B); break;
+                case 'c':
+                    if (k < w.Length) sb.Append((char)(w[k++] & 0x1F));
+                    break;
+                case 'x' or 'u' or 'U':
+                {
+                    var max = e == 'x' ? 2 : e == 'u' ? 4 : 8;
+                    // At most 8 hex digits: a long holds any of them without overflow.
+                    long value = 0;
+                    var digits = 0;
+                    while (digits < max && k < w.Length && char.IsAsciiHexDigit(w[k]))
+                    {
+                        value = value * 16 + HexValue(w[k]);
+                        k++;
+                        digits++;
+                    }
+                    if (digits == 0) sb.Append('\\').Append(e);
+                    else if (e == 'x') sb.Append((char)value);
+                    // Only a Unicode scalar value is a character; anything else is not read as one (fail closed).
+                    else if (value is >= 0 and <= 0x10FFFF and (< 0xD800 or > 0xDFFF)) sb.Append(char.ConvertFromUtf32((int)value));
+                    else return -1;
+                    break;
+                }
+                case >= '0' and <= '7':
+                {
+                    var value = e - '0';
+                    for (var d = 1; d < 3 && k < w.Length && w[k] is >= '0' and <= '7'; d++) value = value * 8 + (w[k++] - '0');
+                    sb.Append((char)(value & 0xFF));
+                    break;
+                }
+                default:
+                    // \\ \' \" \? and any other: the character itself.
+                    sb.Append(e);
+                    break;
+            }
+        }
+        return Math.Min(k + 1, w.Length);
     }
 
     // Whether the options of "command" from `i` (up to the first word that is not one, or "--") include -v or -V.
@@ -196,11 +348,13 @@ public sealed class SshCommandPolicy : ISshCommandPolicy
         while (true)
         {
             i = SkipSpace(s, i);
-            if (i >= s.Length || s[i] != '-') return false;
+            if (i >= s.Length) return false;
             var end = WordEnd(s, i);
-            var word = s.AsSpan(i, end - i);
-            if (word.SequenceEqual("--")) return false;
-            if (!word.StartsWith("--") && (word.IndexOf('v') > 0 || word.IndexOf('V') > 0)) return true;
+            // Read unquoted, as SkipOptions reads option words: '-v' and "-V" are the options -v and -V. A word that
+            // cannot be read is not taken for a lookup (the command is then read as one that runs its argument).
+            if (Unquote(s.AsSpan(i, end - i)) is not { } word || !word.StartsWith('-')) return false;
+            if (word == "--") return false;
+            if (!word.StartsWith("--", StringComparison.Ordinal) && (word.IndexOf('v') > 0 || word.IndexOf('V') > 0)) return true;
             i = end;
         }
     }
@@ -271,26 +425,55 @@ public sealed class SshCommandPolicy : ISshCommandPolicy
     private static readonly HashSet<string> EnvLongArgumentOptions = new(StringComparer.Ordinal) { "--unset", "--chdir" };
 
     // The index past the options (and the arguments they take) from `i`: at the first word that is not an option, or
-    // past "--".
-    private static int SkipOptions(string s, int i, string argumentOptions, HashSet<string> longArgumentOptions)
+    // past "--"; -1 when an option word or a payload cannot be read (Unquote). Option words are read unquoted ("-u", '-u'). For env (splitsString), -S and --split-string take the
+    // command as their argument, attached (-S'format …', --split-string=format) or as the next word: that argument is
+    // returned as `payload`, unquoted, and the index is past it.
+    private static int SkipOptions(string s, int i, string argumentOptions, HashSet<string> longArgumentOptions,
+        bool splitsString, out string? payload)
     {
+        payload = null;
         while (true)
         {
             i = SkipSpace(s, i);
-            if (i >= s.Length || s[i] != '-') return i;
+            if (i >= s.Length) return i;
             var end = WordEnd(s, i);
-            var word = s.AsSpan(i, end - i);
+            if (Unquote(s.AsSpan(i, end - i)) is not { } word) return -1;
+            if (!word.StartsWith('-')) return i;
             i = end;
-            if (word.SequenceEqual("--")) return i;
-            if (word.StartsWith("--"))
+            if (word == "--") return i;
+            if (word.StartsWith("--", StringComparison.Ordinal))
             {
-                if (word.IndexOf('=') < 0 && longArgumentOptions.Contains(word.ToString())) i = WordEnd(s, SkipSpace(s, i));
+                if (splitsString && (word == "--split-string" || word.StartsWith("--split-string=", StringComparison.Ordinal)))
+                {
+                    if (word.Length > "--split-string".Length)
+                    {
+                        payload = word["--split-string=".Length..];
+                        return i;
+                    }
+                    var at = SkipSpace(s, i);
+                    var argEnd = WordEnd(s, at);
+                    payload = Unquote(s.AsSpan(at, argEnd - at));
+                    return payload is null ? -1 : argEnd;
+                }
+                if (word.IndexOf('=') < 0 && longArgumentOptions.Contains(word)) i = WordEnd(s, SkipSpace(s, i));
                 continue;
             }
             // A cluster of short options: the first that takes an argument takes the rest of the cluster, or the next
             // word when it ends the cluster.
             for (var j = 1; j < word.Length; j++)
             {
+                if (splitsString && word[j] == 'S')
+                {
+                    if (j < word.Length - 1)
+                    {
+                        payload = word[(j + 1)..];
+                        return i;
+                    }
+                    var at = SkipSpace(s, i);
+                    var argEnd = WordEnd(s, at);
+                    payload = Unquote(s.AsSpan(at, argEnd - at));
+                    return payload is null ? -1 : argEnd;
+                }
                 if (argumentOptions.IndexOf(word[j]) < 0) continue;
                 if (j == word.Length - 1) i = WordEnd(s, SkipSpace(s, i));
                 break;
@@ -312,6 +495,14 @@ public sealed class SshCommandPolicy : ISshCommandPolicy
         {
             switch (s[i])
             {
+                case '$' when i + 1 < s.Length && s[i + 1] == '\'':
+                {
+                    // ANSI-C quoting: a backslash escapes the next character, \' included.
+                    var k = i + 2;
+                    while (k < s.Length && s[k] != '\'') k += s[k] == '\\' ? 2 : 1;
+                    i = Math.Min(k + 1, s.Length);
+                    continue;
+                }
                 case '\\':
                     i = Math.Min(i + 2, s.Length);
                     continue;
@@ -335,6 +526,8 @@ public sealed class SshCommandPolicy : ISshCommandPolicy
         }
         return i;
     }
+
+    private static string TrimTrailingWhitespace(string command) => command.TrimEnd();
 
     private static string Worst(string a, string b) =>
         a == Destructive || b == Destructive ? Destructive : a == Mutation || b == Mutation ? Mutation : Read;
@@ -368,9 +561,12 @@ public sealed class SshCommandPolicy : ISshCommandPolicy
             var end = i;
             while (end < commands.Count && EndsInContinuation(commands[end])) end++;
             if (end == i) continue;
+            // Joined as they are sent: each with its trailing whitespace (line breaks included) stripped, then a line
+            // break. So "re" + backslash + line break, then "boot", reaches the shell as "re" + backslash, a line break
+            // and "boot": reboot.
             var intent = end < commands.Count
-                ? Classify(string.Join("\n", commands.Skip(i).Take(end - i + 1)))
-                : Worst(Classify(string.Join("\n", commands.Skip(i))), Mutation);
+                ? Classify(string.Join("\n", commands.Skip(i).Take(end - i + 1).Select(TrimTrailingWhitespace)))
+                : Worst(Classify(string.Join("\n", commands.Skip(i).Select(TrimTrailingWhitespace))), Mutation);
             for (var k = i; k <= Math.Min(end, commands.Count - 1); k++) classified[k] = Worst(classified[k], intent);
             i = end;
         }
@@ -381,13 +577,14 @@ public sealed class SshCommandPolicy : ISshCommandPolicy
         return new CommandPolicyDecision(blocked.Count == 0, intents, blocked);
     }
 
-    // Spaces and tabs after the backslashes are read past: a client that strips trailing whitespace from each command it
-    // sends turns "rel\ " into "rel\", which the shell then joins with the next command.
+    // Whitespace after the backslashes (spaces, tabs and line breaks alike) is read past: a client that strips trailing
+    // whitespace from each command it sends turns "rel" + backslash + space, or "re" + backslash + CR LF, into a line
+    // ending in the backslash, which the shell then joins with the next command.
     private static bool EndsInContinuation(string? command)
     {
         if (string.IsNullOrEmpty(command)) return false;
         var k = command.Length - 1;
-        while (k >= 0 && command[k] is ' ' or '\t') k--;
+        while (k >= 0 && char.IsWhiteSpace(command[k])) k--;
         var run = 0;
         for (; k >= 0 && command[k] == '\\'; k--) run++;
         return run % 2 == 1;

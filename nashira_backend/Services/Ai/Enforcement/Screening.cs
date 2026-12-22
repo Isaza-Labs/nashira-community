@@ -1563,12 +1563,86 @@ public static class SecretRedaction
 public static class TruncatedText
 {
     private const int Open = -1, Invalid = -2;
-    private static readonly TimeSpan Limit = TimeSpan.FromMilliseconds(200);
 
     // A secret-named field's quoted value left open at the end ("access_token": "abc...), and the same written inside a
     // JSON string (\"access_token\": \"abc...).
-    private static readonly Regex OpenValue = new(@"""(?<key>[^""\\]{1,64})""\s*:\s*(?<value>""(?:[^""\\]|\\.)*\\?)\z", RegexOptions.None, Limit);
-    private static readonly Regex OpenEscapedValue = new(@"\\""(?<key>[^""\\]{1,64})\\""\s*:\s*(?<value>\\""(?:(?!\\"").)*)\z", RegexOptions.Singleline, Limit);
+    // Found by OpenValueMatch and OpenEscapedValueMatch: linear scans, each the exact leftmost match of the pattern it
+    // replaced (the patterns below), with nothing to time out. The patterns, uncompiled with a 200 ms timeout, rescanned
+    // the text from every quote and timed out on a 64 KB JSON body under load, so an ordinary body was withheld whole.
+    //   "(?<key>[^"\\]{1,64})"\s*:\s*(?<value>"(?:[^"\\]|\\.)*\\?)\z
+    //   \\"(?<key>[^"\\]{1,64})\\"\s*:\s*(?<value>\\"(?:(?!\\").)*)\z      (Singleline)
+
+    /// <summary>
+    /// The secret-named-field candidate a cut left open at the end of <paramref name="s"/>: <c>"key": "value…</c> with the
+    /// value's string never closed (its quotes after the opening one all escaped, no backslash pairing a line feed; a
+    /// lone backslash may end it). Null when there is none. The value's opening quote can only be the last quote not
+    /// escaped by an odd run of backslashes (one closer to the end would end the value; one escaped cannot follow
+    /// <c>:</c>), so one backward walk finds it and one forward walk checks the rest.
+    /// </summary>
+    internal static (string Key, int Value)? OpenValueMatch(string s)
+    {
+        var q = -1;
+        for (var p = s.Length - 1; p >= 0; p--)
+        {
+            if (s[p] != '"') continue;
+            var run = 0;
+            while (p - 1 - run >= 0 && s[p - 1 - run] == '\\') run++;
+            if (run % 2 == 0)
+            {
+                q = p;
+                break;
+            }
+            p -= run; // the run before this escaped quote is not a quote: skip it
+        }
+        if (q < 0) return null;
+        // After the opening quote, a backslash pairs with the next character: a pair whose second character is a line
+        // feed is no pair (the pattern's "." stops at one), so the value does not run to the end.
+        for (var k = q + 1; k < s.Length; k++)
+        {
+            if (s[k] != '\\') continue;
+            if (k + 1 < s.Length && s[k + 1] == '\n') return null;
+            k++;
+        }
+        return KeyBefore(s, q, escaped: false) is { } key ? (key, q) : null;
+    }
+
+    /// <summary>
+    /// The same for a field written inside a JSON string (<c>\"key\": \"value…</c>): the value's <c>\"</c> is the last
+    /// one in the text (its value may hold no other), and the key is checked as for <see cref="OpenValueMatch"/>.
+    /// </summary>
+    internal static (string Key, int Value)? OpenEscapedValueMatch(string s)
+    {
+        var q = s.LastIndexOf("\\\"", StringComparison.Ordinal);
+        if (q < 0) return null;
+        return KeyBefore(s, q, escaped: true) is { } key ? (key, q) : null;
+    }
+
+    // The key of a "key" : (or, escaped, \"key\" :) that ends just before index `value`, whitespace on either side of
+    // the colon: 1 to 64 characters, none a quote or a backslash. Null when the text before `value` is not that.
+    private static string? KeyBefore(string s, int value, bool escaped)
+    {
+        var k = value - 1;
+        while (k >= 0 && char.IsWhiteSpace(s[k])) k--;
+        if (k < 0 || s[k] != ':') return null;
+        k--;
+        while (k >= 0 && char.IsWhiteSpace(s[k])) k--;
+        // The key's closing quote (and, escaped, its backslash).
+        if (k < 0 || s[k] != '"') return null;
+        if (escaped)
+        {
+            if (k < 1 || s[k - 1] != '\\') return null;
+            k--;
+        }
+        var end = k; // exclusive
+        var j = k - 1;
+        while (j >= 0 && s[j] != '"' && s[j] != '\\' && end - 1 - j < 64) j--;
+        // The opening quote right before the key's first character (and, escaped, its backslash).
+        if (j < 0 || s[j] != '"') return null;
+        var length = end - 1 - j;
+        if (length < 1 || length > 64) return null;
+        if (escaped && (j < 1 || s[j - 1] != '\\')) return null;
+        return s.Substring(j + 1, length);
+    }
 
     /// <summary>
     /// Where a URL whose authority (where a user:password@ sits) the cut left unfinished starts at the end of
@@ -1591,9 +1665,45 @@ public static class TruncatedText
         return start < sep ? start : -1;
     }
 
-    // An escape the cut left unfinished at the end of a JSON string: a lone backslash, \u with fewer than four digits,
-    // or a high surrogate whose low half is gone.
-    private static readonly Regex OpenEscape = new(@"(?<!\\)(?:\\\\)*(?<open>\\u[dD][89abAB][0-9a-fA-F]{2}|\\u[0-9a-fA-F]{0,3}|\\)\z", RegexOptions.None, Limit);
+    /// <summary>
+    /// Where an escape the cut left unfinished at the end of a JSON string starts, or -1: a lone backslash, <c>\u</c> with
+    /// fewer than four hex digits, or a high surrogate (<c>\uD800</c>–<c>\uDBFF</c>) whose low half is gone; an escape is
+    /// one only when the backslashes before it pair up. The leftmost match of
+    /// <c>(?&lt;!\\)(?:\\\\)*(?&lt;open&gt;\\u[dD][89abAB][0-9a-fA-F]{2}|\\u[0-9a-fA-F]{0,3}|\\)\z</c>, found by looking only at
+    /// the last six characters and the backslash run before them: linear, with nothing to time out.
+    /// </summary>
+    internal static int OpenEscapeStart(string s)
+    {
+        var n = s.Length;
+        if (n == 0) return -1;
+        if (s[n - 1] == '\\') return OddBackslashRunEndingAt(s, n - 1) ? n - 1 : -1;
+        // The last "\u" in the last six characters: what follows it must all be hex (a "u" is not), so an earlier one
+        // cannot be the escape either.
+        for (var o = n - 2; o >= 0 && o >= n - 6; o--)
+        {
+            if (s[o] != '\\' || s[o + 1] != 'u') continue;
+            var tail = s.AsSpan(o + 2);
+            var open = tail.Length <= 3 && AllHex(tail)
+                       || tail.Length == 4 && tail[0] is 'd' or 'D' && tail[1] is '8' or '9' or 'a' or 'b' or 'A' or 'B' && AllHex(tail[2..]);
+            return open && OddBackslashRunEndingAt(s, o) ? o : -1;
+        }
+        return -1;
+
+        static bool AllHex(ReadOnlySpan<char> t)
+        {
+            foreach (var c in t)
+                if (!char.IsAsciiHexDigit(c)) return false;
+            return true;
+        }
+    }
+
+    // Whether the run of backslashes that ends at index `last` (inclusive) has odd length.
+    private static bool OddBackslashRunEndingAt(string s, int last)
+    {
+        var run = 0;
+        for (var k = last; k >= 0 && s[k] == '\\'; k--) run++;
+        return run % 2 == 1;
+    }
 
     private static readonly JsonSerializerOptions Plain = new() { Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping };
 
@@ -1666,8 +1776,8 @@ public static class TruncatedText
         var end = s.Length;
         while (end > 0 && TokenChar(s[end - 1])) end--;
         s = s[..end];
-        if (OpenValue.Match(s) is { Success: true } v && SecretRedaction.SensitiveName(v.Groups["key"].Value)) s = s[..v.Groups["value"].Index];
-        if (OpenEscapedValue.Match(s) is { Success: true } e && SecretRedaction.SensitiveName(e.Groups["key"].Value)) s = s[..e.Groups["value"].Index];
+        if (OpenValueMatch(s) is { } v && SecretRedaction.SensitiveName(v.Key)) s = s[..v.Value];
+        if (OpenEscapedValueMatch(s) is { } e && SecretRedaction.SensitiveName(e.Key)) s = s[..e.Value];
         if (OpenAuthorityStart(s) is var u and >= 0) s = s[..u];
         var key = s.LastIndexOf("PRIVATE KEY-----", StringComparison.Ordinal);
         if (key >= 0 && s.IndexOf("-----END", key, StringComparison.Ordinal) < 0)
@@ -1895,7 +2005,7 @@ public static class TruncatedText
     // as text is, screened decoded as a closed string is, written as JSON string content again.
     private static string? OpenString(string content)
     {
-        if (OpenEscape.Match(content) is { Success: true } m) content = content[..m.Groups["open"].Index];
+        if (OpenEscapeStart(content) is var open and >= 0) content = content[..open];
         var text = Decode("\"" + content + "\"");
         if (text is null) return null;
         if (text.Length > 0 && char.IsHighSurrogate(text[^1])) text = text[..^1];

@@ -455,10 +455,14 @@ public sealed class IntegrationActionSnippetHandler : ISnippetHandler
             // Not JSON (an HTML error page, a plain-text body). Keep it addressable
             // instead of discarding the only diagnostic the upstream gave. Capped through the shared cut-back, never a
             // raw slice: a cut through a secret leaves nothing of it for the screening that follows to miss.
-            // Text past the cap has the request's material masked BEFORE it is capped, and the capped text cut back
-            // again, so the cap cannot leave the start of an echoed credential that no longer matches it whole. (Text
-            // within the cap is masked whole with the rest of the body.)
-            var (text, cut) = TruncatedText.Capped(raw.Length > MaxTextChars ? SecretRedactor.RedactCut(raw, applied) : raw, MaxTextChars);
+            // Text past the cap has every complete occurrence of the request's material masked BEFORE it is capped, so
+            // the cap cannot leave the start of an echoed credential that no longer matches it whole; then, only when
+            // the cap actually cut it, the cut text is cut back (CutBack: what the cut left at the end that starts one
+            // of them is dropped, the safe prefix kept). The text is complete here, so nothing is trimmed from its end
+            // before the cap: a body ending in "B" (the start of "Bearer …") is not a cut and keeps its last character.
+            // (Text within the cap is masked whole with the rest of the body.)
+            var masked = raw.Length > MaxTextChars ? SecretRedactor.Redact(raw, SecretRedactor.EchoForms(applied)) ?? raw : raw;
+            var (text, cut) = TruncatedText.Capped(masked, MaxTextChars);
             if (cut) text = Ai.RestExecutor.RestOperationExecutor.CutBack(text, applied) ?? string.Empty;
             return JsonSerializer.SerializeToElement(new { text = cut ? text + Ai.RestExecutor.RestOperationExecutor.TruncatedMarker : text });
         }

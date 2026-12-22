@@ -424,8 +424,12 @@ public partial class NocaPhase0PrReviewFixTests
             Assert.True(policy.Classify(command) == SshCommandPolicy.Read, command);
         Assert.True(policy.Evaluate(ReadControls).Allowed);
         // Mutations stay mutations (allowed), not destructive.
-        foreach (var command in new[] { "configure terminal", "wr", "write memory", "copy running-config startup-config", "show version & show clock 2>&1" })
+        foreach (var command in new[] { "configure terminal", "wr", "write memory", "copy running-config startup-config" })
             Assert.True(policy.Classify(command) == SshCommandPolicy.Mutation, command);
+        // A background job and a redirection around reads: allowed, not destructive. (Its "&" in "2>&1" is part of the
+        // redirection, not a separator, since R6-SF2; it used to leave a stray "1" command that read as a mutation.)
+        Assert.NotEqual(SshCommandPolicy.Destructive, policy.Classify("show version & show clock 2>&1"));
+        Assert.True(policy.Evaluate(["show version & show clock 2>&1"]).Allowed);
     }
 
     [Fact]

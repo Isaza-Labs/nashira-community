@@ -329,7 +329,10 @@ closed. **Read the compatibility notes before upgrading.**
 - **`integration_action` masks what it sent.** The credential, OAuth token and resolved
   `${secret:…}` values a step's request carried are masked out of the response body (whole or
   cut at the read or text cap) and headers, in every form an upstream echoes them in, as the
-  REST executor masks them. A step whose integration's linked credential supplies the material
+  REST executor masks them. A complete text body longer than the text cap has every complete
+  occurrence masked and is then cut and marked as cut; only a cut drops what it left of one at
+  its end, so a body that merely ends like the start of a credential is not shortened unmarked.
+  A step whose integration's linked credential supplies the material
   the request sends (its token, password or client secret, for the method in use and not
   overridden by inline `auth_config` material) now counts as a step that used a stored secret,
   so its output is withheld like any such step's. A failed one reports `output_redacted` in
@@ -373,19 +376,25 @@ closed. **Read the compatibility notes before upgrading.**
   the base URL's path and the base URL's query stays a query (`…/v1?region=west` with
   `/status` sends `/v1/status?region=west`, not `/v1?region=west/status`), the call's query
   parameters are added after it, a fragment is dropped, and a `/` that ends the base URL's
-  query is kept. A `${secret:…}` reference in the base URL's query is sent percent-encoded as
+  query is kept, whether the integration is saved through the API (create and update trim
+  trailing slashes from the base URL's path only) or stored otherwise. A `${secret:…}` reference in the base URL's query is sent percent-encoded as
   that one parameter's value. *Compatibility:* as for REST specs, a reference meant to supply
   several `key=value` pairs at once is now sent as one encoded value.
 - **The SSH command policy reads more spellings.** A command that ends in a line continuation
   (an odd run of trailing backslashes) is joined with the next command in the list, as a
   shell joins the lines they are sent as, `setup_commands` into `commands` included
-  (`rel\` then `oad` is reload), and the run is classified together; a last command ending in
-  one is never a read. IOS abbreviations `wr e`, `er` and `fo`/`for` before a file system
+  (`rel\` then `oad` is reload), and the run is classified together; trailing whitespace after
+  the backslash, line breaks included, does not stop the join (a client strips it before
+  sending). A last command ending in one is never a read. IOS abbreviations `wr e`, `er` and `fo`/`for` before a file system
   (`for flash:`) are destructive. What runs the command after it is read past before
   classifying: `sudo` with its options (`sudo -u root format …`), `env` with its options,
   `nohup`, `exec`, `command`, environment assignments (`LANG=C delete …`), and shell grouping
-  or negation (`(delete …)`, `{ delete …; }`, `! delete …`). Reading past them only ever raises
-  a command's intent. *Compatibility:* a configuration line that starts with `!` (an IOS
+  or negation (`(delete …)`, `{ delete …; }`, `! delete …`), and redirections (`2>&1`, `<&0`,
+  `>&-`, `&>file`: their `&` does not split the command). Each of those words is read as a
+  shell passes it on, quotes removed and escapes read (`f'o'rmat`, `"sudo"`, `$'\x66ormat'`,
+  `sudo -p "a b" …`), and `env -S` / `--split-string` is read as the command it runs.
+  `command -v` and `command -V` look a name up and run nothing. Reading past them only ever
+  raises a command's intent. *Compatibility:* a configuration line that starts with `!` (an IOS
   comment) followed by a destructive verb is now refused as destructive unless destructive
   commands are allowed; a `!` comment line otherwise is unaffected.
 
