@@ -2,6 +2,7 @@ using System.Text.Json;
 using Microsoft.EntityFrameworkCore;
 using nashira_backend.Data.Db;
 using nashira_backend.Data.Models;
+using nashira_backend.Services.Ai.Secrets;
 using nashira_backend.Services.Security;
 using nashira_backend.Services.Ssh;
 using nashira_backend.Services.Identity;
@@ -68,9 +69,15 @@ public sealed class DeviceConnectHandler : IToolHandler
             return Err("commands must be a non-empty array of strings");
 
         var policy = _policy.Evaluate(commands);
+        // Coded and final (ToolFailure): only an administrator's setting changes the answer, so the call is neither
+        // corrected nor run again.
         if (!policy.Allowed)
-            return Err("blocked by SSH command policy — destructive command(s) not permitted: " +
-                $"{string.Join(", ", policy.Blocked)}. An admin must enable Ssh:AllowDestructiveCommands to run these.");
+            return JsonSerializer.SerializeToElement(new
+            {
+                error = "blocked by SSH command policy — destructive command(s) not permitted: " +
+                    $"{string.Join(", ", policy.Blocked)}. An admin must enable Ssh:AllowDestructiveCommands to run these.",
+                error_code = Worker.Handlers.SshSnippetHandler.PolicyBlockedCode,
+            });
 
         var enable = Bool(args, "enable", false);
         var structured = Bool(args, "structured", true);
@@ -90,7 +97,8 @@ public sealed class DeviceConnectHandler : IToolHandler
         {
             _logger.LogWarning("device.environment.refused device={Device} environment={Environment}",
                 device.DeviceName, _execScope.Environment);
-            return Err(refusal);
+            // Coded and final (ToolFailure): only the device's settings change the answer, so it is not corrected.
+            return Coded(refusal, Worker.Handlers.SshSnippetHandler.EnvironmentDeniedCode);
         }
 
         if (device.CredentialId is null)
@@ -110,6 +118,8 @@ public sealed class DeviceConnectHandler : IToolHandler
             {
                 error = CredentialScope.OutOfScopeMessage(credential.Name, device.DeviceName),
                 error_kind = CredentialScope.OutOfScopeCode,
+                // Final (ToolFailure): the dispatcher neither corrects nor re-runs it.
+                error_code = CredentialScope.OutOfScopeCode,
             });
         }
         // SSH understands password/key material only — a token/api_key/oauth2
@@ -141,7 +151,8 @@ public sealed class DeviceConnectHandler : IToolHandler
         catch (Exception ex)
         {
             _logger.LogError(ex, "ssh.credential.decrypt_failed credential={Cred}", credential.Name);
-            return Err("failed to decrypt the device credential");
+            // Coded and final (ToolFailure): a key-ring problem no other arguments fix; nothing connected.
+            return Coded("failed to decrypt the device credential", Worker.Handlers.SshSnippetHandler.DecryptFailedCode);
         }
 
         var request = new SshRunRequest
@@ -162,10 +173,19 @@ public sealed class DeviceConnectHandler : IToolHandler
         };
 
         var outcome = await _runner.RunAsync(request, ct);
+        // The material this session presented, masked out of whatever the device (or the runner's error) sends back:
+        // a device that echoes its login must not hand the decrypted credential to the model (NOCA Phase 0). Values
+        // only: the property names are this tool's result contract (the dispatcher reads `error` to know the call
+        // failed), so a short password that collides with one must not rename it. And untrusted values only: the
+        // status identifiers this backend writes (error_kind, device, …: SshRunOutcome.ControlledFields) are kept, so
+        // a password "auth_failed" cannot rewrite the failure's classification.
+        // Inside a command's `parsed` output the names are the device's too, so there they are masked like values; a
+        // result in which a name still holds the material after that is withheld (SecretRedactor.RedactSshEnvelope).
+        string[] material = [.. new[] { password, privateKey, keyPassphrase }.OfType<string>()];
         if (!outcome.Ok || outcome.Result is null)
         {
             _logger.LogWarning("ssh.exec.failed device={Device} kind={Kind}", device.DeviceName, outcome.ErrorKind);
-            return JsonSerializer.SerializeToElement(new
+            return Masked(JsonSerializer.SerializeToElement(new
             {
                 error = outcome.Error ?? "SSH execution failed",
                 error_kind = outcome.ErrorKind,
@@ -174,7 +194,7 @@ public sealed class DeviceConnectHandler : IToolHandler
                 python_environment = outcome.PythonEnvironment,
                 ssh_env_fallback = outcome.SshEnvFallback,
                 ssh_env_fallback_error = outcome.SshEnvFallbackError,
-            });
+            }));
         }
 
         var result = outcome.Result;
@@ -190,7 +210,7 @@ public sealed class DeviceConnectHandler : IToolHandler
             parsed = structured ? r.Parsed : null,
         });
 
-        return JsonSerializer.SerializeToElement(new
+        return Masked(JsonSerializer.SerializeToElement(new
         {
             device = device.DeviceName,
             host = device.IpAddress,
@@ -203,7 +223,23 @@ public sealed class DeviceConnectHandler : IToolHandler
             python_environment = outcome.PythonEnvironment,
             ssh_env_fallback = outcome.SshEnvFallback,
             ssh_env_fallback_error = outcome.SshEnvFallbackError,
-        });
+        }));
+
+        JsonElement Masked(JsonElement envelope)
+        {
+            if (material.Length == 0) return envelope;
+            if (SecretRedactor.RedactSshEnvelope(envelope, material, SshRunOutcome.ControlledFields) is { } masked) return masked;
+            _logger.LogWarning("ssh.exec.output_withheld device={Device}", device.DeviceName);
+            return JsonSerializer.SerializeToElement(new
+            {
+                error = Worker.Handlers.SshSnippetHandler.OutputWithheldMessage,
+                error_kind = Worker.Handlers.SshSnippetHandler.OutputWithheldCode,
+                // Final (ToolFailure): the commands already ran, so running them again would repeat them on the device.
+                error_code = Worker.Handlers.SshSnippetHandler.OutputWithheldCode,
+                device = device.DeviceName,
+                host = device.IpAddress,
+            });
+        }
     }
 
     // Trust-on-first-use: pin the SSH host key the first time we see it so later
@@ -241,4 +277,7 @@ public sealed class DeviceConnectHandler : IToolHandler
             ? v.GetBoolean() : def;
 
     private static JsonElement Err(string message) => JsonSerializer.SerializeToElement(new { error = message });
+
+    private static JsonElement Coded(string message, string code) =>
+        JsonSerializer.SerializeToElement(new { error = message, error_code = code });
 }

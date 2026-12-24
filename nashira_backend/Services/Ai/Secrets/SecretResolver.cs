@@ -26,8 +26,11 @@ public sealed partial class SecretResolver : ISecretResolver
     // ${secret:<source>:<id|name>:<field>}
     // Square-bracket syntax is not supported: it keeps the grammar to one shape, and
     // every reference the platform stores is written by this codebase.
+    // Case-insensitive here, in every fast-path check below ("${secret:" with OrdinalIgnoreCase) and in the validation
+    // that admits a reference where a secret may stand (ArgScreening.ReferencesOnly): a "${SECRET:…}" the validation
+    // accepts is the marker resolved here, never one sent on unresolved.
     [GeneratedRegex(@"\$\{secret:(?<source>[a-z_]+):(?<idOrName>[^:}]+):(?<field>[^}]+)\}",
-        RegexOptions.IgnoreCase)]
+        RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
     private static partial Regex TokenRegex();
 
     /// <summary>
@@ -43,7 +46,7 @@ public sealed partial class SecretResolver : ISecretResolver
     /// </summary>
     public static IReadOnlyList<SecretReference> References(string? text)
     {
-        if (string.IsNullOrEmpty(text) || !text.Contains("${secret:", StringComparison.Ordinal))
+        if (string.IsNullOrEmpty(text) || !text.Contains("${secret:", StringComparison.OrdinalIgnoreCase))
             return [];
         var found = new List<SecretReference>();
         foreach (Match m in TokenRegex().Matches(text))
@@ -69,6 +72,13 @@ public sealed partial class SecretResolver : ISecretResolver
     public const string SessionJwtRef = "${secret:session:current:jwt}";
 
     public const string AccessDeniedCode = "secret_access_denied";
+
+    // The trace marker and fixed message of a session token refused to a run acting for others (see ResolveSession).
+    // The code the caller sees stays AccessDeniedCode: a final authorization refusal every surface already handles.
+    internal const string ActingForOthersSessionCode = "session_acting_for_others";
+
+    public const string ActingForOthersSessionMessage =
+        "This run executes content another user wrote, so it cannot call this backend's API with the session token";
 
     private readonly AppDbContext _db;
     private readonly ISecretProtector _crypto;
@@ -216,7 +226,7 @@ public sealed partial class SecretResolver : ISecretResolver
 
     public async Task<string> SubstituteAsync(string template, bool allowSessionRefs, CancellationToken ct)
     {
-        if (string.IsNullOrEmpty(template) || !template.Contains("${secret:", StringComparison.Ordinal))
+        if (string.IsNullOrEmpty(template) || !template.Contains("${secret:", StringComparison.OrdinalIgnoreCase))
             return template;
 
         // Regex.Replace cannot await, so matches are extracted, resolved in sequence and
@@ -241,6 +251,72 @@ public sealed partial class SecretResolver : ISecretResolver
         }
         sb.Append(template, cursor, template.Length - cursor);
         return sb.ToString();
+    }
+
+    /// <summary>
+    /// <paramref name="template"/> with each <c>${secret:…}</c> marker substituted through <paramref name="resolver"/>,
+    /// every marker resolved exactly once (one lookup, one decryption, one access record), and the value each marker
+    /// resolved to added to <paramref name="resolved"/>. What is recorded is what went into the returned text, from the
+    /// same resolution: a caller that masks a response with it never depends on a second lookup that could answer
+    /// differently (a rotation in between). The template's literal text (configuration, not a secret) is not
+    /// recorded, and neither is a marker left unresolved (left literal).
+    /// </summary>
+    public static Task<string> SubstituteRecordingAsync(
+        ISecretResolver resolver, string template, bool allowSessionRefs, ICollection<string> resolved, CancellationToken ct) =>
+        SubstituteRecordingCoreAsync(resolver, template, allowSessionRefs, resolved, escapeInQuery: false, ct);
+
+    /// <summary>
+    /// <see cref="SubstituteRecordingAsync"/> for a URL template: a marker written after the template's first <c>?</c>
+    /// (in its query) has its value percent-encoded as a URI component, so a value with characters the query reserves
+    /// (<c>+</c>, <c>&amp;</c>, <c>=</c>, <c>%</c>, a space) arrives as the one value it is instead of being read as
+    /// other parameters or decoded into something else. A marker before the <c>?</c> (host, path) is substituted as
+    /// written. What is recorded is the value itself; its percent-encoded form is one of the forms masked
+    /// (<see cref="SecretRedactor.EncodedForms"/>).
+    /// </summary>
+    public static Task<string> SubstituteUrlRecordingAsync(
+        ISecretResolver resolver, string template, bool allowSessionRefs, ICollection<string> resolved, CancellationToken ct) =>
+        SubstituteRecordingCoreAsync(resolver, template, allowSessionRefs, resolved, escapeInQuery: true, ct);
+
+    private static async Task<string> SubstituteRecordingCoreAsync(
+        ISecretResolver resolver, string template, bool allowSessionRefs, ICollection<string> resolved, bool escapeInQuery,
+        CancellationToken ct)
+    {
+        if (string.IsNullOrEmpty(template) || !template.Contains("${secret:", StringComparison.OrdinalIgnoreCase))
+            return template;
+        var matches = TokenRegex().Matches(template);
+        if (matches.Count == 0) return template;
+        // The query starts at the template's first '?' outside a marker (a marker is resolved to a value, never read
+        // for structure).
+        var queryStart = escapeInQuery ? FirstOutside(template, '?', matches) : -1;
+
+        var sb = new StringBuilder(template.Length);
+        var cursor = 0;
+        foreach (Match m in matches)
+        {
+            sb.Append(template, cursor, m.Index - cursor);
+            // The marker alone: the resolver substitutes it as it would inside the template (unresolved: left as is).
+            var value = await resolver.SubstituteAsync(m.Value, allowSessionRefs, ct);
+            var substituted = !string.IsNullOrEmpty(value) && !string.Equals(value, m.Value, StringComparison.Ordinal);
+            if (substituted)
+                resolved.Add(value);
+            // A marker left unresolved stays literal (and is refused downstream as unresolved); only a value is encoded.
+            sb.Append(substituted && queryStart >= 0 && m.Index > queryStart ? Uri.EscapeDataString(value) : value);
+            cursor = m.Index + m.Length;
+        }
+        sb.Append(template, cursor, template.Length - cursor);
+        return sb.ToString();
+
+        static int FirstOutside(string text, char c, MatchCollection markers)
+        {
+            for (var i = text.IndexOf(c); i >= 0; i = text.IndexOf(c, i + 1))
+            {
+                var inside = false;
+                foreach (Match marker in markers)
+                    if (i >= marker.Index && i < marker.Index + marker.Length) { inside = true; break; }
+                if (!inside) return i;
+            }
+            return -1;
+        }
     }
 
     // ─── per-source lookups ─────────────────────────────────────────────
@@ -357,7 +433,7 @@ public sealed partial class SecretResolver : ISecretResolver
             JsonValueKind.Number or JsonValueKind.True or JsonValueKind.False => node.GetRawText(),
             _ => null,
         };
-        if (raw is null || !raw.Contains("${secret:", StringComparison.Ordinal)) return raw;
+        if (raw is null || !raw.Contains("${secret:", StringComparison.OrdinalIgnoreCase)) return raw;
 
         // Session markers are never reachable through a stored config: the request that
         // is being authenticated is not necessarily the one whose bearer would be lent.
@@ -382,10 +458,26 @@ public sealed partial class SecretResolver : ISecretResolver
     //     roles are the ones the caller actually holds, so the minted token is capped
     //     the same way. Nothing bound means genuinely anonymous, and we resolve to null
     //     rather than inventing an identity.
+    //
+    // A caller acting for others (a run that reached content another user wrote, ICurrentUser.ActsForOthers) is
+    // refused, whichever path would have served it: the token would name the user whose trigger fired the run, and
+    // every route that stamps or compares that user's id (a trigger, workflow or snippet saved as them and later run
+    // with their full role; their conversations, approvals and owner-only connections) would treat the content's
+    // author as that user. The refusal is a coded denial (secret_access_denied, fixed text), never the literal marker
+    // sent on, so the step or tool call stops instead of reaching the API anonymously.
     private string? ResolveSession(string idOrName, string field)
     {
         if (!string.Equals(idOrName, SessionIdOrName, StringComparison.OrdinalIgnoreCase)) return null;
         if (!string.Equals(field, SessionField, StringComparison.OrdinalIgnoreCase)) return null;
+
+        if (_user.ActsForOthers)
+        {
+            _trace.Event(TraceEvent.CategorySystem, "secret.access",
+                new { secret_source = SessionSource, id_or_name = SessionIdOrName, field = SessionField },
+                error: ActingForOthersSessionCode);
+            _logger.LogWarning("secret.resolve.session_refused reason=acting_for_others");
+            throw new ForbiddenException(ActingForOthersSessionMessage, AccessDeniedCode);
+        }
 
         var header = _http.HttpContext?.Request.Headers.Authorization.ToString();
         if (!string.IsNullOrWhiteSpace(header))
@@ -405,6 +497,7 @@ public sealed partial class SecretResolver : ISecretResolver
         catch (InvalidOperationException) { return null; }
         if (userId == Guid.Empty) return null;
 
-        return _jwt.CreateAccessToken(userId, _user.Username ?? string.Empty, _user.Roles, out _);
+        // Never acting for others here (refused above); the claim stays in JwtTokenService for defense in depth.
+        return _jwt.CreateAccessToken(userId, _user.Username ?? string.Empty, _user.Roles, actsForOthers: false, out _);
     }
 }

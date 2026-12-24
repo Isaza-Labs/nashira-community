@@ -4,6 +4,400 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 
+## Unreleased — NOCA Phase 0: authority hardening (Control 1)
+
+Six ways around the platform's secret and device authority checks are closed; each now fails
+closed. **Read the compatibility notes before upgrading.**
+
+- **Credential scopes fail closed.** A credential with no *Allowed hosts* used to be sendable
+  to any address; it is now sendable to **none**. SSH steps, `device_connect` and Ansible
+  steps refuse an unscoped credential with `credential_out_of_scope`. *Compatibility:* give
+  every credential used for device access an allowed-hosts scope (IP, CIDR or exact hostname)
+  in the Vault. Linking an unscoped credential to a device is still accepted (the link is
+  inert until it is scoped), and which credentials Operators may assign is unchanged.
+- **SSH step payload credentials are scope-checked.** `username`/`password`/`private_key`/
+  `key_passphrase`/`enable_secret` references must be `${secret:credential:…}` references
+  whose credential's scope covers the device, checked before anything is decrypted; a
+  username plus material in the payload no longer skips the check. References to sources with
+  no host scope (`secret`, `integration`, `ai_provider`, `session`) are refused
+  (`secret_source_refused`), and a non-Admin is refused before any lookup. *Compatibility:* a
+  workflow that put a `${secret:secret:…}` password into an ssh step must reference a scoped
+  credential instead. `setup_commands` now go through the SSH command policy like `commands`.
+  Material a session presented is masked out of ssh step and `device_connect` output (string
+  values, and the property names of a command's `parsed` output — see below; the result's own
+  property names, such as `error`, are never rewritten, nor are the status identifiers the
+  backend writes itself, such as `error_kind`, `device` and `host`).
+  The one-line failure summaries in the step's error and logs are masked on the complete
+  text before a line is picked and cut to 200 characters, so a value cut at that point, or on
+  a later line, cannot survive in part.
+  Every payload reference is checked before any of them is resolved, its field included: a field
+  the credential has no such slot for, or holds nothing in, fails the step (`secret_unresolved`)
+  before anything is decrypted, and a `username` reference may only name the credential's
+  `username` field (`bad_input` otherwise). A username that came from a reference is masked out
+  of the output like the material (from 4 characters; a literal username stays readable).
+  A command or setup command holding a line break (CR, LF, or another line separator) is
+  several commands to the device, so each line is classified on its own and the most severe
+  decides: `"show version\nreload"` is destructive. Inside a command's structured `parsed`
+  output, whose property names are the device's own, names are masked like values; the
+  result's other names are the backend's and are kept, and a result that still carries the
+  material in a name is withheld (`output_withheld`). A multi-line private key is masked with
+  LF, CRLF or CR line ends, with its lines run together, and line by line (each line of 16
+  characters or more; the `-----BEGIN/END-----` armor is public). In PEM material a shorter
+  body line (the final base64 line usually is one) is masked on its own from 4 characters,
+  and with the line before it and the armor line after it at any length. The SSH runner masks
+  the session's material, and a username that came from a reference, out of the first
+  attempt's error before it logs the SSH-fallback retry.
+  `device_connect` reports an out-of-scope credential with `error_code`
+  `credential_out_of_scope`, which, like a screening refusal (`screen_refused`), the dispatcher
+  treats as final: it is neither corrected nor re-run, and the refused arguments never reach
+  self-correction. So are a command the SSH command policy blocks (`policy_blocked`) and a
+  session whose output was withheld because it still held its credential after masking
+  (`output_withheld`, the commands already ran): `device_connect` now reports both as
+  `error_code`, and so are a device credential that could not be decrypted (`decrypt_failed`)
+  and a device the run's environment may not reach (`environment_denied`), both decided before
+  anything connects. The SSH command policy also reads a command the way a device's line editor or
+  shell does: a control character other than a tab or a line break (`^H`, `^U`, `^Z`, ESC,
+  DEL, a C1 control) makes the whole command destructive; `;`, `&&` and `||` separate commands
+  like a line break does (`show version; delete /force flash:vlan.dat` is destructive); and
+  Cisco's `do` prefix is read past (`do delete flash:vlan.dat` is destructive, `do show …` is
+  still a read), as are `run` and `sudo`. A single `&`, `$(` and a backtick separate commands
+  too (the command inside a substitution is classified on its own); the command is also
+  classified as a POSIX shell reads it, with `\`-newline continuations joined and quotes and
+  backslash escapes removed (`rel\<newline>oad`, `de'le'te`), the most severe reading deciding;
+  and the IOS abbreviations of the destructive verbs count (`wr er`, `del`, `era`, `form`,
+  `relo`) in command position: at the start of a line or of a separated command, after any
+  `do`, `run` or `sudo`. A file name or a pipe filter's pattern that looks like one
+  (`dir flash:relo.txt`, `show logging | include RELO`) leaves a read a read. Read commands
+  (`show …`, `display …`, `dir`) keep their intent.
+  *Compatibility:* the split does not read quotes, on purpose (device CLIs and shells quote
+  differently): a read command with `;`, `&`, `&&`, `||`, `$(` or a backtick inside a quoted
+  search pattern is classified by each part, so `show logging | include "a; b"` counts as a mutation
+  and `show logging | include "x; reload"` is refused as destructive. Write such a search
+  pattern without the separator.
+- **Ansible steps run isolated and verified.** The `ansible-playbook` process gets an explicit
+  environment allowlist (PATH, locale, an isolated HOME/TMPDIR, Ansible temp and config
+  variables) instead of the backend's environment, so connection strings, `ASPNETCORE_*`,
+  `NASHIRA_*` and the Data Protection keyring path never reach a playbook. Host key checking
+  is **on**: every target must have a pinned host-key fingerprint, the key the device presents
+  is matched against it before the play starts (`host_key_unverified` otherwise), and only
+  that key is written to the run's own known_hosts. `host` now names an inventory device by
+  IP (like the ssh step), never a literal address, and payload keys named `ansible_*` are
+  refused. The host key is read with the device's own SSH stack (its Python environment, with
+  the same SSH-fallback retry as the SSH runner), and the step's timeout covers host-key
+  verification and the play together. Two inventory devices sharing one address cannot be
+  targeted by one run, and an address shared by several devices does not pick one
+  (`duplicate_target_address`, before anything starts). The play's exit and the end of its
+  output share the step's deadline, so a process the play left holding its output cannot
+  stretch the step; on a timeout or cancellation the `ansible-playbook` process tree, and any
+  process still holding its output, is killed before its owner-only (0700) temp dir is
+  removed; a kill that could not be delivered to every process leaves the temp dir in place
+  (and logged) rather than removing it from under a survivor, and a deadline or cancellation
+  that passes while a process holding the output is being stopped is still a timeout or a
+  cancellation, never a success. A workflow cancelled while a step runs is cancelled, as on
+  the engine's other paths, rather than recording a failed step and running its failure branch.
+  Per-host recap lines are matched on the whole address, IPv6 included, and their counts are
+  read before the device password is masked out of the output, so a password such as
+  `changed` no longer hides a change.
+  **Fix:** each target's password now reaches the play as that host's own `ansible_password`
+  variable in the run's inventory, a file created owner-only (0600) inside the owner-only temp
+  dir and removed with it — never on the command line or in the environment. Before, a password
+  every target shared (any single-target run included) was put in `ANSIBLE_SSH_PASS`, an
+  environment variable Ansible's ssh and paramiko connection plugins do not read, so those
+  runs attempted no password at all. The inventory is YAML, read by Ansible's yaml inventory
+  plugin alone (an inventory it cannot parse fails the play): every username and password is a
+  quoted, `!unsafe` string, so Ansible receives it exactly as stored — never converted to a
+  number or null (`1_000`, `0x1234`, `None`), unquoted (`'sample'`) or templated (`a{{ 2 }}b`).
+  A credential whose username or password has a control character or line break, which no
+  inventory line carries exactly, is refused before any host-key scan or process
+  (`credential_not_representable`, with a fixed message); so is a username OpenSSH would not
+  log in with as stored (whitespace, a leading `-`, quotes, a backslash, `%`, or a shell
+  metacharacter OpenSSH rejects: `` ` ; & < > | ( ) { } $ ``). The device password is masked
+  out of the play's output, logs and error in every form Ansible prints it in, not only as
+  typed: JSON-escaped (with and without `\uXXXX`), as a Python repr, single-quoted, and each of
+  those inside a JSON string. The stored credential's username (4 characters or more) is
+  masked the same way; the recap counts are still read before masking, and the step's
+  `host`, `hosts` and `stats` keys are the targets' addresses. A run directory that could not be
+  removed after the play is logged (`workflow.ansible.temp_cleanup_failed`, with the directory
+  and the error type, never file contents), separately from one kept on purpose because a
+  process may still be using it (`workflow.ansible.child_still_running`).
+  *Deployment:* a password login goes through Ansible's default `ssh` connection plugin, which
+  needs the OpenSSH client and `sshpass`. The backend image (`deploy/Dockerfile`) now installs
+  `openssh-client` and `sshpass`; a worker built some other way must provide both, beside
+  `ansible-core` in the snippet's Python environment.
+  The step's resolved input reaches the play as `--extra-vars @extra-vars.json`, an owner-only
+  (0600) file in the run's temp dir, never on the command line. OpenSSH connection
+  multiplexing is off (`ssh_args = -F /dev/null -o ControlMaster=no -o ControlPersist=no`, in
+  the run's ansible.cfg and `ANSIBLE_SSH_ARGS`), so no background master process outlives the
+  play or its temp dir. A target password that cannot be decrypted fails the step before any
+  host-key scan or process (`decrypt_failed`) instead of running the play with no password.
+  Target addresses are compared as IP addresses, so `2001:db8::1` and `2001:0db8::1`, or
+  `10.0.0.1` and `::ffff:10.0.0.1`, are one address (`duplicate_target_address`), both between
+  targets and when a `host`, `device` or `hosts` entry is looked up in inventory by address:
+  any spelling finds the device, and an address two devices share in different spellings is
+  refused before either credential is read. An IPv6
+  zone is part of the address: `fe80::1%eth0` and `fe80::1%eth1` are two destinations, while
+  an address written without a zone counts as the same as the zoned one. The run's known_hosts
+  path is quoted for both Ansible's `shlex.split` and OpenSSH's own word splitting, so a temp
+  dir with spaces, `#`, quotes or `%` reaches ssh exactly. A temp dir whose path OpenSSH would
+  expand (`${…}`, or a control character) stops the step before any credential is resolved,
+  host key scanned, file written or process started (`unsupported_temp_path`).
+  *Compatibility:* pin each target's host key first (one ssh step or `device_connect` run
+  pins it, or an Admin sets it).
+- **`execute_operation` is screened for every origin.** Legacy integrations, specs with no
+  integration and the built-in `na_*` self-API — from chat and from `rest_call` steps — get
+  the same argument screening as hub calls (credential shapes, `${secret:…}` references,
+  foreign URLs on writes), plus a refusal of secret-named fields carrying a value. Checks that
+  do not depend on the destination run before a secret reference in the configured base URL
+  is resolved, and so does the foreign-URL check when the base URL's scheme and host are
+  written out literally (references only in its path or query): such a refused call decrypts
+  nothing and records no secret access. When a reference sits in the host itself, the
+  destination is known only after resolution, so a foreign-URL refusal there still comes
+  after the base URL is resolved (nothing is sent). A workflow
+  definition sent to the built-in workflow API (create / update) keeps naming a credential by
+  name in a node's `config_overrides.credential`, the portable reference workflows use: any
+  name the Vault accepts, long ones included, unless the name is itself credential-shaped, a
+  `${…}` template or holds control characters. The credential-shape check now runs in time
+  linear in the text's length (the non-backtracking regex engine), so a multi-kilobyte name is
+  checked rather than refused when the check's time bound expires; the bound itself stays, and
+  text that exceeds it is still refused. Model- or
+  author-supplied bodies, paths and query parameters are never secret templates any more;
+  `${secret:…}` resolves only in the admin-configured base URL and auth slots, and the
+  credential attached to a request is masked out of the response: out of its values only, so
+  a JSON response keeps every property name; a response that echoes the credential itself as
+  a property name is withheld. What is masked is recorded where it is applied, not guessed from
+  header names: the spec's auth (any configured header name), a linked integration's credential
+  (an api-key header an administrator named anything, token, Basic, OAuth), and each secret
+  reference resolved into an administrator-configured base URL (as resolved and in the encoded
+  forms a server echoes a request line in) — out of the response body and its headers. Each
+  reference is resolved once, and what is masked is the value that resolution put into the
+  request (never a second lookup that a rotation could change); a Basic username that came from
+  a secret reference is masked too, while a literal one stays readable. A response cut at the
+  read cap is masked on the whole cut text first, and an ending that is the start of one of
+  that request's values (as sent or encoded) is dropped, so a cut through an echoed credential
+  leaves no part of it. The encoded forms are the value as sent, JSON-escaped (with `/` written
+  as `\/` or not), and percent-encoded (either hex case, or as a form value with `+` for a
+  space), in the body and the headers; a cut body is masked again after its escapes are read.
+  A response whose property name IS the credential (4 characters or more), or contains one of
+  16 or more, is withheld whole; a short credential inside a longer name (`data` in
+  `metadata`) is a coincidence and the name is kept.
+  A field that holds a JSON object or array as a string (`auth_config`, `headers`) is screened
+  as the JSON it will be parsed into. One past the inspection limits is refused rather than
+  read as text: nested to depth 64 or deeper (counted from the tool call's arguments, the same
+  predicate that makes outer arguments unreadable, so a leaf and a populated object at that
+  depth are judged alike), or longer than 1,048,576 UTF-16 characters once leading and trailing
+  whitespace is trimmed. Text that only starts with `{` or `[` stays text; a document after
+  leading `//` or `/* */` comments (which the parser skips) is read as the document it is.
+  Every walk refuses at the same depth: a hub call's credential-value and secret-reference
+  screening refuses one it cannot read to the end (`past_limits`) instead of screening only the
+  part it reached, and the spec tools count an `auth_config`'s depth from the tool call's
+  arguments as the rest do. One
+  holding a name or string that does not decode (an escaped unpaired surrogate such as
+  `\ud800`) is screened with that character read as U+FFFD instead of aborting the call, and
+  is refused when it is an authentication container. An authentication container's material is refused whatever its member is
+  called: an `auth_config`'s `value` slot, every `secret_headers` member, and a `headers`
+  member whose name says it carries a credential (`Authorization`, `Cookie`, `X-API-Key`,
+  `PRIVATE-TOKEN`, …). Header names are judged by whole words, so ordinary headers such as
+  `Idempotency-Key`, `X-Cache-Key` or `X-Request-Id` still pass; camelCase splits words
+  (`AuthHeader`) and a word's trailing digits do not hide its ending (`X-ApiKey1`, `X-Token2`). Under a
+  secret name a GUID is material too; only `credential` and `credentials` (a row's id) treat one
+  as a reference.
+  On a self-call the write-only fields are those of the path the request actually reaches (the
+  base URL's path, filled-in parameters, doubled slashes, dot segments and percent-encoding
+  resolved), not only the spec's template, and `imap_password` and `webhook_url` are secret
+  names everywhere. A hub-gated API operation is refused for a secret-named field too, by the
+  gate before an approval can be minted and again by the executor (with the reached path's
+  write-only fields on a self-call). The gate also refuses a value in a write-only field (a
+  secret's `value`) of the self-API path a hub operation reaches, before an approval can be
+  minted, whenever its base URL may be this backend (`Ai:SelfBaseUrl`'s origin, or an origin
+  known only once a secret reference in it is resolved). A host written with a trailing root
+  dot (`host.`) is the same origin as `host`. A response cut at the read cap whose echo of a
+  request value is written with lower-case `\u` escapes (`\u0026`, `\u002b`, `\u003c`, as
+  Python and Go write them) is masked too: the escaped forms include them, and the cut body's
+  escaped strings and names are written back decoded before it is masked again.
+- **Secret authoring is human-only.** `set_secret`, `create_credential`,
+  `update_credential`, `create_ai_provider` and `update_ai_provider` (the last two take the
+  provider's plaintext `api_key`) are `human_only`: refused by the dispatcher before anything
+  else and no longer offered to the model. *Compatibility:* the assistant can no longer add
+  or edit an AI provider; an Admin does it in the admin UI (`delete_ai_provider` and
+  `list_ai_providers` are unchanged). People enter secrets in the Vault; the REST API is unchanged.
+  The same policy holds for `execute_operation` on the built-in API: a call carrying a value in
+  any field the shipped `na_*` specs declare write-only (a secret's `value`; a credential's
+  `password`, `private_key`, `key_passphrase`, `token`, `client_secret`; an email channel's
+  `password`; a notification channel's `webhook_url`), or an email channel's `imap_password`
+  (stored by the controller though the spec omits it), is refused before anything is sent.
+  Any value counts, an empty or whitespace-only string included (the credential API clears
+  material on an empty string; the secret store keeps whitespace as the value). Metadata edits
+  that omit those fields (or send them as null) still run.
+  The `create_spec` and `update_spec` tools screen the spec's `auth_config` and `base_url` the
+  same way, before anything is validated or stored (`screen_refused`, final): an `auth_config`
+  must be a JSON object whose `value` slot and secret-named members hold nothing, null or
+  `${secret:…}` references (one scheme word before them, as `Token ${secret:…}`, is kept; a
+  word after a reference or between two is refused), with no credential-shaped string anywhere,
+  written as plain JSON (no comments or trailing commas: the executor parses the stored string
+  with the parser's defaults, and one it could not read would run as anonymous). Its `prefix`
+  (token auth sends it before the credential) may hold nothing or one scheme word (`Token`,
+  `Bearer`); anything else is refused, and redacted wherever the conversation records show an
+  `auth_config`. A material slot and an ordinary member meet the same depth bound. An empty or
+  whitespace-only `auth_config` is refused rather than stored: omit it (or send null) to keep
+  the stored one, which `update_spec` used to overwrite with the blank string; a `base_url`
+  may not carry user information or a key in its query except as a `${secret:…}` reference.
+  *Compatibility:* store the secret first and reference it; a literal credential in a spec now
+  has to be entered by an Admin.
+- **Telemetry redaction.** `key_passphrase` and the other secret-bearing argument spellings
+  (`access_token`, `refresh_token`, `enable_secret`, `ssh_private_key`, …), `webhook_url` and
+  every write-only field above (`imap_password` included) are redacted from turn telemetry, audit
+  rows, the `tool_start` and `confirmation_required` events and the replayed tool record,
+  under any spelling (case and separators ignored), and so is every name argument screening
+  treats as secret (`passwd`, `secret_key`, `x_api_key`, `signing_secret`, …). Credential-shaped
+  values (a `Bearer …` header, a `password=…` pair, a private key's whole PEM block, a
+  high-entropy token) and the material of an authentication container (as above,
+  JSON-in-a-string included) are redacted wherever they sit. JSON-in-a-string is read with the
+  same inspection as argument screening, with the same depth budget counted the same way (from
+  the tool call's arguments, so an `execute_operation`'s body sits at depth 1 in both). An
+  authentication container past its limits (over 1,048,576 UTF-16 characters once trimmed, or
+  nested past the budget) is withheld whole (the marker), and so is one holding a name or string
+  that does not decode, so a short credential the screening refused is not shown, recorded or
+  replayed either. Any other string past those limits is read as text: a large JSON file, a log
+  that starts with `[` or plain prose is shown with only its credential-shaped values redacted,
+  unless it holds a secret-named or authentication-container field (or an escaped value that
+  would be redacted once decoded), in which case it is withheld whole. Arguments that cannot be
+  read at all (an escaped unpaired surrogate) are withheld (`unreadable_arguments`), and the
+  call is refused as before; the rest of the round still runs. A hub call's preview is built
+  from the redacted arguments before it is cut to 2,000 characters, and so is an exact-call
+  approval's preview: what `call_approvals` stores and the `confirmation_required` card shows
+  never carries a write-only, authentication-container or JSON-in-a-string value (the approval
+  still binds the hash of the canonical arguments, not the preview). A string past the limits
+  that does not read as JSON to the end (a stray character before the document, a syntax error
+  in it) is read again tolerantly for the same things, so an escaped secret name or an
+  `auth_config` further on still withholds it whole, whichever way a stray quote pairs the
+  quoted runs; comments are skipped as the parser skips them. A read that cannot finish (a
+  quoted run or a `/* */` comment left open) withholds it whole too. A `//` or `/* */` comment
+  between a name and its colon (`"password" /* c */ : …`) is read past as the parser reads
+  it, so the name is still found; a read whose look past comments grows past a linear budget
+  withholds the string whole. A large log or text that
+  quotes nothing secret is still shown. The two credential patterns that read the most text (a
+  `key=value` secret, a long token run) are compiled, so redacting a megabyte of ordinary text
+  stays well inside their time limit instead of falling back to withholding it.
+  A string argument with nothing to redact is shown in the `tool_start` and
+  `confirmation_required` events, and replayed to the model in the same turn, exactly as
+  written and uncapped, so a `git_write_file`'s JSON content keeps its formatting, comments,
+  trailing commas, repeated property names and escapes in the confirmation. What is persisted
+  is a bounded preview of the same redacted arguments: the turn's telemetry keeps the first
+  4,000 characters of each call's serialized arguments (and drops every payload when a turn's
+  calls exceed 128,000), and the tool record replayed to later turns keeps 120.
+  Every tool call is replayed to the model with its arguments redacted this way, whatever the
+  tool, and the result a conversation keeps for later turns is screened before it is cut.
+- **A run acting for others stays so in subflows and OAuth grants, and cannot call this
+  backend's API.** A triggered run that reached content another user wrote (it no longer uses
+  the trigger creator's owner-only connections or personal grants) hands that on to every
+  subflow it calls and to the scope an integration's OAuth client-credentials grant resolves
+  its settings in. Such a run is refused the session token (`${secret:session:current:jwt}`,
+  which the built-in `na_*` specs authenticate with): the step or tool call fails with
+  `secret_access_denied` and a fixed message, final and not retried, before anything is sent.
+  The token would name the trigger's creator, and the API's authoring, trigger and personal
+  routes would have treated the content's author as that user (a trigger, workflow or snippet
+  saved as them and later run with their full role; their approvals and conversations).
+  *Compatibility:* a trigger-fired workflow that calls this backend's own API (an `na_*` spec,
+  or any step using the session reference) now fails at that step when anything it runs (the
+  trigger, the workflow, a snippet or a subflow) was last saved by someone other than the
+  trigger's creator. Have the trigger created by the person who last saved that content (or
+  re-save the content as the trigger's creator) so the run is not acting for others. Manual
+  runs, chat, and triggered runs whose content the creator saved last are unchanged.
+- **A request acting for others changes nothing and reads nothing personal.** A token that
+  carries the `acts_for_others` claim (none is minted any more; one minted before this change
+  is valid until it expires) is refused every `POST`, `PUT`, `PATCH` and `DELETE` with 403
+  `acting_for_others`, and the personal reads `/api/auth/me` and
+  `/api/profiles/users/me/profile` too. With such a token the conversation list is empty and
+  a conversation by id is not found, the theme list holds only shared themes, the spec and
+  skill lists leave out specs and skills bound to the user's owner-only hub integrations, a
+  pending approval is not found (in the approval service itself), and a trigger's secret is
+  not rotated (in the trigger controller itself). Untainted tokens are unaffected.
+- **A spec base URL with a query.** The operation path now follows the base URL's path and its
+  query is kept as a query: `https://api.example.test/v1?api_key=…` with `/status` sends
+  `/v1/status?api_key=…` (it used to send `/v1?api_key=…/status`). The operation path's own
+  query and the call's query parameters are added after it; a base URL's fragment is dropped.
+  A `${secret:…}` reference in the base URL's query is sent percent-encoded, so a value with
+  `+`, `&`, `=`, `%` or a space arrives as that one parameter's value. A reference that is
+  meant to supply several `key=value` pairs at once is now sent as one encoded value:
+  reference each value on its own. A self-API base URL ending in `/api` loses that segment
+  from its path only, with its query kept (`…/api?x=1` sends `/api/workflows?x=1`, not
+  `/api/api/workflows?x=1`).
+- **A response that cannot be decoded is withheld.** A REST or `integration_action` response
+  body holding an escaped unpaired surrogate (`\ud800`, which the JSON parser accepts but no
+  string can hold) is replaced by a `withheld` note instead of failing the step; the HTTP status
+  and the step's outcome stay as the upstream answered.
+- **`integration_action` masks what it sent.** The credential, OAuth token and resolved
+  `${secret:…}` values a step's request carried are masked out of the response body (whole or
+  cut at the read or text cap) and headers, in every form an upstream echoes them in, as the
+  REST executor masks them. A complete text body longer than the text cap has every complete
+  occurrence masked and is then cut and marked as cut; only a cut drops what it left of one at
+  its end, so a body that merely ends like the start of a credential is not shortened unmarked.
+  A step whose integration's linked credential supplies the material
+  the request sends (its token, password or client secret, for the method in use and not
+  overridden by inline `auth_config` material) now counts as a step that used a stored secret,
+  so its output is withheld like any such step's. A failed one reports `output_redacted` in
+  place of the `http_*` code the upstream's status produced (an HTTP 400, 429 or 500 alike).
+  Its retry eligibility is the handler's, unchanged: `integration_action` (and a `rest_call`
+  to a raw URL) marks a 429 or 5xx retryable, a `rest_call` running a catalogued operation
+  only a 5xx; it is attempted again only when the snippet's retry policy allows it (by
+  default it does not). A failed OAuth grant is not an answer of the API: `integration_action`
+  reports it as `auth_failed`, retryable (a token endpoint's 4xx included). In a catalogued
+  `rest_call` a token request that times out reports a retryable `rest_error`, and any other
+  grant failure ends the step as a handler failure (`exception`), not retryable. Withheld,
+  each reports `output_redacted` with its eligibility unchanged. A `per_device` step
+  withholds each device's result on its own, and withholding never turns a success into a
+  failure: a withheld device that succeeded keeps `success: true` (null `error_code`,
+  `[redacted]` output), one that failed reports `output_redacted`. The node fails with
+  `device_failures`, not retryable and naming the devices that failed, only when at least
+  one device's run failed. A host refusal keeps its code: `secret_access_denied`,
+  and the egress refusals `egress_refused` and `redirect_refused`. A linked credential that an
+  inline `auth_config` value overrides, or that the method in use does not send, is not
+  decrypted and does not withhold the step's output.
+- **`${secret:…}` references are matched in any case wherever the resolver reads them.** The
+  resolver's quick checks ignore case as its grammar and the spec validation do, so a
+  `${SECRET:…}` that passes validation is resolved, not sent as written. An `ssh` step's
+  `username`, `password`, `private_key`, `key_passphrase` and `enable_secret` accept the same
+  spellings. An inventory source's `token_secret_ref` keeps its lowercase-only grammar: a
+  mixed-case reference there is refused when it is saved.
+- **Baseline snippet descriptions are refreshed on upgrade.** The REST and Ansible baselines'
+  description (and the Ansible baseline's input schema) are replaced on start-up while they are
+  still exactly the text an earlier build shipped, which described a `${secret:…}` in a step's
+  arguments and a literal Ansible `host` outside inventory. A baseline an operator edited is
+  kept.
+- **A property name that hides a credential is withheld from the records.** A JSON document
+  in a tool call's arguments (a `git_write_file`'s content, a field of an `execute_operation`
+  body) whose property NAME is itself escaped JSON holding authentication material (a whole
+  `auth_config` spelled as a name) is withheld from the displayed arguments, the turn's
+  telemetry, the stored tool-run record, the replayed call and the approval card, as such a
+  value already was: past the inspection limits (over 1 MiB, nested past the depth budget, or
+  syntax-broken) the whole string is withheld; within them, the name is replaced by a numbered
+  marker. Ordinary names, JSON-shaped or escaped, are shown as written.
+- **`integration_action` builds its URL as the REST executor does.** The action's path follows
+  the base URL's path and the base URL's query stays a query (`…/v1?region=west` with
+  `/status` sends `/v1/status?region=west`, not `/v1?region=west/status`), the call's query
+  parameters are added after it, a fragment is dropped, and a `/` that ends the base URL's
+  query is kept, whether the integration is saved through the API (create and update trim
+  trailing slashes from the base URL's path only) or stored otherwise. A `${secret:…}` reference in the base URL's query is sent percent-encoded as
+  that one parameter's value. *Compatibility:* as for REST specs, a reference meant to supply
+  several `key=value` pairs at once is now sent as one encoded value.
+- **The SSH command policy reads more spellings.** A command that ends in a line continuation
+  (an odd run of trailing backslashes) is joined with the next command in the list, as a
+  shell joins the lines they are sent as, `setup_commands` into `commands` included
+  (`rel\` then `oad` is reload), and the run is classified together; trailing whitespace after
+  the backslash, line breaks included, does not stop the join (a client strips it before
+  sending). A last command ending in one is never a read. IOS abbreviations `wr e`, `er` and `fo`/`for` before a file system
+  (`for flash:`) are destructive. What runs the command after it is read past before
+  classifying: `sudo` with its options (`sudo -u root format …`), `env` with its options,
+  `nohup`, `exec`, `command`, environment assignments (`LANG=C delete …`), and shell grouping
+  or negation (`(delete …)`, `{ delete …; }`, `! delete …`), and redirections (`2>&1`, `<&0`,
+  `>&-`, `&>file`: their `&` does not split the command). Each of those words is read as a
+  shell passes it on, quotes removed and escapes read (`f'o'rmat`, `"sudo"`, `$'\x66ormat'`,
+  `sudo -p "a b" …`), and `env -S` / `--split-string` is read as the command it runs.
+  `command -v` and `command -V` look a name up and run nothing. Reading past them only ever
+  raises a command's intent. *Compatibility:* a configuration line that starts with `!` (an IOS
+  comment) followed by a destructive verb is now refused as destructive unless destructive
+  commands are allowed; a `!` comment line otherwise is unaffected.
+
 ## 2026-12-03 — MCP connection mode, an environment ribbon, and modals that stay open
 
 - **MCP servers: connection mode.** Each server now has a **Connection mode**. **Auto** (the

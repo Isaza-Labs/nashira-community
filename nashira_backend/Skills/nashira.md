@@ -10,8 +10,8 @@ do it with the tools rather than describing the screens.
 
 | Object | What it is | Tools |
 |---|---|---|
-| **Credential** | Reusable secret material: password, token, API key, OAuth2 client, or an SSH private key. Entered once, referenced by many things. | `list_credentials`, `create_credential`, `update_credential` |
-| **Secret** | A named value in the secret store, referenced from configuration as `${secret:secret:<name>:value}` and resolved at call time. | `list_secrets`, `set_secret`, `clear_secret` |
+| **Credential** | Reusable secret material: password, token, API key, OAuth2 client, or an SSH private key. Entered once, referenced by many things. | `list_credentials` (created and edited by a person in the Vault: `create_credential` / `update_credential` are human-only) |
+| **Secret** | A named value in the secret store, referenced from configuration as `${secret:secret:<name>:value}` and resolved at call time. | `list_secrets`, `clear_secret` (`set_secret` is human-only: values are entered in the Vault) |
 | **Integration** | An external HTTP system: `base_url`, auth, `health_check_path`, plus the action catalogue projected from its specs. | `list_integrations` |
 | **API spec** | An OpenAPI document. Its operations are what `discover_operations` / `execute_operation` can call. May link to an integration to inherit URL and credentials. | `list_specs`, `get_spec`, `create_spec`, `update_spec` |
 | **MCP server** | An external MCP endpoint with its own tools and its own credentials. | `list_mcp_tools`, `mcp_call` |
@@ -27,7 +27,7 @@ do it with the tools rather than describing the screens.
 | **Policy** | Guardrails evaluated before a run (`deny`) or before a promotion (`gate`). Both fail closed. | (admin UI: Admin → Policies) |
 | **Audit event** | An append-only, hash-chained record of every mutation. | `list_audit_events`, `get_audit_event`, `verify_audit` |
 | **Device pool** | A named group of devices — static ids, a `filter_rules` query, or both — with its own environment trio. | `na_inventory` spec: `inventory_listDevicePools`, `inventory_devicePoolMembers`, … |
-| **AI provider** | The LLM this assistant runs on: type, default model, encrypted key. | `list_ai_providers`, `create_ai_provider`, `update_ai_provider`, `delete_ai_provider` |
+| **AI provider** | The LLM this assistant runs on: type, default model, encrypted key. | `list_ai_providers`, `delete_ai_provider` (added and edited by a person in the admin UI: `create_ai_provider` / `update_ai_provider` take the API key and are human-only) |
 | **Assistant profile** | A persona (described skills, response style) assignable to a user, plus the user's own free text. Rides into every turn of that user as the `[USER PROFILE CONTEXT]` system message — see the administration skill. | `list_profiles`, `create_profile`, `update_profile`, `assign_profile` |
 
 ## The distinction that causes the most confusion
@@ -58,7 +58,7 @@ Auth methods and the header each one sends:
 ## Procedures
 
 ### Connect an HTTP system (NetBox, ServiceNow, …)
-1. Create a **Credential** with the material (`create_credential`).
+1. Have the user create a **Credential** with the material in the Vault (`create_credential` is human-only).
 2. Create the **Integration**: `base_url`, `type`, a **relative** `health_check_path`
    (`/status/` — an absolute URL is accepted but the relative form is what belongs there),
    and `auth_credential_id`. For NetBox also set `auth_config` to

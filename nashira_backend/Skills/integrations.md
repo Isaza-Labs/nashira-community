@@ -32,7 +32,7 @@ persists — no half-configured integration left behind for someone to find late
 
 Step by step, when they are not:
 
-1. **Credential** with the material (`create_credential`).
+1. **Credential** with the material, entered by the user in the Vault (`create_credential` is human-only).
 2. **Integration**: `base_url`, `type`, a **relative** `health_check_path` (`/status/`),
    and `auth_credential_id`.
 3. **Health check** (`/api/integrations/{id}/check`) — see the status table below.
@@ -69,6 +69,12 @@ prompt on the next turn. `GET /api/integrations/{id}/bundle` lists both.
 created with a token baked in ignores every credential it is later pointed at. The
 response flags this as `has_inline_credentials: true`; the fix is to clear those fields,
 not to re-link the credential.
+
+You cannot put material inline yourself: a call that carries a value in `auth_config`'s
+`token`, `password`, `client_secret` or `value`, in an MCP server's `secret_headers`, or in a
+credential-named `headers` entry (`Authorization`, `X-API-Key`, …) is refused before it is
+sent, whether the field is an object or a JSON string. Send the auth *shape* only (`method`,
+`prefix`, `header`) and link a credential the user entered in the Vault.
 
 ## Status
 

@@ -44,6 +44,13 @@ public static class SshEnvironmentFallback
         return IsIncompatibleHostKey(outcome);
     }
 
+    /// <summary>
+    /// Whether a bare error text (a child's stderr) is paramiko refusing the peer's host key algorithms: the same
+    /// markers, for callers that have no runner outcome — the host-key scanner (ParamikoHostKeyScanner) retries
+    /// under the SSH fallback environment on exactly this, as the runner does.
+    /// </summary>
+    public static bool IsIncompatibleHostKeyMessage(string? text) => Matches(text);
+
     private static bool Matches(string? text) =>
         !string.IsNullOrEmpty(text)
         && Markers.Any(m => text.Contains(m, StringComparison.OrdinalIgnoreCase));

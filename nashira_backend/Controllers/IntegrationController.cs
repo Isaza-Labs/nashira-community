@@ -207,11 +207,11 @@ public class IntegrationController : ControllerBase
         // Slugs taken in the new row's audience (everyone's, deleted rows included), and the caller's own
         // private ones so they never see two rows with one slug; never someone else's private slug, which
         // would show through the suffix.
-        var signedIn = _user.IsAuthenticated;
-        var callerId = signedIn ? _user.UserId : Guid.Empty;
+        var owns = ConnectionAccess.OwnerIdentity(_user) is not null;
+        var callerId = ConnectionAccess.OwnerIdentity(_user) ?? Guid.Empty;
         var takenSlugs = await _db.Integrations
             .Where(i => !(i.Origin == Data.Models.ConnectionOrigin.Hub && i.Visibility == Data.Models.ConnectionVisibility.OwnerOnly)
-                        || (signedIn && i.OwnerUserId == callerId))
+                        || (owns && i.OwnerUserId == callerId))
             .Select(i => i.Slug).ToListAsync(ct);
         var taken = new HashSet<string>(takenSlugs, StringComparer.OrdinalIgnoreCase);
 
@@ -223,7 +223,7 @@ public class IntegrationController : ControllerBase
             Slug = Slug.Unique(name, taken.Contains),
             Type = (dto.Type ?? string.Empty).Trim().ToLowerInvariant(),
             Description = dto.Description,
-            BaseUrl = dto.BaseUrl.Trim().TrimEnd('/'),
+            BaseUrl = NormalizeBaseUrl(dto.BaseUrl),
             AuthConfig = dto.AuthConfig,
             AuthCredentialId = dto.AuthCredentialId,
             HeadersJson = dto.Headers,
@@ -266,7 +266,7 @@ public class IntegrationController : ControllerBase
         if (dto.BaseUrl is not null)
         {
             RequireAbsoluteHttpUrl(dto.BaseUrl);
-            row.BaseUrl = dto.BaseUrl.Trim().TrimEnd('/');
+            row.BaseUrl = NormalizeBaseUrl(dto.BaseUrl);
         }
         if (dto.AuthConfig is not null)
         {
@@ -525,6 +525,18 @@ public class IntegrationController : ControllerBase
         if (!Uri.TryCreate(url.Trim(), UriKind.Absolute, out var uri)
             || (uri.Scheme != Uri.UriSchemeHttp && uri.Scheme != Uri.UriSchemeHttps))
             throw new ValidationException("base_url must be an absolute http(s) URL");
+    }
+
+    /// <summary>
+    /// A base URL as stored: surrounding whitespace removed and the trailing slashes of its path dropped
+    /// (https://host/v1/ is https://host/v1). Its query and fragment are kept exactly as written: a "/" that ends a query
+    /// value (?next=/) is part of that value, not of the path.
+    /// </summary>
+    internal static string NormalizeBaseUrl(string baseUrl)
+    {
+        var url = baseUrl.Trim();
+        var split = url.IndexOfAny(['?', '#']);
+        return split < 0 ? url.TrimEnd('/') : string.Concat(url.AsSpan(0, split).TrimEnd('/'), url.AsSpan(split));
     }
 
     private static void RequireJsonObject(string? json, string field)

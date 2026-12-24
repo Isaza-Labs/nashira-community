@@ -9,7 +9,10 @@ using CredentialEntity = nashira_backend.Data.Models.Credential;
 namespace nashira_backend.Services.Ai.Tools.Handlers;
 
 // Creates an SSH/API credential (admin). Secret material is encrypted at rest and NEVER
-// returned. Write → single_confirm (admin-gated via "dangerous"). Mirrors CredentialController.Post.
+// returned. Mirrors CredentialController.Post. human_only (NOCA Phase 0): the arguments would
+// carry the raw material through the conversation, so the dispatcher refuses it before any
+// handler runs and the model is never offered it; it stays registered so a call is refused by
+// name. People enter credentials in the Vault.
 public sealed class CreateCredentialHandler : IToolHandler
 {
     private static readonly JsonElement Schema = JsonDocument.Parse("""
@@ -27,7 +30,7 @@ public sealed class CreateCredentialHandler : IToolHandler
           "client_secret":{"type":"string","description":"oauth2 only"},
           "token_url":{"type":"string","description":"oauth2 only: token endpoint URL"},
           "scopes":{"type":"string","description":"oauth2 only: space-separated scopes"},
-          "allowed_hosts":{"type":"string","description":"Hosts device SSH may send this credential to: IPs, CIDR networks (10.0.0.0/24) or exact hostnames, comma/newline separated. Blank = unrestricted."},
+          "allowed_hosts":{"type":"string","description":"Hosts device SSH may send this credential to: IPs, CIDR networks (10.0.0.0/24) or exact hostnames, comma/newline separated. Required for device use: blank means no host (the credential is never sent to a device)."},
           "operator_assignable":{"type":"boolean","description":"Let Operators link this credential to devices within allowed_hosts. Requires allowed_hosts."}
         },"required":["name"],"additionalProperties":false}
         """).RootElement.Clone();

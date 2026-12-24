@@ -148,6 +148,7 @@ public class ProfilesController : ControllerBase
 
     // ── user ↔ profile assignment ───────────────────────────────────
     [HttpGet("users/me/profile")]
+    [PersonalRead]
     public Task<ActionResult<UserProfileResponse>> GetMine(CancellationToken ct)
         => GetAsync(_user.UserId, ct);
 

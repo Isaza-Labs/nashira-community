@@ -8,6 +8,7 @@ using nashira_backend.Data.DTos;
 using nashira_backend.Data.Models;
 using nashira_backend.Exceptions;
 using nashira_backend.Services.Common;
+using nashira_backend.Services.Ai.Enforcement;
 using nashira_backend.Services.Identity;
 using nashira_backend.Services.Themes;
 using Microsoft.AspNetCore.RateLimiting;
@@ -207,7 +208,8 @@ public class ThemeController : ControllerBase
     [HttpGet]
     public async Task<ActionResult<ListResponse<ThemeResponse>>> Get(CancellationToken ct)
     {
-        var me = _user.IsAuthenticated ? _user.UserId : Guid.Empty;
+        // A principal acting for others owns no theme: it sees the shared ones.
+        var me = ConnectionAccess.OwnerIdentity(_user) ?? Guid.Empty;
         var rows = await _db.Themes.AsNoTracking()
             .Where(t => t.IsActive && (t.IsShared || t.OwnerUserId == me))
             .OrderByDescending(t => t.IsShared).ThenBy(t => t.Name)

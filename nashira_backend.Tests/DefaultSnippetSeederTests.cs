@@ -170,6 +170,82 @@ public class DefaultSnippetSeederTests
         Assert.Equal(SnippetEntity.TargetOnce, single.TargetMode);
     }
 
+    // NOCA Phase 0 (PR review SF8): an existing install keeps its baseline rows (seeding is by slug), so the REST and
+    // Ansible baselines would keep advertising what is now refused (${secret:…} in a step's arguments; a literal Ansible
+    // `host` outside inventory). A row still carrying the exact old shipped text is refreshed; an edited one is not.
+    private const string OldRestDescription =
+        "Invokes one operation from a registered API spec through the REST executor, "
+        + "which resolves the spec, its base URL, the linked integration's credentials and any "
+        + "${secret:…} references. Give it `operation_id` plus optional `path_params`, "
+        + "`query_params` and `body`. Declared requires_compensation because the handler cannot "
+        + "know whether the operation reads or writes — lower it on a copy that wraps a GET.";
+
+    private const string OldAnsibleDescription =
+        "Runs the snippet's YAML playbook against one target: `device` (inventory "
+        + "name or IP, environment-gated like ssh) or a literal `host`. The resolved input "
+        + "travels as --extra-vars. The baseline body only gathers facts — replace it. "
+        + "Linux worker only; needs ansible-playbook installed.";
+
+    // The old schema as it sat in the column: other whitespace than the template, same JSON.
+    private const string OldAnsibleSchema =
+        """{"type":"object","properties":{"device":{"type":"string","description":"Inventory device name or IP"},"host":{"type":"string","description":"Literal target outside inventory"},"playbook":{"type":"string","description":"Inline YAML override; normally the snippet's code"}}}""";
+
+    private static SnippetEntity Row(string slug, string name, string type, string description, string? schema = null) => new()
+    {
+        SnippetId = Guid.NewGuid(), Slug = slug, Name = name, Type = type, Description = description,
+        InputSchemaJson = schema, IsActive = true, Code = "---",
+    };
+
+    [Fact]
+    public async Task Untouched_historical_baseline_descriptions_and_schemas_are_refreshed()
+    {
+        var (freshScopes, fresh) = New();
+        await SeedAsync(freshScopes);
+        var currentRest = await fresh.Snippets.SingleAsync(s => s.Slug == "baseline-catalogued-api-call");
+        var currentAnsible = await fresh.Snippets.SingleAsync(s => s.Slug == "baseline-ansible-playbook");
+
+        var (scopes, db) = New();
+        db.Snippets.Add(Row("baseline-catalogued-api-call", "Call a catalogued API operation", "rest_call", OldRestDescription));
+        db.Snippets.Add(Row("baseline-ansible-playbook", "Run an Ansible playbook", "ansible_playbook", OldAnsibleDescription, OldAnsibleSchema));
+        await db.SaveChangesAsync();
+
+        await SeedAsync(scopes);
+
+        var rest = await db.Snippets.SingleAsync(s => s.Slug == "baseline-catalogued-api-call");
+        var ansible = await db.Snippets.SingleAsync(s => s.Slug == "baseline-ansible-playbook");
+        Assert.Equal(currentRest.Description, rest.Description);
+        Assert.Contains("never in the step's arguments", rest.Description);
+        Assert.Equal(currentAnsible.Description, ansible.Description);
+        Assert.Equal(currentAnsible.InputSchemaJson, ansible.InputSchemaJson);
+        Assert.DoesNotContain("Literal target outside inventory", ansible.InputSchemaJson);
+        Assert.DoesNotContain("a literal `host`", ansible.Description);
+        // Only the metadata: the operator's code is kept.
+        Assert.Equal("---", ansible.Code);
+        // Idempotent: a second boot changes nothing more.
+        var stamp = ansible.UpdatedAt;
+        await SeedAsync(scopes);
+        Assert.Equal(stamp, (await db.Snippets.SingleAsync(s => s.Slug == "baseline-ansible-playbook")).UpdatedAt);
+    }
+
+    [Fact]
+    public async Task Edited_baseline_descriptions_and_schemas_are_kept()
+    {
+        var (scopes, db) = New();
+        const string mine = "Our own wording for the REST baseline.";
+        const string mySchema = """{"type":"object","properties":{"host":{"type":"string"}}}""";
+        db.Snippets.Add(Row("baseline-catalogued-api-call", "Call a catalogued API operation", "rest_call", mine));
+        // An edited description with the old schema: the schema is refreshed, the description kept.
+        db.Snippets.Add(Row("baseline-ansible-playbook", "Run an Ansible playbook", "ansible_playbook", OldAnsibleDescription + " Edited.", mySchema));
+        await db.SaveChangesAsync();
+
+        await SeedAsync(scopes);
+
+        Assert.Equal(mine, (await db.Snippets.SingleAsync(s => s.Slug == "baseline-catalogued-api-call")).Description);
+        var ansible = await db.Snippets.SingleAsync(s => s.Slug == "baseline-ansible-playbook");
+        Assert.Equal(OldAnsibleDescription + " Edited.", ansible.Description);
+        Assert.Equal(mySchema, ansible.InputSchemaJson);
+    }
+
     private sealed class FakeRegistry(IReadOnlyCollection<string> types) : ISnippetHandlerRegistry
     {
         public IReadOnlyCollection<string> KnownTypes => types;

@@ -838,7 +838,11 @@ public class HubExecutionBindingTests
             .Concat(Consts(typeof(nashira_backend.Services.Net.RedirectSearch), all: false))
             .Concat(Consts(typeof(nashira_backend.Services.Mcp.McpAuthUnavailableException), all: false))
             .Concat(Consts(typeof(ConnectionVisibilityFilters), all: false))
-            .Concat(Consts(typeof(nashira_backend.Services.Security.CredentialScope), all: false));
+            .Concat(Consts(typeof(nashira_backend.Services.Security.CredentialScope), all: false))
+            // NOCA Phase 0: a payload secret reference with no host scope (ssh); an unverified host key, two targets
+            // sharing one address and a login the inventory cannot carry exactly (ansible).
+            .Concat(Consts(typeof(nashira_backend.Services.Worker.Handlers.SshSnippetHandler), all: false))
+            .Concat(Consts(typeof(nashira_backend.Services.Worker.Handlers.AnsiblePlaybookSnippetHandler), all: false));
         var final = (IEnumerable<string>)typeof(ToolFailure).GetField("FinalCodes", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static)!.GetValue(null)!;
         return codes.Concat(final).Concat(LiteralPolicyRefusals).Distinct();
     }

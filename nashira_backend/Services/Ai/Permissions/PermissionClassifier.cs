@@ -168,19 +168,43 @@ public sealed class PermissionClassifier
         ["get_user_permissions"] = new("permission", "dangerous", TierAutonomous),
         ["set_user_permissions"] = new("permission", "dangerous", TierElevatedConfirm),
         ["list_secrets"] = new("secret", "dangerous", TierAutonomous),
-        ["set_secret"] = new("secret", "dangerous", TierSingleConfirm),
+        // Secret AUTHORING is human_only (NOCA Phase 0): these tools take raw secret
+        // material (a value, a password, a private key, a passphrase) as model-authored
+        // arguments, so the plaintext has already passed through the model and its
+        // transcript before any confirmation could be asked. The dispatcher refuses
+        // them before execution and they are not advertised to the model; a person
+        // enters secrets in the Vault (CredentialController / SecretsController).
+        // The same controllers are reachable from the model through execute_operation on
+        // the na_* self-API; there the policy is enforced per call by argument screening
+        // (ArgScreening.CheckOperation with WriteOnlyFields, derived from the shipped
+        // specs' write-only fields: a secret's value, a credential's password, private
+        // key or key passphrase, …), which refuses the call before anything is sent.
+        // Direct REST access by a person does not pass through that path.
+        // Clearing and deleting carry no material and stay confirmable. An AI provider's
+        // create/update take the provider's plaintext api_key as an argument, so they are
+        // secret authoring too; a person adds or edits a provider in the admin UI.
+        ["set_secret"] = new("secret", "dangerous", TierHumanOnly),
         ["clear_secret"] = new("secret", "dangerous", TierSingleConfirm),
-        ["create_credential"] = new("credential", "dangerous", TierSingleConfirm),
-        ["update_credential"] = new("credential", "dangerous", TierSingleConfirm),
+        ["create_credential"] = new("credential", "dangerous", TierHumanOnly),
+        ["update_credential"] = new("credential", "dangerous", TierHumanOnly),
         ["delete_credential"] = new("credential", "dangerous", TierSingleConfirm),
-        ["create_ai_provider"] = new("provider", "dangerous", TierSingleConfirm),
-        ["update_ai_provider"] = new("provider", "dangerous", TierSingleConfirm),
+        ["create_ai_provider"] = new("provider", "dangerous", TierHumanOnly),
+        ["update_ai_provider"] = new("provider", "dangerous", TierHumanOnly),
         ["delete_ai_provider"] = new("provider", "dangerous", TierSingleConfirm),
     };
 
     private readonly ILogger<PermissionClassifier> _logger;
 
     public PermissionClassifier(ILogger<PermissionClassifier> logger) => _logger = logger;
+
+    /// <summary>
+    /// True when the matrix marks the tool human_only: the agent may never run it, so it is neither advertised to
+    /// the model nor dispatched. Unknown tools are refused by the dispatcher too (they classify as human_only), but
+    /// only explicit entries are answered here, so the model-facing catalog is decided by the matrix alone.
+    /// </summary>
+    public static bool IsHumanOnly(string toolName) =>
+        Matrix.TryGetValue(toolName, out var perm)
+        && string.Equals(perm.Tier, TierHumanOnly, StringComparison.OrdinalIgnoreCase);
 
     public ToolPermission GetPermission(string toolName)
     {

@@ -47,7 +47,7 @@ snippet that can only fail would be a booby trap.
 |---|---|---|
 | `ping` | TCP reachability probe against a device or literal IP. | `idempotent` |
 | `transform` | Reshapes the step input via a `mapping` of output-name → path. Pure, no I/O. | `idempotent` |
-| `rest_call` | Calls one catalogued API operation through the REST executor (resolves the spec, its base URL, the linked integration's credentials and `${secret:…}` refs). | `requires_compensation` |
+| `rest_call` | Calls one catalogued API operation (`operation_id`) through the REST executor: resolves the spec, its base URL and the linked integration's credentials. `${secret:…}` refs resolve only in the administrator-configured base URL and auth, never in `path_params` / `query_params` / `body` (a ref there is refused). A raw request (`url`) is the separate form whose URL, headers and body take `${secret:…}` refs. | `requires_compensation` |
 | `integration_action` | Invokes a catalogued action on a registered integration. | `requires_compensation` |
 | `ssh` | Runs CLI commands on an inventory device via netmiko. | `requires_compensation` |
 | `mcp_call` | Invokes a tool on a registered MCP server. | `non_reversible` |
@@ -57,7 +57,7 @@ snippet that can only fail would be a booby trap.
 | `email_send` | Sends mail through a named email channel (`channel` = slug or id) or the default relay; supports cc/bcc, html and base64 attachments. | `non_reversible` |
 | `email_mailbox` | Operates on the inbound (IMAP) side of an email channel via `action`: `list`, `read`, `mark`, `move`, `archive`, `delete`, `folders`. A list step's `uids` output feeds the acting steps. | `requires_compensation` |
 | `slack_message` | Posts `text` through a messaging channel (`channel` = slug or id — Slack, Teams or webhook); the delivery is recorded against the run. | `non_reversible` |
-| `ansible_playbook` | Runs the snippet's YAML playbook against `device` (inventory, environment-gated) or a literal `host`. Linux worker with ansible-playbook only. | `non_reversible` |
+| `ansible_playbook` | Runs the snippet's YAML playbook against inventory devices only: `hosts`/`device` (inventory names or IPs) or `host` (an inventory device's IP — never a literal address outside inventory; an IP two devices share is refused), environment-gated. Every target needs a pinned SSH host-key fingerprint (an `ssh` step or `device_connect` run pins it), verified before the play starts (`host_key_unverified` otherwise); payload keys named `ansible_*` are refused. A device credential whose username or password has a control character or line break, or whose username OpenSSH cannot log in with as stored (whitespace, a leading `-`, quotes, a backslash, `%`, or one of `` ` ; & < > \| ( ) { } $ ``), is refused before anything starts (`credential_not_representable`). Linux worker with ansible-playbook only (ansible-core in the snippet's Python environment); the device password logs in through Ansible's ssh connection plugin, which needs `sshpass` and an OpenSSH client (both in the backend image). | `non_reversible` |
 | `netconf` | Reserved stub — fails with `not_implemented` until a NETCONF client lands. | `requires_compensation` |
 | `snmp_v3` | Reserved stub — fails with `not_implemented` until an SNMP client lands. | `requires_compensation` |
 
@@ -201,8 +201,10 @@ The sandbox is the boundary, but imports are checked before it starts:
 
 Every string in the node's `config_overrides` is scanned for
 `${secret:<source>:<name|id>:<field>}` and substituted immediately before the interpreter
-starts — the same grammar `ssh` and `rest_call` use, and it reaches values nested inside
-arrays and objects, not just the top level. A script that needs a device password takes
+starts — the same grammar `ssh` and a raw `rest_call` request (`url`, headers, body) use, and
+it reaches values nested inside arrays and objects, not just the top level. (A catalogued
+`rest_call`, by `operation_id`, takes no references in its arguments: only the
+administrator-configured base URL and auth of its integration resolve them.) A script that needs a device password takes
 `"password": "${secret:credential:core-sw:password}"` and finds the plaintext in `input`.
 
 Never put the plaintext in `config_overrides` instead: that is stored in the workflow

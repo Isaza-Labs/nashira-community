@@ -82,9 +82,20 @@ public sealed class SshCommandRunner : ISshCommandRunner
         if (!SshEnvironmentFallback.ShouldRetry(outcome, request.PythonEnvironmentId, fallback))
             return outcome;
 
-        var originalError = outcome.Error
+        // The first run's error is device and runner text, which can echo the session's login: masked with the
+        // request's own material before it is logged here or carried on the outcome (NOCA Phase 0) — the handlers mask
+        // what they return, but this log line is written before any of them sees the outcome. A login the handler
+        // resolved from a reference (UsernameIsMaterial) is masked too, as the handler masks it (4 characters or more).
+        string[] material =
+        [
+            .. new[] { request.Password, request.PrivateKey, request.KeyPassphrase, request.EnableSecret }
+                .Where(m => !string.IsNullOrEmpty(m)).Select(m => m!),
+            .. request.UsernameIsMaterial && request.Username is { Length: >= 4 } ? new[] { request.Username } : [],
+        ];
+        var originalError = Ai.Secrets.SecretRedactor.Redact(
+            outcome.Error
             ?? outcome.Result?.Results.Select(r => r.Error).FirstOrDefault(e => !string.IsNullOrEmpty(e))
-            ?? "incompatible ssh peer";
+            ?? "incompatible ssh peer", material) ?? "incompatible ssh peer";
         _logger.LogWarning(
             "ssh.runner.env_fallback host={Host} from={From} to={To} error={Error}",
             request.Host, environment, fallback!.Name, originalError);

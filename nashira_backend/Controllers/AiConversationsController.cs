@@ -7,6 +7,7 @@ using nashira_backend.Data.DTos;
 using nashira_backend.Data.DTos.Chat;
 using nashira_backend.Data.Models;
 using nashira_backend.Exceptions;
+using nashira_backend.Services.Ai.Enforcement;
 using nashira_backend.Services.Common;
 using nashira_backend.Services.Identity;
 using Microsoft.AspNetCore.RateLimiting;
@@ -35,8 +36,11 @@ public class AiConversationsController : ControllerBase
         int limit = 50, int offset = 0, CancellationToken ct = default)
     {
         (limit, offset) = Pagination.Clamp(limit, offset);
+        // A conversation is personal: a principal acting for others (a run's loopback token) has none.
+        var owns = ConnectionAccess.OwnerIdentity(_user) is not null;
+        var me = ConnectionAccess.OwnerIdentity(_user) ?? Guid.Empty;
         var q = _db.AIConversations.AsNoTracking()
-            .Where(c => c.UserId == _user.UserId && c.IsActive);
+            .Where(c => owns && c.UserId == me && c.IsActive);
         var total = await q.CountAsync(ct);
         var rows = await q.OrderByDescending(c => c.UpdatedAt).Skip(offset).Take(limit).ToListAsync(ct);
         return new OkObjectResult(new ListResponse<ConversationResponse>
@@ -96,8 +100,9 @@ public class AiConversationsController : ControllerBase
 
     private async Task<AIConversation> Find(Guid id, CancellationToken ct)
     {
+        if (ConnectionAccess.OwnerIdentity(_user) is not { } me) throw new NotFoundException("conversation not found");
         var conv = await _db.AIConversations.FirstOrDefaultAsync(
-            c => c.AIConversationId == id && c.UserId == _user.UserId && c.IsActive, ct);
+            c => c.AIConversationId == id && c.UserId == me && c.IsActive, ct);
         if (conv is null) throw new NotFoundException("conversation not found");
         return conv;
     }

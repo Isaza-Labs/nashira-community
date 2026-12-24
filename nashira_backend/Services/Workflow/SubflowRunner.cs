@@ -151,8 +151,14 @@ public sealed class SubflowRunner : ISubflowRunner
         // parent with no authenticated caller binds nothing, and the child stays
         // unauthenticated: this never grants more than the parent had. (A host that
         // supplies its own fixed ICurrentUser has no MutableCurrentUser to bind.)
+        // A parent acting for others (it ran content another user wrote) hands that on: the child must not regain
+        // what is personal to the bound user (RunAuthority marks a scope this way and never clears it).
         if (_caller is { IsAuthenticated: true } caller)
-            sp.GetService<MutableCurrentUser>()?.Bind(caller.UserId, caller.Username, caller.Roles);
+        {
+            var childUser = sp.GetService<MutableCurrentUser>();
+            childUser?.Bind(caller.UserId, caller.Username, caller.Roles);
+            if (caller.ActsForOthers) childUser?.MarkActingForOthers();
+        }
         // The roles just copied are the parent's CURRENT ones, already lowered by
         // whatever the parent ran. The child scope has a RunAuthority of its own, so arm
         // it too when the parent's is armed, or the child's rows would go unchecked.

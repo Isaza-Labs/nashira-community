@@ -4,6 +4,7 @@ using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using nashira_backend.Exceptions;
+using nashira_backend.Services.Ai.Enforcement;
 using nashira_backend.Services.Ai.Secrets;
 using nashira_backend.Services.Identity;
 using nashira_backend.Services.Net;
@@ -29,8 +30,8 @@ public interface IIntegrationOAuthTokenService
     void Invalidate(Guid integrationId);
 }
 
-// Obtains and caches OAuth2 client-credentials access tokens, one entry per
-// integration.
+// Obtains and caches OAuth2 client-credentials access tokens, one entry per integration (per caller audience
+// where the grant depends on who resolves it, see CacheKey).
 //
 // Singleton with an in-memory cache: these tokens are short-lived and re-obtainable
 // from credentials the admin already stored, so persisting them would add a second
@@ -44,6 +45,10 @@ public sealed class IntegrationOAuthTokenService : IIntegrationOAuthTokenService
     private static readonly TimeSpan ExpiryMargin = TimeSpan.FromSeconds(60);
     // Per-request budget (settable by tests only).
     internal TimeSpan RequestTimeout { get; init; } = TimeSpan.FromSeconds(15);
+    // The clock entries expire by (settable by tests only).
+    internal Func<DateTime> UtcNow { get; init; } = () => DateTime.UtcNow;
+    // How many entries the cache holds, expired ones not yet swept included (tests only).
+    internal int CachedEntries => _cache.Count;
 
     // Where a cached token came from. Only Literal is served without an admin check;
     // an entry whose origin is not positively known is treated as secret-derived.
@@ -53,7 +58,16 @@ public sealed class IntegrationOAuthTokenService : IIntegrationOAuthTokenService
     // SettingsFingerprint); an entry is only ever served for those same settings.
     private sealed record CacheEntry(string Token, DateTime ExpiresAtUtc, Provenance Provenance, string Fingerprint);
 
-    private readonly ConcurrentDictionary<Guid, CacheEntry> _cache = new();
+    // Partitioned by the caller's audience when what a grant resolves depends on who resolves it: settings that
+    // reference stored secrets (a reference to an owner-only hub integration resolves for its owner only, and for
+    // nobody acting for others), and any caller acting for others. Such a token is never served to another audience.
+    // Owner is ConnectionAccess.OwnerIdentity(caller): the caller's id, or null when the caller is anonymous or acts
+    // for others; ActsForOthers keeps a tainted run's entries apart. Literal settings (a linked credential's arrive
+    // merged, read through the integration the caller already reached) grant the same token whoever asks: one shared
+    // entry, (integration, null, false).
+    private readonly record struct CacheKey(Guid IntegrationId, Guid? Owner, bool ActsForOthers);
+
+    private readonly ConcurrentDictionary<CacheKey, CacheEntry> _cache = new();
     // One grant in flight per integration: a burst of calls on a cold cache would
     // otherwise fire N identical token requests, which some providers rate-limit.
     private readonly ConcurrentDictionary<Guid, SemaphoreSlim> _gates = new();
@@ -105,21 +119,22 @@ public sealed class IntegrationOAuthTokenService : IIntegrationOAuthTokenService
         || ReferencesStoredSecret(auth.ClientSecret);
 
     private static bool ReferencesStoredSecret(string? value) =>
-        value is not null && value.Contains("${secret:", StringComparison.Ordinal);
+        value is not null && value.Contains("${secret:", StringComparison.OrdinalIgnoreCase);
 
     private async Task<(string Token, Provenance Provenance)> GetOrGrantAsync(
         IntegrationEntity integration, IntegrationAuthConfig auth, ICurrentUser caller,
         bool mayResolveStored, CancellationToken ct)
     {
         var fingerprint = SettingsFingerprint(integration, auth);
-        if (TryServeCached(integration, fingerprint, mayResolveStored, out var cached)) return cached;
+        var key = KeyFor(integration, auth, caller);
+        if (TryServeCached(integration, key, fingerprint, mayResolveStored, out var cached)) return cached;
 
         var gate = _gates.GetOrAdd(integration.IntegrationId, _ => new SemaphoreSlim(1, 1));
         await gate.WaitAsync(ct);
         try
         {
             // Re-check: another caller may have obtained one while we waited.
-            if (TryServeCached(integration, fingerprint, mayResolveStored, out cached)) return cached;
+            if (TryServeCached(integration, key, fingerprint, mayResolveStored, out cached)) return cached;
 
             var (token, lifetime, provenance) = await GrantAsync(integration, auth, caller, ct);
 
@@ -128,8 +143,11 @@ public sealed class IntegrationOAuthTokenService : IIntegrationOAuthTokenService
             // cached or returned for a caller who may not resolve them.
             if (provenance != Provenance.Literal && !mayResolveStored) throw Denied(integration);
 
-            _cache[integration.IntegrationId] = new CacheEntry(
-                token, DateTime.UtcNow.Add(lifetime), provenance, fingerprint);
+            var now = UtcNow();
+            _cache[key] = new CacheEntry(token, now.Add(lifetime), provenance, fingerprint);
+            // Each audience has an entry of its own, so callers that never return would leave theirs behind: every new
+            // grant sweeps the expired ones (grants are rare, once per token lifetime per audience, so the sweep is too).
+            EvictExpired(now);
             return (token, provenance);
         }
         finally
@@ -143,7 +161,40 @@ public sealed class IntegrationOAuthTokenService : IIntegrationOAuthTokenService
     // of whenever the old token happens to expire. The settings fingerprint already makes
     // a changed entry a miss; this also covers what the fingerprint does not see, such as
     // verify_ssl, allow_private_network or the integration being deleted.
-    public void Invalidate(Guid integrationId) => _cache.TryRemove(integrationId, out _);
+    // Drops every expired entry, whichever integration and audience. Each removal is conditional on the entry being the
+    // one seen, so an entry a concurrent grant has just stored in its place is never dropped.
+    private void EvictExpired(DateTime now)
+    {
+        foreach (var pair in _cache)
+            if (pair.Value.ExpiresAtUtc <= now) _cache.TryRemove(pair);
+    }
+
+    // Every audience's entry for the integration goes.
+    public void Invalidate(Guid integrationId)
+    {
+        foreach (var key in _cache.Keys)
+            if (key.IntegrationId == integrationId) _cache.TryRemove(key, out _);
+    }
+
+    // The cache partition a caller's tokens live in (see CacheKey). Reading the caller never throws here: a principal
+    // whose identity cannot be read is taken as acting for others with no owner.
+    private static CacheKey KeyFor(IntegrationEntity integration, IntegrationAuthConfig auth, ICurrentUser caller)
+    {
+        bool actsForOthers;
+        Guid? owner;
+        try
+        {
+            actsForOthers = caller.ActsForOthers;
+            owner = ConnectionAccess.OwnerIdentity(caller);
+        }
+        catch (InvalidOperationException)
+        {
+            (actsForOthers, owner) = (true, null);
+        }
+        return UsesStoredSecrets(auth) || actsForOthers
+            ? new CacheKey(integration.IntegrationId, owner, actsForOthers)
+            : new CacheKey(integration.IntegrationId, null, false);
+    }
 
     // Identifies the settings a token was granted under: the base URL the bearer is sent
     // to and the raw token_url, client_id, client_secret and scope. A token obtained under
@@ -182,17 +233,22 @@ public sealed class IntegrationOAuthTokenService : IIntegrationOAuthTokenService
     // closed. No production path stores an entry of unknown origin; the check is there so
     // a future one cannot be served by accident.
     private bool TryServeCached(
-        IntegrationEntity integration, string fingerprint, bool mayResolveStored,
+        IntegrationEntity integration, CacheKey key, string fingerprint, bool mayResolveStored,
         out (string Token, Provenance Provenance) served)
     {
         served = default;
-        if (!_cache.TryGetValue(integration.IntegrationId, out var entry)) return false;
-        if (entry.ExpiresAtUtc <= DateTime.UtcNow) return false;
+        if (!_cache.TryGetValue(key, out var entry)) return false;
+        if (entry.ExpiresAtUtc <= UtcNow())
+        {
+            // Expired: dropped now (only this entry, not one a concurrent grant stored meanwhile), and a miss.
+            _cache.TryRemove(KeyValuePair.Create(key, entry));
+            return false;
+        }
         if (!string.Equals(entry.Fingerprint, fingerprint, StringComparison.Ordinal))
         {
             // Removes only this entry: one stored meanwhile by a concurrent grant under
             // the current settings is left alone.
-            _cache.TryRemove(KeyValuePair.Create(integration.IntegrationId, entry));
+            _cache.TryRemove(KeyValuePair.Create(key, entry));
             return false;
         }
         if (entry.Provenance != Provenance.Literal && !mayResolveStored) throw Denied(integration);
@@ -214,9 +270,14 @@ public sealed class IntegrationOAuthTokenService : IIntegrationOAuthTokenService
         // own check to every lookup.
         // An unauthenticated background caller has no identity to carry over; it stays
         // unbound and anonymous, which the resolver denies for any stored-secret lookup.
+        // A caller acting for others stays so in the child scope (as SubflowRunner carries it): the resolver there
+        // must not reach the bound user's owner-only integrations either.
         if (caller.IsAuthenticated)
-            scope.ServiceProvider.GetRequiredService<MutableCurrentUser>()
-                .Bind(caller.UserId, caller.Username, caller.Roles);
+        {
+            var childUser = scope.ServiceProvider.GetRequiredService<MutableCurrentUser>();
+            childUser.Bind(caller.UserId, caller.Username, caller.Roles);
+            if (caller.ActsForOthers) childUser.MarkActingForOthers();
+        }
         var secrets = scope.ServiceProvider.GetRequiredService<ISecretResolver>();
 
         // Records whether this grant touched the stored-secret store; nested scopes taint

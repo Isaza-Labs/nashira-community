@@ -306,6 +306,13 @@ public class AuthEventTests
             expiresAt = DateTime.UtcNow.AddMinutes(15);
             return "token";
         }
+
+        public string CreateAccessToken(
+            Guid userId, string username, IEnumerable<string> roles, bool actsForOthers, out DateTime expiresAt)
+        {
+            expiresAt = DateTime.UtcNow.AddMinutes(15);
+            return "token";
+        }
     }
 
     private sealed class FakeRefreshTokens : IRefreshTokenService

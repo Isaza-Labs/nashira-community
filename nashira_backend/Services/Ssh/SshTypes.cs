@@ -37,6 +37,12 @@ public sealed class SshRunRequest
     // interpreter is spawned, so it is never serialized.
     [System.Text.Json.Serialization.JsonIgnore]
     public Guid? PythonEnvironmentId { get; init; }
+
+    // The login was resolved from a payload reference (the ssh step's `username` reference), so it is material like
+    // the password: the runner masks it (4 characters or more) out of the error text it logs before any handler sees
+    // the outcome. Not part of the runner's stdin contract.
+    [System.Text.Json.Serialization.JsonIgnore]
+    public bool UsernameIsMaterial { get; init; }
 }
 
 // One command's result inside SshRunResult.Results (runner snake_case output).
@@ -69,6 +75,20 @@ public sealed class SshRunResult
 // host_key_mismatch, ...) plus C#-side kinds (timeout, runner_unavailable).
 public sealed class SshRunOutcome
 {
+    /// <summary>
+    /// The top-level fields of an SSH result envelope (the ssh step's output, <c>device_connect</c>'s result) that the
+    /// backend writes itself — identifiers and classifications from the inventory, the runner's exit-code taxonomy or
+    /// this process, never text a device or the runner sent back. Secret redaction leaves their values as they are
+    /// (<see cref="Ai.Secrets.SecretRedactor.RedactValues"/>), so a credential that happens to equal one (a password
+    /// "auth_failed") cannot make <c>error_kind</c> disagree with the step's error code. Everything else — command
+    /// echoes, device output, parsed output, the runner's error text — is redacted.
+    /// </summary>
+    public static readonly IReadOnlySet<string> ControlledFields = new HashSet<string>(StringComparer.Ordinal)
+    {
+        "error_kind", "status", "ok", "exit_code", "device", "host", "device_type", "device_type_fallback",
+        "host_key_fingerprint", "python_environment", "ssh_env_fallback",
+    };
+
     public bool Ok { get; private init; }
     public int ExitCode { get; private init; } = -1;
     public string ErrorKind { get; private init; } = "ok";

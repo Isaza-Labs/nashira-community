@@ -150,7 +150,10 @@ public class RefusedDialAndSelfUrlTests
             "http://b\u00fccher.example:8443/", "http://xn--bcher-kva.example/"));
         Assert.False(RestOperationExecutor.IsSameOrigin(
             "http://ex\u0430mple.test/a", "http://example.test/a"));
-        Assert.False(RestOperationExecutor.IsSameOrigin(
+        // A trailing root dot names the same host, so such a base URL is screened as the self-call it reaches (its
+        // write-only fields included). The self-call transport still pins the exact configured host and refuses the
+        // dotted spelling before it connects (SelfCallHostVariantTests): nothing is sent, the session token included.
+        Assert.True(RestOperationExecutor.IsSameOrigin(
             "http://localhost.:8080/api", "http://localhost:8080/api"));
     }
 

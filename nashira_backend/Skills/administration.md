@@ -7,8 +7,10 @@ It is the only spec that describes *you*, and nothing else names it.
 
 ## LLM providers
 
-`list_ai_providers`, `create_ai_provider`, `update_ai_provider`, `delete_ai_provider`
-(admin; the list is a read and needs no confirmation).
+`list_ai_providers`, `delete_ai_provider` (admin; the list is a read and needs no
+confirmation). `create_ai_provider` and `update_ai_provider` are **human-only**: they take
+the provider's API key, and secret material is entered by a person in the admin UI, never
+handed to you. You cannot run them; explain what to set and let the user do it.
 
 - `type` is `openai`, `anthropic` or `ollama` — nothing else is accepted. `name` and
   `default_model` are required; `base_url` is optional and is what points `openai` at a
@@ -17,15 +19,15 @@ It is the only spec that describes *you*, and nothing else names it.
   it replaces the stored key and passing an empty string clears it — there is no way to
   read back what is there, so "check whether the key is right" is not a question you can
   answer. What you can do is name the symptom the provider is producing.
-- `update_ai_provider` and `delete_ai_provider` resolve by `ai_provider_id` **or**
-  `name`; use `new_name` to rename. `list_ai_providers` returns name, type,
+- `delete_ai_provider` resolves by `ai_provider_id` **or** `name` (as does the
+  human-only `update_ai_provider`, which uses `new_name` to rename). `list_ai_providers` returns name, type,
   `default_model` and `enabled`, which is enough to identify one.
 
 **This configures the model running this conversation.** Disabling the active provider,
 clearing its key or changing its `default_model` can end the turn that does it, and the
 user will read that as the assistant breaking rather than as the change taking effect.
-Say which provider and what will happen before asking for the confirmation, and prefer
-creating a second provider over editing the live one when the user is experimenting.
+Say which provider and what will happen before asking to delete one, and when the user
+is experimenting suggest they create a second provider rather than edit the live one.
 
 ## Assistant profiles
 

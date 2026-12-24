@@ -319,7 +319,7 @@ export const workflows: DocSection[] = [
 					{ value: 'email_send', desc: 'Send mail through a named email channel or the default relay — cc/bcc, HTML and base64 attachments. Non-reversible.' },
 					{ value: 'email_mailbox', desc: 'Operate on the inbound (IMAP) side of an email channel: list, read, mark read/unread, move, archive or delete messages. A list step\'s `uids` output feeds the acting steps.' },
 					{ value: 'slack_message', desc: 'Post text to Slack. A Slack **messaging channel** (bot token) is used when one exists — the only path that can reply into a thread. Otherwise it goes through a **notification channel** (Slack, Teams or webhook; pick one with `via`), which refuses a threaded post with `not_supported` rather than flattening it. The delivery is recorded against the run. Non-reversible.' },
-					{ value: 'ansible_playbook', desc: 'Run the snippet’s YAML playbook against an inventory device (environment-gated) or a literal host. Linux worker with ansible-playbook only.' },
+					{ value: 'ansible_playbook', desc: 'Run the snippet’s YAML playbook against inventory devices only (environment-gated): `hosts`/`device` name inventory devices, and `host` is an inventory device’s IP, never a literal address outside inventory. Every target needs a pinned SSH host-key fingerprint, verified before the play starts (`host_key_unverified` otherwise). Linux worker with ansible-playbook only.' },
 					{ value: 'netconf / snmp_v3', desc: 'Reserved stubs: the types exist so shared workflows validate, and fail with not_implemented until a client library lands.' }
 				]
 			},
@@ -425,7 +425,7 @@ export const workflows: DocSection[] = [
 				kind: 'note',
 				tone: 'warning',
 				title: 'A trigger fires as its creator',
-				text: 'A cron or webhook run executes as the user who **created** the trigger, with that user\'s current role and permissions — not as whoever edited it last. That identity is also what a step calling Nashira\'s own API (`${secret:session:current:jwt}`) authenticates with. If the creator has been deleted or deactivated, the run is anonymous and such calls fail with 401.'
+				text: 'A cron or webhook run executes as the user who **created** the trigger, with that user\'s current role and permissions — not as whoever edited it last. That identity is also what a step calling Nashira\'s own API (`${secret:session:current:jwt}`) authenticates with. If the creator has been deleted or deactivated, the run is anonymous and such calls fail with 401. When anything the run executes (the trigger, the workflow, a snippet or a subflow) was last saved by someone other than the creator, the run acts for others: it runs with no more than the lowest role among those authors, uses only shared connections and grants, and is not lent the session token, so a step that calls Nashira\'s own API fails with `secret_access_denied` before anything is sent.'
 			},
 			{ kind: 'heading', text: 'Calling a webhook trigger' },
 			{

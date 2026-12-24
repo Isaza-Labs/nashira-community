@@ -105,7 +105,8 @@ public sealed class CallApprovalService
         if (!_user.IsAuthenticated) throw new NotFoundException("approval not found");
         var row = await _db.CallApprovals.AsNoTracking().FirstOrDefaultAsync(a => a.ApprovalId == approvalId, ct);
         if (row is null) throw new NotFoundException("approval not found");
-        if (row.RequesterUserId != _user.UserId)
+        // A principal acting for others (a run's loopback token) is not the requester, whatever id it names.
+        if (_user.ActsForOthers || row.RequesterUserId != _user.UserId)
         {
             await RefusalAuditAsync(row, HybridAuditEvents.Approval.Mismatch, "other_requester", ct);
             throw new NotFoundException("approval not found");
@@ -510,10 +511,15 @@ public static class ArgsPreview
     /// <summary>
     /// The preview an approval is asked for: the whole of it, or false when it would exceed <see cref="MaxChars"/>.
     /// A call whose arguments cannot be shown in full is not approvable (what the approver does not see must not run).
+    /// Rendered from the arguments as the conversation records redact them (<c>ToolTelemetry.RedactedArguments</c>,
+    /// as the hub preview is): a write-only or authentication-container value (a secret's <c>value</c>, an
+    /// <c>auth_config</c>'s value slot, a credential-named header), and one inside a JSON document sent as a string, is
+    /// never persisted with the approval or streamed on its card. The approval itself binds the canonical arguments'
+    /// hash, not this preview.
     /// </summary>
     public static bool TryForApproval(JsonElement args, out string preview)
     {
-        preview = Render(args);
+        preview = Render(Conversation.ToolTelemetry.RedactedArguments(args));
         return preview.Length <= MaxChars;
     }
 
@@ -601,22 +607,40 @@ public static class ArgsPreview
 /// <summary>Strings that look like credentials, wherever they appear. One list for previews and screening.</summary>
 public static class CredentialShapes
 {
-    private static readonly TimeSpan Limit = TimeSpan.FromMilliseconds(100);
+    // A bound against pathological input, not a budget for ordinary text: a pattern that runs past it fails closed
+    // (LooksLikeCredential returns true, Redact withholds the text), so a 100 ms bound turned a scheduler or GC pause on
+    // a busy host into a refused call. Ordinary text runs in a small fraction of this.
+    private static readonly TimeSpan Limit = TimeSpan.FromMilliseconds(500);
+
+    // Every shape with no lookaround runs on the non-backtracking engine: linear in the text's length, so an ordinary
+    // multi-kilobyte string (a long credential name, a pasted config) is checked in time rather than refused when the
+    // timeout below fires. With the backtracking engine the URL shape alone was quadratic — every letter of a long run
+    // started a scheme that ran to the run's end before failing on "://". The timeout stays as the bound.
+    private const System.Text.RegularExpressions.RegexOptions Linear = System.Text.RegularExpressions.RegexOptions.NonBacktracking;
 
     private static readonly System.Text.RegularExpressions.Regex[] Patterns =
     [
-        new(@"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b", System.Text.RegularExpressions.RegexOptions.None, Limit),
-        new(@"\bgh[pousr]_[A-Za-z0-9]{20,}", System.Text.RegularExpressions.RegexOptions.None, Limit),
-        new(@"\bxox[abprs]-[A-Za-z0-9-]{10,}", System.Text.RegularExpressions.RegexOptions.None, Limit),
-        new(@"-----BEGIN [A-Z ]*PRIVATE KEY-----", System.Text.RegularExpressions.RegexOptions.None, Limit),
-        new(@"(?i)\b(?:bearer|basic)\s+[A-Za-z0-9._~+/=-]{12,}", System.Text.RegularExpressions.RegexOptions.None, Limit),
-        new(@"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}", System.Text.RegularExpressions.RegexOptions.None, Limit),
-        new(@"\bsk-[A-Za-z0-9]{20,}", System.Text.RegularExpressions.RegexOptions.None, Limit),
-        // key=value secrets inside a connection string or query string (Password=...;  pwd=...&).
-        new(@"(?i)(?<![a-z])(?:password|passwd|pwd|pw|secret|token|api[_-]?key|access[_-]?key|client[_-]?secret|sharedaccesskey|accountkey)\s*[=:]\s*[^\s;&,]+",
+        new(@"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b", Linear, Limit),
+        new(@"\bgh[pousr]_[A-Za-z0-9]{20,}", Linear, Limit),
+        new(@"\bxox[abprs]-[A-Za-z0-9-]{10,}", Linear, Limit),
+        // A private key's whole PEM block, header through END line: Redact replaces all of it, not just the armor (the
+        // body is the key). With no END line, the header and every following line that is key body (base64 or
+        // base64url, optionally indented) or an encrypted key's Proc-Type/DEK-Info header; text on the header's own
+        // line, and the first line that is not key body, are kept. The lazy run stops at the first END line, so each
+        // attempt is linear; the laziness and the lookahead need the backtracking engine.
+        new(@"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----(?:[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----|(?:(?:\r\n|\n|\r)[ \t]*(?:(?:Proc-Type|DEK-Info):[^\r\n]*|[A-Za-z0-9+/=_\-]*)[ \t]*(?=[\r\n]|\z))*)",
             System.Text.RegularExpressions.RegexOptions.None, Limit),
+        new(@"(?i)\b(?:bearer|basic)\s+[A-Za-z0-9._~+/=-]{12,}", Linear, Limit),
+        new(@"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}", Linear, Limit),
+        new(@"\bsk-[A-Za-z0-9]{20,}", Linear, Limit),
+        // key=value secrets inside a connection string or query string (Password=...;  pwd=...&). The lookbehind needs
+        // the backtracking engine; every attempt starts with a fixed keyword, so it stays linear too. Compiled: the
+        // interpreter needs about the whole time limit for a megabyte of ordinary text (every letter of the keywords'
+        // first characters starts an attempt), so such a text was withheld whenever the machine was a little slow.
+        new(@"(?i)(?<![a-z])(?:password|passwd|pwd|pw|secret|token|api[_-]?key|access[_-]?key|client[_-]?secret|sharedaccesskey|accountkey)\s*[=:]\s*[^\s;&,]+",
+            System.Text.RegularExpressions.RegexOptions.Compiled, Limit),
         // user:password@ in a URL.
-        new(@"[a-z][a-z0-9+.-]*://[^/\s:@]+:[^/\s@]+@", System.Text.RegularExpressions.RegexOptions.IgnoreCase, Limit),
+        new(@"[a-z][a-z0-9+.-]*://[^/\s:@]+:[^/\s@]+@", System.Text.RegularExpressions.RegexOptions.IgnoreCase | Linear, Limit),
     ];
 
     /// <summary>
@@ -637,11 +661,14 @@ public static class CredentialShapes
     }
 
     /// <summary>True when the text matches a credential shape, or is too costly to check (fail closed).</summary>
-    public static bool LooksLikeCredential(string s)
+    public static bool LooksLikeCredential(string s) => LooksLikeCredential(s, Patterns);
+
+    // The patterns as a parameter so the fail-closed timeout path can be exercised with one that times out.
+    internal static bool LooksLikeCredential(string s, IEnumerable<System.Text.RegularExpressions.Regex> patterns)
     {
         try
         {
-            return Patterns.Any(p => p.IsMatch(s));
+            return patterns.Any(p => p.IsMatch(s));
         }
         catch (System.Text.RegularExpressions.RegexMatchTimeoutException)
         {

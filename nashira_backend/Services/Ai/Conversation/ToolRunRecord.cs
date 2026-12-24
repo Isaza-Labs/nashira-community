@@ -39,7 +39,11 @@ public static class ToolRunRecord
                 c.Name,
                 c.Ok,
                 Clip(ToolTelemetry.Redact(c.Arguments, MaxArgsChars * 4)?.ToJsonString(), MaxArgsChars),
-                c.Untrusted ? null : Clip(c.Result.ValueKind is System.Text.Json.JsonValueKind.Undefined ? null : c.Result.GetRawText(),
+                // Screened before it is clipped (secret-named fields, credential shapes, high-entropy tokens), as the
+                // turn's telemetry is: a value cut in half by the clip would no longer be recognised.
+                c.Untrusted ? null : Clip(c.Result.ValueKind is System.Text.Json.JsonValueKind.Undefined
+                        ? null
+                        : Enforcement.ResultScreening.Sanitize(c.Result).GetRawText(),
                     MaxResultChars),
                 Trusted: !c.Untrusted))
             .ToList();

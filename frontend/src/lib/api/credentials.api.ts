@@ -32,7 +32,7 @@ export type Credential = {
 	clientId: string | null;
 	tokenUrl: string | null;
 	scopes: string | null;
-	/** One entry per line (IP, CIDR network or exact hostname); null = not restricted. */
+	/** One entry per line (IP, CIDR network or exact hostname); null = no host: never sent to a device (fails closed). */
 	allowedHosts: string | null;
 	operatorAssignable: boolean;
 	createdAt: string;
@@ -61,7 +61,7 @@ export interface CredentialPayload {
 	clientSecret: string;
 	tokenUrl: string;
 	scopes: string;
-	/** Newline/comma separated; blank = not restricted (clears it on update). */
+	/** Newline/comma separated; blank = no host: never sent to a device (fails closed; clears it on update). */
 	allowedHosts: string;
 	operatorAssignable: boolean;
 }

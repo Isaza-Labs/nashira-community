@@ -8,6 +8,7 @@ using nashira_backend.Services.Integration;
 using nashira_backend.Services.Net;
 using nashira_backend.Services.Workflow;
 using nashira_backend.Services.Ai.Enforcement;
+using nashira_backend.Services.Ai.RestExecutor;
 
 namespace nashira_backend.Services.Worker.Handlers;
 
@@ -151,9 +152,15 @@ public sealed class IntegrationActionSnippetHandler : ISnippetHandler
         if (!action.Enabled)
             return SnippetResult.Fail($"action '{action.Name}' is disabled on '{integration.Name}'", "disabled");
 
-        // Build the URL from the catalogued path.
-        var baseUrl = (await _secrets.SubstituteAsync(integration.BaseUrl ?? string.Empty, ct)).TrimEnd('/');
-        if (baseUrl.Length == 0)
+        // Build the URL from the catalogued path, as the REST executor builds it.
+        // Each reference resolved once; what it resolved to is recorded on the request below, so a response that echoes
+        // the request line has it masked. A value resolved into the base URL's query is percent-encoded there (it stays
+        // one query value whatever characters it holds), and the base URL is not trimmed as a whole: a "/" ending its
+        // query belongs to the query.
+        var baseUrlSecrets = new List<string>();
+        var baseUrl = await SecretResolver.SubstituteUrlRecordingAsync(
+            _secrets, integration.BaseUrl ?? string.Empty, allowSessionRefs: false, baseUrlSecrets, ct);
+        if (baseUrl.Trim().TrimEnd('/').Length == 0)
             return SnippetResult.Fail($"integration '{integration.Name}' has no base_url", "not_configured");
 
         // `params` / `query` are the contract's keys (workflow.v1 snippets/SPEC.md);
@@ -171,7 +178,8 @@ public sealed class IntegrationActionSnippetHandler : ISnippetHandler
             return SnippetResult.Fail(
                 $"action '{action.Name}' needs params for {string.Join(", ", unresolved)}", "bad_input");
 
-        var url = baseUrl + (path.StartsWith('/') ? path : "/" + path) + Query(queryParams);
+        // The base path and the action's path joined, then the base URL's own query, the path's and the parameters'.
+        var url = RestOperationExecutor.CombineUrl(baseUrl.Trim(), path, QueryPairs(queryParams));
 
         try
         {
@@ -187,13 +195,16 @@ public sealed class IntegrationActionSnippetHandler : ISnippetHandler
 
         using var message = new HttpRequestMessage(new HttpMethod(action.Method), url);
         message.Headers.TryAddWithoutValidation("Accept", "application/json");
+        foreach (var value in baseUrlSecrets) AppliedAuthMaterial.RecordUrlValue(message, value);
 
         if (input.TryGetProperty("body", out var body)
             && body.ValueKind is JsonValueKind.Object or JsonValueKind.Array)
         {
             // Resolve refs in the body too: a payload may legitimately carry a
             // ${secret:...} for a field the API expects.
-            var text = await _secrets.SubstituteAsync(body.GetRawText(), ct);
+            var bodySecrets = new List<string>();
+            var text = await SecretResolver.SubstituteRecordingAsync(_secrets, body.GetRawText(), allowSessionRefs: false, bodySecrets, ct);
+            AppliedAuthMaterial.RecordAll(message, bodySecrets);
             message.Content = new StringContent(text, Encoding.UTF8, "application/json");
         }
 
@@ -254,9 +265,26 @@ public sealed class IntegrationActionSnippetHandler : ISnippetHandler
             // cut-back (TruncatedText), and the rest is withheld; it is then screened as every result is.
             using var response = await client.SendGuardedAsync(message, HttpCompletionOption.ResponseHeadersRead, cts.Token, ct);
             var (raw, truncated) = await Ai.RestExecutor.RestOperationExecutor.ReadBoundedAsync(response.Content, ResultScreening.MaxResultChars, cts.Token);
-            var kept = truncated && TruncatedText.Textual(response.Content.Headers.ContentType?.MediaType) ? TruncatedText.SafePrefix(raw) : null;
+            // What was attached to authenticate the request (the integration's credential under any header name, an
+            // OAuth token, resolved references in the base URL and body, credential-named static headers), masked out
+            // of the response as the REST executor masks it: on the whole cut text before it is cut back (an ending
+            // that starts one of those values is dropped), and in the body and headers in every form an upstream can
+            // echo it in. A step that used no stored material is not withheld, so this is what keeps it out.
+            var applied = Ai.RestExecutor.RestOperationExecutor.AppliedSecretMaterial(message);
+            var echoForms = SecretRedactor.EchoForms(applied);
+            var kept = truncated && TruncatedText.Textual(response.Content.Headers.ContentType?.MediaType)
+                ? Ai.RestExecutor.RestOperationExecutor.CutBack(SecretRedactor.RedactCut(raw, applied), applied)
+                : null;
             var code = (int)response.StatusCode;
             var ok = code is >= 200 and < 400;
+            // A body that does not decode (an escaped unpaired surrogate) is withheld whole by RedactedBody, never
+            // thrown: the step keeps the HTTP outcome it got. A plain-text body is held to the text cap once every
+            // masking pass is done (HoldTextToCap): masking and the cut-back can lengthen what the cap let through.
+            var isText = false;
+            var shownBody = Ai.RestExecutor.RestOperationExecutor.RedactedBody(truncated
+                ? Ai.RestExecutor.RestOperationExecutor.CutBody(kept)
+                : TryParse(raw, applied, out isText), echoForms);
+            if (isText) shownBody = HoldTextToCap(shownBody, applied);
 
             _logger.LogInformation(
                 "workflow.integration_action integration={Integration} action={Action} status={Status}",
@@ -272,10 +300,8 @@ public sealed class IntegrationActionSnippetHandler : ISnippetHandler
                     method = action.Method,
                     status_code = code,
                     success = ok,
-                    body = truncated
-                        ? JsonSerializer.SerializeToElement(new { raw = (kept ?? string.Empty) + Ai.RestExecutor.RestOperationExecutor.TruncatedMarker })
-                        : TryParse(raw),
-                    headers = ResponseHeaders(response),
+                    body = shownBody,
+                    headers = ResponseHeaders(response, echoForms),
                 }),
                 Error = ok ? string.Empty : $"HTTP {code}",
                 ErrorCode = ok ? null : "http_" + code,
@@ -397,30 +423,33 @@ public sealed class IntegrationActionSnippetHandler : ISnippetHandler
         && await _gate.IsHiddenAsync(new HubToolCall(new ConnectionRef(Data.Models.ConnectionKind.Api, i.IntegrationId, i.Name, i.OwnerUserId,
             i.Visibility, i.TrustState, i.Origin, i.Enabled), string.Empty, default, string.Empty, default), ct);
 
-    private static string Query(JsonElement queryParams)
+    // The query parameters, unencoded (CombineUrl encodes each name and value); a null one is left out.
+    private static List<KeyValuePair<string, string>> QueryPairs(JsonElement queryParams)
     {
-        if (queryParams.ValueKind != JsonValueKind.Object) return string.Empty;
-        var parts = new List<string>();
+        var parts = new List<KeyValuePair<string, string>>();
+        if (queryParams.ValueKind != JsonValueKind.Object) return parts;
         foreach (var p in queryParams.EnumerateObject())
         {
             if (p.Value.ValueKind is JsonValueKind.Null or JsonValueKind.Undefined) continue;
             var value = p.Value.ValueKind == JsonValueKind.String ? p.Value.GetString() : p.Value.ToString();
-            parts.Add($"{Uri.EscapeDataString(p.Name)}={Uri.EscapeDataString(value ?? string.Empty)}");
+            parts.Add(KeyValuePair.Create(p.Name, value ?? string.Empty));
         }
-        return parts.Count == 0 ? string.Empty : "?" + string.Join("&", parts);
+        return parts;
     }
 
     // The contract's portable output carries the response headers beside the body.
-    private static Dictionary<string, string> ResponseHeaders(HttpResponseMessage response)
+    private static Dictionary<string, string> ResponseHeaders(HttpResponseMessage response, IReadOnlyCollection<string> echoForms)
     {
         var headers = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-        foreach (var h in response.Headers) headers[h.Key] = string.Join(", ", h.Value);
-        foreach (var h in response.Content.Headers) headers[h.Key] = string.Join(", ", h.Value);
+        foreach (var h in response.Headers) headers[h.Key] = SecretRedactor.Redact(string.Join(", ", h.Value), echoForms) ?? string.Empty;
+        foreach (var h in response.Content.Headers) headers[h.Key] = SecretRedactor.Redact(string.Join(", ", h.Value), echoForms) ?? string.Empty;
         return headers;
     }
 
-    private static JsonElement TryParse(string raw)
+    // isText: the body is not JSON and was returned as { text } (held to the text cap by HoldTextToCap once masked).
+    private static JsonElement TryParse(string raw, IReadOnlyCollection<string> applied, out bool isText)
     {
+        isText = false;
         if (string.IsNullOrWhiteSpace(raw)) return JsonSerializer.SerializeToElement(new { });
         try
         {
@@ -432,9 +461,48 @@ public sealed class IntegrationActionSnippetHandler : ISnippetHandler
             // Not JSON (an HTML error page, a plain-text body). Keep it addressable
             // instead of discarding the only diagnostic the upstream gave. Capped through the shared cut-back, never a
             // raw slice: a cut through a secret leaves nothing of it for the screening that follows to miss.
-            var (text, cut) = TruncatedText.Capped(raw, MaxTextChars);
+            // Every complete occurrence of the request's material is masked BEFORE the text is capped, whatever its
+            // length: the cap then holds for what is shown (a text within the cap that repeats a short value would
+            // otherwise grow past it as each occurrence becomes the longer marker), and it cannot leave the start of an
+            // echoed credential that no longer matches it whole. Only when the cap actually cut it is the cut text cut
+            // back (CutBack: what the cut left at the end that starts one of them is dropped, the safe prefix kept). The
+            // text is complete here, so nothing is trimmed from its end before the cap: a body ending in "B" (the start
+            // of "Bearer …") is not a cut and keeps its last character.
+            isText = true;
+            var masked = SecretRedactor.Redact(raw, SecretRedactor.EchoForms(applied)) ?? raw;
+            var (text, cut) = TruncatedText.Capped(masked, MaxTextChars);
+            if (cut) text = Ai.RestExecutor.RestOperationExecutor.CutBack(text, applied) ?? string.Empty;
             return JsonSerializer.SerializeToElement(new { text = cut ? text + Ai.RestExecutor.RestOperationExecutor.TruncatedMarker : text });
         }
+    }
+
+    /// <summary>
+    /// The { text } body as shown, held to <see cref="MaxTextChars"/> once every masking pass is done. Masking can
+    /// lengthen it after the cap was applied: each occurrence of a short applied value becomes the longer marker, a value
+    /// that is part of the marker text ("dact") is found again inside the markers by RedactedBody's pass, and the
+    /// cut-back's JSON reading writes a secret-named field's short value as the quoted marker (JSON Lines). A text past
+    /// the cap is cut again from what is shown (its marker set aside), with the same safe cut-back (CutBack: what the cut
+    /// leaves at the end that starts a secret is dropped, and the kept text masked again until a pass changes nothing),
+    /// as many times as that lengthens it again, and marked. One that still does not fit is withheld whole (an empty
+    /// text, marked as cut): never shown past the cap, never unmarked when shortened. Anything else is returned as it is.
+    /// </summary>
+    internal static JsonElement HoldTextToCap(JsonElement body, IReadOnlyCollection<string> applied)
+    {
+        const string marker = Ai.RestExecutor.RestOperationExecutor.TruncatedMarker;
+        if (body.ValueKind != JsonValueKind.Object || !body.TryGetProperty("text", out var shown) || shown.ValueKind != JsonValueKind.String)
+            return body;
+        var text = shown.GetString()!;
+        var marked = text.EndsWith(marker, StringComparison.Ordinal);
+        if (text.Length <= MaxTextChars || marked && text.Length - marker.Length <= MaxTextChars) return body;
+
+        if (marked) text = text[..^marker.Length];
+        for (var round = 0; round < 4 && text.Length > MaxTextChars; round++)
+        {
+            var (capped, cut) = TruncatedText.Capped(text, MaxTextChars);
+            text = cut ? Ai.RestExecutor.RestOperationExecutor.CutBack(capped, applied) ?? string.Empty : capped;
+        }
+        if (text.Length > MaxTextChars) text = string.Empty;
+        return JsonSerializer.SerializeToElement(new { text = text + marker });
     }
 
     private static string? Str(JsonElement e, string k) =>

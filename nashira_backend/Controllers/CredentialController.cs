@@ -71,7 +71,7 @@ public class CredentialController : ControllerBase
     [EnableRateLimiting(RateLimitingConfiguration.WriteNormal)]
     public async Task<ActionResult<CredentialResponse>> Post([FromBody] CreateCredential dto, CancellationToken ct)
     {
-        if (string.IsNullOrWhiteSpace(dto.Name)) throw new ValidationException("name is required");
+        if (!CredentialRules.IsValidName(dto.Name)) throw new ValidationException("name is required");
 
         if (await _db.Credentials.AnyAsync(c => c.Name == dto.Name.Trim() && c.IsActive, ct))
             throw new ConflictException("a credential with this name already exists", "credential_name_taken");

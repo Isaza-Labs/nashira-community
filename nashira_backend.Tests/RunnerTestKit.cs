@@ -89,6 +89,10 @@ internal sealed class RunnerTestKit : IAsyncDisposable
     public Task RunAsync(string message = "hello", CancellationToken ct = default) =>
         Runner.RunAsync(new AgentTurnRequest(null, message), Sink, ct);
 
+    /// <summary>A turn the user sent with these tools approved (governance C confirmations).</summary>
+    public Task RunApprovedAsync(params string[] approvals) =>
+        Runner.RunAsync(new AgentTurnRequest(null, "hello", Approvals: approvals), Sink, default);
+
     public async Task<AgentTurn> StoredTurnAsync() => Assert.Single(await Db.AgentTurns.ToListAsync());
 
     public ValueTask DisposeAsync() => Db.DisposeAsync();
@@ -255,13 +259,28 @@ internal sealed class RecordingSink(TimeSpan textDelay = default, TimeSpan toolR
         Text.Add(delta);
         if (textDelay > TimeSpan.Zero) await Task.Delay(textDelay, CancellationToken.None);
     }
-    public Task ToolStartAsync(string name, JsonElement args, CancellationToken ct) => Task.CompletedTask;
+    // Every tool_start and tool_result event as the browser would get it: the name, and the arguments / the result
+    // exactly as sent.
+    public List<(string Name, string Args)> ToolStarts { get; } = [];
+    public List<(string Name, string Result)> ToolResultEvents { get; } = [];
+    public Task ToolStartAsync(string name, JsonElement args, CancellationToken ct)
+    {
+        ToolStarts.Add((name, args.ValueKind == JsonValueKind.Undefined ? "" : args.GetRawText()));
+        return Task.CompletedTask;
+    }
     public async Task ToolResultAsync(string name, ToolCallOutput output, CancellationToken ct)
     {
         ToolResults.Add(name);
+        ToolResultEvents.Add((name, JsonSerializer.Serialize(new { success = output.Success, result = output.Result })));
         if (toolResultDelay > TimeSpan.Zero) await Task.Delay(toolResultDelay, CancellationToken.None);
     }
-    public Task ConfirmationRequiredAsync(string name, JsonElement args, string tier, CancellationToken ct) => Task.CompletedTask;
+    // Every confirmation_required event (by tool name) as the browser would get it: the arguments exactly as sent.
+    public List<(string Name, string Args, string Tier)> Confirmations { get; } = [];
+    public Task ConfirmationRequiredAsync(string name, JsonElement args, string tier, CancellationToken ct)
+    {
+        Confirmations.Add((name, args.ValueKind == JsonValueKind.Undefined ? "" : args.GetRawText(), tier));
+        return Task.CompletedTask;
+    }
 
     // Exact-call approvals the turn paused on, in order.
     public List<nashira_backend.Services.Ai.Enforcement.ApprovalTicket> Approvals { get; } = [];

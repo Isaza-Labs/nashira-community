@@ -5,6 +5,7 @@ using Microsoft.Extensions.Options;
 using Microsoft.IdentityModel.Tokens;
 using nashira_backend.Configuration;
 using nashira_backend.Data.Models;
+using nashira_backend.Services.Identity;
 
 namespace nashira_backend.Services.Auth;
 
@@ -33,6 +34,11 @@ public class JwtTokenService : IJwtTokenService
     public string CreateAccessToken(
         Guid userId, string username,
         IEnumerable<string> roles, out DateTime expiresAt)
+        => CreateAccessToken(userId, username, roles, actsForOthers: false, out expiresAt);
+
+    public string CreateAccessToken(
+        Guid userId, string username,
+        IEnumerable<string> roles, bool actsForOthers, out DateTime expiresAt)
     {
         var now = DateTime.UtcNow;
         expiresAt = now.AddMinutes(_options.AccessTokenMinutes);
@@ -46,6 +52,8 @@ public class JwtTokenService : IJwtTokenService
             new(ClaimTypes.Name, username),
             new("preferred_username", username),
         };
+        // The run this token is minted for runs content another user wrote: whoever authenticates with it is too.
+        if (actsForOthers) claims.Add(new Claim(CurrentUser.ActsForOthersClaim, "true"));
         // One Role claim per role so the role-based policies see every role held.
         foreach (var role in roles)
             if (!string.IsNullOrWhiteSpace(role))

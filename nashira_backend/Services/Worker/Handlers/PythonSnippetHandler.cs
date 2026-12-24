@@ -325,7 +325,7 @@ public sealed class PythonSnippetHandler : ISnippetHandler
             case JsonValueKind.String:
                 var raw = el.GetString() ?? string.Empty;
                 writer.WriteStringValue(
-                    raw.Contains("${secret:", StringComparison.Ordinal)
+                    raw.Contains("${secret:", StringComparison.OrdinalIgnoreCase)
                         ? await SubstituteTrackedAsync(raw, secrets, ct)
                         : raw);
                 break;

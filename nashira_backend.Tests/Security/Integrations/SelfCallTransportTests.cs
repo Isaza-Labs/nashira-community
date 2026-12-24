@@ -106,7 +106,11 @@ public class SelfCallTransportTests
             NullLogger<RestOperationExecutor>.Instance);
 
         var empty = JsonSerializer.SerializeToElement(new { });
-        await executor.ExecuteAsync("get_status", empty, empty, default, CancellationToken.None);
+        var result = await executor.ExecuteAsync("get_status", empty, empty, default, CancellationToken.None);
+
+        // The call itself first: a refusal (or any failure before a client is chosen) shows its own reason here, not
+        // an empty list of clients below.
+        Assert.True(result.Success, $"{result.ErrorCode}: {result.Error}");
 
         Assert.Equal([expected], factory.Names);
     }
@@ -140,7 +144,11 @@ public class SelfCallTransportTests
             NullLogger<RestOperationExecutor>.Instance);
 
         var empty = JsonSerializer.SerializeToElement(new { });
-        await executor.ExecuteAsync("get_status", empty, empty, default, CancellationToken.None);
+        var result = await executor.ExecuteAsync("get_status", empty, empty, default, CancellationToken.None);
+
+        // The call itself first: a refusal (or any failure before a client is chosen) shows its own reason here, not
+        // an empty list of clients below.
+        Assert.True(result.Success, $"{result.ErrorCode}: {result.Error}");
 
         Assert.Equal([expected], factory.Names);
     }

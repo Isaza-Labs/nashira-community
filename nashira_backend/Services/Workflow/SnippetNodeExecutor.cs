@@ -409,6 +409,14 @@ public sealed class SnippetNodeExecutor : INodeExecutor
             var result = SnippetResult.Fail(ex.Message, ex.Code);
             return redactOutput || secrets.HasResolvedMaterial ? StepOutputPrivacy.Withhold(result) : result;
         }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            // The caller's cancellation (the run cancelled, a parent subflow cancelled): it is not this step's failure,
+            // and the walk above observes the same token — let it through, as the handler did, rather than recording
+            // a failed step (and running its failure branch) for a run nobody wants any more. A cancellation the
+            // handler raised on its own (an internal timeout) is not the caller's: it falls through to the failure below.
+            throw;
+        }
         catch (Exception ex)
         {
             // A handler that throws is a bug in the handler, not a workflow failure

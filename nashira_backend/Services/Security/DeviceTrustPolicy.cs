@@ -119,8 +119,8 @@ public static class DeviceTrustPolicy
     // R5. `credential` is the device's active linked credential, or null. No
     // OperatorAssignable delegation here, unlike R1/R4: in an SSH step Nashira sends
     // the password and the step author never sees it, but a playbook is code the step
-    // author wrote and it receives the password as a variable (`ansible_password`,
-    // ANSIBLE_SSH_PASS) it can print. A scope bounds where a secret is sent, not who
+    // author wrote and it receives the password as a variable (`ansible_password`) it
+    // can print. A scope bounds where a secret is sent, not who
     // can read it, so it cannot make this safe.
     public static string? PlaybookCredentialRefusal(ICurrentUser user, Credential? credential, string deviceName)
     {
@@ -133,9 +133,15 @@ public static class DeviceTrustPolicy
     // re-addressing) is a validation error rather than a run-time surprise. Only
     // checked when the link or the address actually changes, so a device left outside
     // a scope an Admin later narrowed can still be edited otherwise.
+    //
+    // An UNSCOPED credential is not reported here, deliberately: since CredentialScope
+    // fails closed (a blank scope covers nothing) such a link is inert — every send-time
+    // check refuses it — and refusing the link itself would stop Admins from wiring a
+    // device before scoping its credential. Linking stays an Admin decision (R1).
     public static string? ScopeMismatch(Credential? finalCredential, string? finalAddress)
     {
-        if (finalCredential is null || CredentialScope.Permits(finalCredential, finalAddress)) return null;
+        if (finalCredential is null || !CredentialScope.IsScoped(finalCredential)
+            || CredentialScope.Permits(finalCredential, finalAddress)) return null;
         return $"credential '{finalCredential.Name}' is not allowed for address '{finalAddress?.Trim()}': "
                + "it is outside that credential's allowed hosts, so the device could never connect with it";
     }

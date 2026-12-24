@@ -85,10 +85,12 @@ public sealed class PermissionCatalog : IPermissionCatalog
     {
         var result = Domains().Select(d => (d, false)).ToList();
         var signedIn = _user.IsAuthenticated;
-        var callerId = signedIn ? _user.UserId : Guid.Empty;
-        static bool HiddenRow(string origin, string visibility, Guid? owner, bool signedIn, Guid callerId) =>
+        // Owned means owned by the caller as ConnectionAccess decides it: a caller acting for others owns nothing, so
+        // the owner-only connections of the user it runs as stay hidden.
+        var callerId = Enforcement.ConnectionAccess.OwnerIdentity(_user);
+        static bool HiddenRow(string origin, string visibility, Guid? owner, bool signedIn, Guid? callerId) =>
             origin == Data.Models.ConnectionOrigin.Hub
-            && !(signedIn && (visibility == Data.Models.ConnectionVisibility.Shared || owner == callerId));
+            && !(signedIn && (visibility == Data.Models.ConnectionVisibility.Shared || (callerId is { } me && owner == me)));
 
         var integrations = await _db.Integrations.AsNoTracking()
             .Where(i => includeDeleted || i.IsActive)

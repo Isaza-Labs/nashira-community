@@ -7,6 +7,7 @@ using nashira_backend.Data.Db;
 using nashira_backend.Data.DTos;
 using nashira_backend.Exceptions;
 using nashira_backend.Services.Common;
+using nashira_backend.Services.Ai.Enforcement;
 using nashira_backend.Services.Identity;
 using nashira_backend.Services.Scheduler;
 using nashira_backend.Services.Security;
@@ -275,9 +276,11 @@ public class WorkflowTriggerController : ControllerBase
     // Admin passes.
     private void RequireOwnerOrAdmin(TriggerEntity row, string action)
     {
-        if (!_user.IsAuthenticated) throw new ForbiddenException(OwnerMessage(action), OwnerRequiredCode);
+        // A principal acting for others is neither the creator nor an Admin here, whatever its token names: the
+        // secret would let the author of the content it runs fire runs as the trigger's creator.
+        if (!_user.IsAuthenticated || _user.ActsForOthers) throw new ForbiddenException(OwnerMessage(action), OwnerRequiredCode);
         if (_user.Roles.Contains("admin", StringComparer.Ordinal)) return;
-        if (row.CreatedBy is { } creator && creator == _user.UserId) return;
+        if (row.CreatedBy is { } creator && ConnectionAccess.OwnerIdentity(_user) == creator) return;
         throw new ForbiddenException(OwnerMessage(action), OwnerRequiredCode);
     }
 
