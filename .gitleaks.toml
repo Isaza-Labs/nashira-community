@@ -25,3 +25,44 @@ targetRules = ["generic-api-key"]
 condition = "AND"
 paths = ['''^nashira_backend\.Tests/(MessagingSigningSecretHttpTests|InventoryTokenRefTests)\.cs$''']
 regexes = ['''^(0123456789abcdef){2}(01234567)?$''']
+
+# Synthetic fixtures in the NOCA phase 0 tests. Each entry is pinned to the rule,
+# the file, the commit that added the line and the exact matched value.
+[[allowlists]]
+description = "Synthetic JWT-shaped string in NOCA phase 0 review tests"
+targetRules = ["jwt"]
+condition = "AND"
+commits = ["0f47de30bbbd9d4c22829c6375df8d7227b741ae"]
+paths = ['''^nashira_backend\.Tests/NocaPhase0PrReviewFix13Tests\.cs$''']
+regexes = ['''^eyJhbGciOiJIUzI1NiJ9\.eyJzdWIiOiJ0ZXN0In0\.c2lnbmF0dXJlLXZhbHVl$''']
+
+[[allowlists]]
+description = "Canary value in NOCA phase 0 canary invariant tests"
+targetRules = ["generic-api-key"]
+condition = "AND"
+commits = [
+  "199d7f4e9dfe0febbd0c9d997ae8910e49ad52e8",
+  "24b69edb08899008396fe102a16a78528664bf82",
+]
+paths = ['''^nashira_backend\.Tests/NocaPhase0CanaryInvariantTests\.cs$''']
+regexes = ['''^NOCA-CANARY-7f3c1e9a2b5d$''']
+
+[[allowlists]]
+description = "Truncated PEM fixtures assembled from constants in NOCA phase 0 review tests"
+targetRules = ["private-key"]
+condition = "AND"
+commits = ["199d7f4e9dfe0febbd0c9d997ae8910e49ad52e8"]
+paths = ['''^nashira_backend\.Tests/NocaPhase0PrReviewFix2Tests\.cs$''']
+regexes = [
+  '''^-----BEGIN [O]PENSSH PRIVATE KEY-----\\n" \+ PemLine1 \+ "\\n" \+ PemLine2 \+ "\\n" \+ PemShortLast \+ "\\n-----END OPENSSH PRIVATE KEY-----$''',
+  '''^-----BEGIN [R]SA PRIVATE KEY-----\\nProc-Type: 4,ENCRYPTED\\nDEK-Info: AES-128-CBC,00FF\\n\\n  "\n            \+ PemLine2 \+ "\\n  " \+ PemShortLast \+ "\\nthat was all of it";\n        Assert\.Equal\("key:\\n\[redacted\]\\nthat was all of it", CredentialShapes\.Redact\(headless\)\);\n        Assert\.Equal\("\[redacted\] and words", CredentialShapes\.Redact\("-----BEGIN [R]SA PRIVATE KEY-----$''',
+  '''^-----BEGIN [R]SA PRIVATE KEY-----\\n" \+ PemLine1 \+ "\\n" \+ tiny \+ "\\n-----END RSA PRIVATE KEY-----";\n        string\[\] material = \[pem\];\n\n        var beforeEnd = SecretRedactor\.Redact\(\$"x \{tiny\}\{lineBreak\}-----END RSA PRIVATE KEY-----$''',
+]
+
+[[allowlists]]
+description = "Documentation-style AWS access key ID in NOCA phase 0 regression tests"
+targetRules = ["aws-access-token"]
+condition = "AND"
+commits = ["24b69edb08899008396fe102a16a78528664bf82"]
+paths = ['''^nashira_backend\.Tests/NocaPhase0RegressionTests\.cs$''']
+regexes = ['''^A[K]IAABCDEFGHIJKLMNOP$''']

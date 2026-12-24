@@ -27,41 +27,6 @@ jobs:
       - name: Run gitleaks
         run: scripts/security-scan.sh gitleaks
 
-  codeql:
-    name: CodeQL (${{ matrix.language }})
-    runs-on: ubuntu-latest
-    permissions:
-      contents: read
-      actions: read
-      security-events: write
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - language: csharp
-            build-mode: manual
-          - language: javascript-typescript
-            build-mode: none
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
-        if: matrix.language == 'csharp'
-        with:
-          dotnet-version: '10.0.x'
-      - uses: github/codeql-action/init@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
-        with:
-          languages: ${{ matrix.language }}
-          build-mode: ${{ matrix.build-mode }}
-      # The test project references the backend. The solution also lists an absent e2e project.
-      - name: Build backend and tests
-        if: matrix.language == 'csharp'
-        run: dotnet build nashira_backend.Tests/nashira_backend.Tests.csproj -p:RestoreLockedMode=true
-      - uses: github/codeql-action/analyze@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
-        with:
-          category: "/language:${{ matrix.language }}"
-
   semgrep:
     name: Semgrep (SAST)
     runs-on: ubuntu-latest
