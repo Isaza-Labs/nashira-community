@@ -54,7 +54,7 @@
     <PackageReference Include="Serilog.Enrichers.Thread" Version="4.0.0" />
 
     <!-- Specs (YAML) + JSON Schema (workflow.v1) -->
-    <PackageReference Include="YamlDotNet" Version="16.2.0" />
+    <PackageReference Include="YamlDotNet" Version="18.1.2" />
     <PackageReference Include="JsonSchema.Net" Version="9.2.0" />
 
     <!-- JMESPath for the `transform` snippet (workflow.v1 snippets/SPEC.md). Same
