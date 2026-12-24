@@ -1,0 +1,18 @@
+# Local pre-commit hooks. Install once with:
+#   pip install pre-commit && pre-commit install
+# Then every `git commit` runs these before the commit is created.
+repos:
+  - repo: https://github.com/gitleaks/gitleaks
+    rev: v8.30.1
+    hooks:
+      - id: gitleaks
+        args: ["--config=.gitleaks.toml"]
+
+  - repo: https://github.com/pre-commit/pre-commit-hooks
+    rev: v6.0.0
+    hooks:
+      - id: detect-private-key
+        # These three fixtures contain dummy key markers. Gitleaks still scans them.
+        exclude: '^nashira_backend\.Tests/(IntegrationAuthTests|SshContractTests|ToolTelemetryTests)\.cs$'
+      - id: check-added-large-files
+        args: ["--maxkb=2048"]
