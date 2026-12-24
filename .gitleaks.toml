@@ -1,0 +1,27 @@
+title = "Nashira secret scanning"
+
+[extend]
+useDefault = true
+
+# Scope exceptions to individual rules so directory scans never skip a whole
+# fixture. Documentation and deploy/.env.example need no exceptions.
+[[allowlists]]
+description = "Synthetic AWS identifiers in preview redaction tests"
+targetRules = ["aws-access-token"]
+condition = "AND"
+paths = ['''^nashira_backend\.Tests/Security/Integrations/HubCallHardeningTests\.cs$''']
+regexes = ['''^A(KIA|SIA)HIDDENHIDDEN4242$''']
+
+[[allowlists]]
+description = "Dummy signing key in authentication tests"
+targetRules = ["generic-api-key"]
+condition = "AND"
+paths = ['''^nashira_backend\.Tests/AuthTests\.cs$''']
+regexes = ['''^test-signing-key-that-is-definitely-long-enough-1234567890$''']
+
+[[allowlists]]
+description = "Repeated hex digits in messaging and inventory tests"
+targetRules = ["generic-api-key"]
+condition = "AND"
+paths = ['''^nashira_backend\.Tests/(MessagingSigningSecretHttpTests|InventoryTokenRefTests)\.cs$''']
+regexes = ['''^(0123456789abcdef){2}(01234567)?$''']
