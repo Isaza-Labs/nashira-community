@@ -3,6 +3,7 @@ using System.Text.RegularExpressions;
 using Microsoft.EntityFrameworkCore;
 using nashira_backend.Data.Db;
 using nashira_backend.Data.Models;
+using nashira_backend.Services.Worker;
 using nashira_backend.Services.Worker.Python;
 using nashira_backend.Services.Trace;
 using nashira_backend.Services.Settings;
@@ -164,9 +165,8 @@ public sealed partial class PythonPackageProvisionerHostedService : BackgroundSe
             var install = await InstallAsync(siteDir, spec, ct);
             if (install.Exit != 0)
             {
-                var detail = string.IsNullOrWhiteSpace(install.Stderr) ? install.Stdout : install.Stderr;
                 await MarkFailedAsync(db, module.AllowedPythonModuleId,
-                    $"pip install failed (exit {install.Exit}): {Tail(detail, 1000)}", ct);
+                    InstallFailure(install.Exit, install.Stdout, install.Stderr), ct);
                 _logger.LogWarning(
                     "python.pkg.install.failed id={Id} module={Module} exit={Exit}",
                     module.AllowedPythonModuleId, module.Module, install.Exit);
@@ -224,7 +224,7 @@ public sealed partial class PythonPackageProvisionerHostedService : BackgroundSe
             {
                 await MarkFailedAsync(db, module.AllowedPythonModuleId,
                     $"installed, but '{module.Module}' did not import — check the module name against the "
-                    + $"pip package (pip install pyyaml imports as yaml). {Tail(verify.Stderr, 500)}", ct);
+                    + $"pip package (pip install pyyaml imports as yaml); {ChildProcessOutput.ClassifyImport(verify.Stderr)}", ct);
                 _logger.LogWarning(
                     "python.pkg.verify.failed id={Id} module={Module}",
                     module.AllowedPythonModuleId, module.Module);
@@ -233,9 +233,9 @@ public sealed partial class PythonPackageProvisionerHostedService : BackgroundSe
                 return true;
             }
 
-            var version = verify.Stdout.Trim();
-            await MarkReadyAsync(db, module.AllowedPythonModuleId,
-                string.IsNullOrWhiteSpace(version) ? null : version, ct);
+            // Only a bounded, single-line version string is kept: whatever else the import printed is not stored.
+            var version = InstalledVersion(verify.Stdout, verify.StdoutTruncated);
+            await MarkReadyAsync(db, module.AllowedPythonModuleId, version, ct);
             _logger.LogInformation(
                 "python.pkg.install.ok id={Id} module={Module} version={Version}",
                 module.AllowedPythonModuleId, module.Module, version);
@@ -251,10 +251,13 @@ public sealed partial class PythonPackageProvisionerHostedService : BackgroundSe
         }
         catch (Exception ex)
         {
-            await MarkFailedAsync(db, module.AllowedPythonModuleId, Tail(ex.Message, 500), ct);
+            // The stored row and the trace carry a stable classification; the exception itself goes to the server
+            // log only (it comes from the backend, the database or the file system, never from pip's output).
+            var failure = UnexpectedFailure(ex);
+            await MarkFailedAsync(db, module.AllowedPythonModuleId, failure, ct);
             _logger.LogError(ex, "python.pkg.install.error id={Id} module={Module}",
                 module.AllowedPythonModuleId, module.Module);
-            trace.Fail(ex.Message, new { module = module.Module, spec });
+            trace.Fail(failure, new { module = module.Module, spec });
             return true;
         }
     }
@@ -355,7 +358,8 @@ public sealed partial class PythonPackageProvisionerHostedService : BackgroundSe
         // so there is no shell to inject into either way.
         args.Add(spec);
 
-        return RunAsync(PipExecutable, args, env: null, InstallTimeoutSeconds, ct);
+        // The only run that reaches the network: the operator-listed proxy and CA variables go to it alone.
+        return RunAsync(PipExecutable, args, pythonPath: null, network: true, InstallTimeoutSeconds, ct);
     }
 
     /// <summary>
@@ -417,10 +421,11 @@ public sealed partial class PythonPackageProvisionerHostedService : BackgroundSe
             print(names[0])
             """;
 
-        var env = new Dictionary<string, string> { ["PYTHONPATH"] = targetDir };
         var result = await RunAsync(
-            PythonExecutable, ["-c", Probe, dist], env, timeoutSeconds: 30, ct);
-        if (result.Exit != 0) return null;
+            PythonExecutable, ["-c", Probe, dist], pythonPath: targetDir, network: false, timeoutSeconds: 30, ct);
+        // A probe that could not be confirmed stopped fails the provisioning, not just the discovery.
+        if (result.Lingering) throw new LingeringProcessException();
+        if (result.Exit != 0 || result.StdoutTruncated) return null;
 
         var name = result.Stdout.Trim();
         return ImportNameRegex().IsMatch(name) ? name : null;
@@ -461,54 +466,124 @@ public sealed partial class PythonPackageProvisionerHostedService : BackgroundSe
         // PYTHONPATH rather than -I here: this probe wants to see the target dir, and
         // it runs our own one-line script, not the user's. The snippet sandbox is the
         // one that must stay isolated, and it adds the same dir explicitly instead.
-        var env = new Dictionary<string, string> { ["PYTHONPATH"] = targetDir };
-        var script = $"import {module} as _m; print(getattr(_m, '__version__', ''))";
-        return RunAsync(PythonExecutable, ["-c", script], env, timeoutSeconds: 30, ct);
+        var script = VerifyScript(module);
+        return RunAsync(PythonExecutable, ["-c", script], pythonPath: targetDir, network: false, timeoutSeconds: 30, ct);
     }
 
-    private sealed record ProcessResult(int Exit, string Stdout, string Stderr);
+    /// <param name="Lingering">The process (or something it started) could not be confirmed stopped.</param>
+    internal sealed record ProcessResult(
+        int Exit, string Stdout, string Stderr, bool StdoutTruncated = false, bool Lingering = false);
 
-    private static async Task<ProcessResult> RunAsync(
-        string file, IReadOnlyList<string> args, IReadOnlyDictionary<string, string>? env,
+    /// <summary>A run's processes could not be confirmed stopped; stored as its class name (UnexpectedFailure).</summary>
+    internal sealed class LingeringProcessException() : Exception(LingeringNote);
+
+    /// <summary>The note stored when a run's processes could not be confirmed stopped.</summary>
+    internal const string LingeringNote = ChildProcessOutput.CleanupUnconfirmedMarker + "that the process and everything it started stopped";
+
+    /// <summary>
+    /// A finished run as the provisioner reads it. A run whose processes could not be confirmed stopped is a failure,
+    /// whatever its exit code: a survivor may still be writing into the packages directory.
+    /// </summary>
+    internal static ProcessResult ToResult(ChildProcessExit.Run run, string file, int timeoutSeconds)
+    {
+        if (!run.Started) return new ProcessResult(-1, string.Empty, ChildProcessOutput.CouldNotStartMarker + Path.GetFileName(file));
+        if (!run.Gone) return new ProcessResult(-1, string.Empty, LingeringNote, Lingering: true);
+        if (run.TimedOut) return new ProcessResult(-1, string.Empty, $"{ChildProcessOutput.TimedOutMarker}{timeoutSeconds}s");
+        return new ProcessResult(run.ExitCode, run.Stdout, run.Stderr, run.StdoutTruncated);
+    }
+
+    /// <summary>
+    /// The row's error for a failed pip run: the exit code and a fixed classification of why (see
+    /// ChildProcessOutput.Classify). Nothing pip printed is stored. Shown to Admins.
+    /// </summary>
+    internal static string InstallFailure(int exit, string stdout, string stderr) =>
+        $"pip install failed (exit {exit}): {ChildProcessOutput.Describe(Classify(stdout, stderr))}";
+
+    // stderr first (pip and uv report there, and the backend writes its own markers there), then stdout.
+    internal static ChildProcessOutput.Failure Classify(string stdout, string stderr) =>
+        ChildProcessOutput.Classify(stderr) is var f and not ChildProcessOutput.Failure.Unrecognized
+            ? f
+            : ChildProcessOutput.Classify(stdout);
+
+    /// <summary>The stored text for an exception during provisioning: its class only, never its message.</summary>
+    internal static string UnexpectedFailure(Exception ex) => $"provisioning failed ({ex.GetType().Name})";
+
+    /// <summary>The longest version string kept from the verify probe.</summary>
+    internal const int MaxVersionChars = 64;
+
+    /// <summary>The line the verify probe prints right before the version, so the version is never confused with
+    /// anything the module printed while importing.</summary>
+    internal const string VersionMarker = "@@nashira-installed-version@@";
+
+    /// <summary>
+    /// The verify probe: imports <paramref name="module"/> (a validated identifier), then prints an empty line (ending
+    /// any partial line the import left), the marker, and the version on the line after it, empty when the module
+    /// has no string <c>__version__</c>.
+    /// </summary>
+    internal static string VerifyScript(string module) =>
+        $"import {module} as _m\n"
+        + "_v = getattr(_m, '__version__', '')\n"
+        + "print()\n"
+        + $"print('{VersionMarker}')\n"
+        + "print(_v if isinstance(_v, str) else '')\n";
+
+    /// <summary>
+    /// The installed version from the verify probe's stdout: the line directly after the LAST marker, which must be the
+    /// final line of the output (nothing printed after it), when it is a PEP 440-style version of at most
+    /// <see cref="MaxVersionChars"/> characters. An explicitly empty version is no version: earlier lines are never
+    /// read in its place. Output that was cut, has no marker, or has anything after the version line gives null.
+    /// </summary>
+    internal static string? InstalledVersion(string stdout, bool truncated)
+    {
+        if (truncated || string.IsNullOrEmpty(stdout)) return null;
+        var lines = stdout.Replace("\r\n", "\n", StringComparison.Ordinal).Split('\n').ToList();
+        // print() ends the output with a newline: one trailing empty element.
+        if (lines.Count > 0 && lines[^1].Length == 0) lines.RemoveAt(lines.Count - 1);
+        var marker = lines.FindLastIndex(l => l == VersionMarker);
+        // The marker, then exactly one line (the version, possibly empty), then the end.
+        if (marker < 0 || marker != lines.Count - 2) return null;
+        var version = lines[^1].Trim();
+        return version.Length is > 0 and <= MaxVersionChars && VersionRegex().IsMatch(version) ? version : null;
+    }
+
+    // PEP 440 public versions (optional epoch, release, pre, post, dev, local), case-insensitive, an optional leading v.
+    [GeneratedRegex(
+        @"^v?(?:[0-9]+!)?[0-9]+(?:\.[0-9]+)*(?:[-_.]?(?:a|b|c|rc|alpha|beta|pre|preview)[-_.]?[0-9]*)?(?:-[0-9]+|[-_.]?(?:post|rev|r)[-_.]?[0-9]*)?(?:[-_.]?dev[-_.]?[0-9]*)?(?:\+[a-z0-9]+(?:[-_.][a-z0-9]+)*)?$",
+        RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
+    private static partial Regex VersionRegex();
+
+    // At most this much of each stream is kept (the end of it: pip explains a failure last).
+    internal const int MaxCapturedChars = 256 * 1024;
+
+    /// <summary>
+    /// The complete environment of a pip or probe process: the base allowlist (PATH, locale, TZ, TMPDIR),
+    /// PIP_NO_INPUT=1, PYTHONPATH only for a probe (the target dir), and only for a run that reaches the network the
+    /// proxy and CA variables listed under ChildProcess:PassThrough.
+    /// </summary>
+    internal static Dictionary<string, string> ChildEnvironment(
+        System.Collections.IDictionary hostEnvironment, string? pythonPath, IEnumerable<string>? passThrough) =>
+        ChildProcessEnvironment.Build(ChildProcessSite.PackageProvisioner, hostEnvironment,
+            pythonPath is null ? null : new Dictionary<string, string> { ["PYTHONPATH"] = pythonPath },
+            passThrough);
+
+    internal static ChildProcessStart BuildStartInfo(
+        string file, IReadOnlyList<string> args, System.Collections.IDictionary hostEnvironment, string? pythonPath,
+        IEnumerable<string>? passThrough) =>
+        ChildProcessEnvironment.CreateStartInfo(ChildProcessSite.PackageProvisioner, file, args,
+            ChildEnvironment(hostEnvironment, pythonPath, passThrough), passThrough: passThrough);
+
+    // One deadline covers the child's exit and the end of its output; on the timeout or a shutdown the whole tree is
+    // stopped (ChildProcessExit), so neither pip nor anything it left holding a pipe outlives the run.
+    private async Task<ProcessResult> RunAsync(
+        string file, IReadOnlyList<string> args, string? pythonPath, bool network,
         int timeoutSeconds, CancellationToken ct)
     {
-        var psi = new ProcessStartInfo
-        {
-            FileName = file,
-            RedirectStandardOutput = true,
-            RedirectStandardError = true,
-            UseShellExecute = false,
-            CreateNoWindow = true,
-        };
-        foreach (var a in args) psi.ArgumentList.Add(a);
-        if (env is not null)
-            foreach (var (k, v) in env) psi.Environment[k] = v;
+        var passThrough = network ? ChildProcessEnvironment.ConfiguredPassThrough(_config) : null;
+        var launch = BuildStartInfo(file, args, ChildProcessEnvironment.Host(), pythonPath, passThrough);
 
-        using var proc = new Process { StartInfo = psi };
-        proc.Start();
-        var stdout = proc.StandardOutput.ReadToEndAsync(ct);
-        var stderr = proc.StandardError.ReadToEndAsync(ct);
-
-        using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-        cts.CancelAfter(TimeSpan.FromSeconds(timeoutSeconds));
-        try
-        {
-            await proc.WaitForExitAsync(cts.Token);
-        }
-        catch (OperationCanceledException) when (!ct.IsCancellationRequested)
-        {
-            try { proc.Kill(entireProcessTree: true); } catch { /* already gone */ }
-            return new ProcessResult(-1, string.Empty, $"timed out after {timeoutSeconds}s");
-        }
-
-        return new ProcessResult(proc.ExitCode, await stdout, await stderr);
-    }
-
-    // pip's failure output is long and the useful part is at the end.
-    private static string Tail(string? s, int max)
-    {
-        if (string.IsNullOrWhiteSpace(s)) return string.Empty;
-        s = s.Trim();
-        return s.Length <= max ? s : "…" + s[^max..];
+        var run = await ChildProcessExit.RunAsync(launch, TimeSpan.FromSeconds(timeoutSeconds),
+            new ChildProcessExit.OutputLimit(MaxCapturedChars, KeepTail: true), ct);
+        if (!run.Gone) _logger.LogError("python.pkg.kill_incomplete file={File}", Path.GetFileName(file));
+        return ToResult(run, file, timeoutSeconds);
     }
 }

@@ -841,7 +841,7 @@ public class NocaPhase0ProcessEnvironmentTests
                 Environment.GetEnvironmentVariables(), layout, null, null);
             var psi = AnsiblePlaybookSnippetHandler.StartInfo("/usr/bin/env", [], root, env);
 
-            using var proc = Process.Start(psi)!;
+            using var proc = psi.Start();
             var dump = await proc.StandardOutput.ReadToEndAsync();
             await proc.WaitForExitAsync();
 

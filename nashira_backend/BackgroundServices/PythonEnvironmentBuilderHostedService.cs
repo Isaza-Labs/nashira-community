@@ -1,4 +1,4 @@
-using System.Diagnostics;
+using System.Collections.Concurrent;
 using System.Runtime.InteropServices;
 using Microsoft.EntityFrameworkCore;
 using nashira_backend.Configuration.Modules;
@@ -6,6 +6,7 @@ using nashira_backend.Data.Db;
 using nashira_backend.Data.Models;
 using nashira_backend.Services.Settings;
 using nashira_backend.Services.Trace;
+using nashira_backend.Services.Worker;
 using nashira_backend.Services.Worker.Python;
 
 namespace nashira_backend.BackgroundServices;
@@ -86,7 +87,16 @@ public sealed class PythonEnvironmentBuilderHostedService : BackgroundService
     private int IntervalSeconds => Math.Max(5, _config.GetValue("Python:ProvisionIntervalSeconds", 15));
     // Per uv step. Not a settings-screen row: that catalog only lists settings of
     // modules a deployment may switch off, and this belongs to core.
-    private int BuildTimeoutSeconds => Math.Max(60, _config.GetValue("Python:EnvBuildTimeoutSeconds", 900));
+    private int BuildTimeoutSeconds => ClampBuildTimeoutSeconds(_config.GetValue("Python:EnvBuildTimeoutSeconds", 900));
+
+    // A uv step gets at least a minute and at most a day: the value is read before any process starts, so an
+    // out-of-range setting can never fail a build after uv was launched.
+    internal const int MinBuildTimeoutSeconds = 60;
+    internal const int MaxBuildTimeoutSeconds = 24 * 60 * 60;
+
+    internal static int ClampBuildTimeoutSeconds(int configured) =>
+        Math.Clamp(configured, MinBuildTimeoutSeconds, MaxBuildTimeoutSeconds);
+
     private bool ProvisioningEnabled => _settings.GetBool("Python:PackageProvisioningEnabled", true);
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
@@ -170,6 +180,11 @@ public sealed class PythonEnvironmentBuilderHostedService : BackgroundService
         using var trace = _trace.Begin(TraceEvent.CategorySystem, "system.python.env_build",
             new { name = env.Name, python = env.PythonVersion ?? "system", hash });
 
+        // Whether every uv process this build started is confirmed stopped. Carried across every way out (a failed
+        // step, a superseded build, the caller's cancellation, an exception): the build directory is removed only
+        // while it is true, never from under a process that may still be using it.
+        var cleanup = new ChildProcessExit.CleanupState();
+
         try
         {
             Directory.CreateDirectory(envsDir);
@@ -180,9 +195,9 @@ public sealed class PythonEnvironmentBuilderHostedService : BackgroundService
             // which would no longer exist once the build is renamed into place.
             var venv = await RunAsync(UvExecutable,
                 ["venv", tmpDir, "--python", env.PythonVersion ?? PythonExecutable, "--relocatable", "--no-config"],
-                ct);
+                cleanup, ct);
             if (venv.Exit != 0)
-                return await FailBuildAsync(db, env, claimedAt, "uv venv", venv, tmpDir, trace, ct);
+                return await FailBuildAsync(db, env, claimedAt, "uv venv", venv, tmpDir, cleanup, trace, ct);
 
             var tmpPython = PythonPackagesLayout.Interpreter(tmpDir);
             var installArgs = new List<string>
@@ -191,13 +206,18 @@ public sealed class PythonEnvironmentBuilderHostedService : BackgroundService
             };
             // Wheels only: never builds, and so never executes, an sdist's packaging code.
             if (OnlyBinary) { installArgs.Add("--only-binary"); installArgs.Add(":all:"); }
-            var install = await RunAsync(UvExecutable, installArgs, ct);
+            var install = await RunAsync(UvExecutable, installArgs, cleanup, ct);
             if (install.Exit != 0)
-                return await FailBuildAsync(db, env, claimedAt, "uv pip install", install, tmpDir, trace, ct);
+                return await FailBuildAsync(db, env, claimedAt, "uv pip install", install, tmpDir, cleanup, trace, ct);
 
-            var freeze = await RunAsync(UvExecutable, ["pip", "freeze", "--python", tmpPython, "--no-config"], ct);
+            var freeze = await RunAsync(UvExecutable, ["pip", "freeze", "--python", tmpPython, "--no-config"], cleanup, ct);
             if (freeze.Exit != 0)
-                return await FailBuildAsync(db, env, claimedAt, "uv pip freeze", freeze, tmpDir, trace, ct);
+                return await FailBuildAsync(db, env, claimedAt, "uv pip freeze", freeze, tmpDir, cleanup, trace, ct);
+            // The package list is stored as the build's record: a cut one would be wrong, not just short.
+            var resolved = ResolvedPackages(freeze.Stdout, freeze.StdoutTruncated);
+            if (resolved is null)
+                return await FailBuildAsync(db, env, claimedAt, "uv pip freeze",
+                    new ProcessResult(-1, string.Empty, ChildProcessOutput.OutputLimitMarker + " the output limit"), tmpDir, cleanup, trace, ct);
 
             // Still ours, and still what the row describes? An edit or a rebuild while uv
             // ran released the claim; an allowlist change altered the effective
@@ -207,7 +227,7 @@ public sealed class PythonEnvironmentBuilderHostedService : BackgroundService
                 db, env.PythonEnvironmentId, _claimant, claimedAt, hash, ct);
             if (state != BuildClaimState.Current)
             {
-                TryDeleteDirectory(tmpDir);
+                DeleteBuildDirectory(tmpDir, cleanup, env, "superseded");
                 if (state == BuildClaimState.DefinitionChanged)
                     await RequeueAsync(db, env.PythonEnvironmentId, claimedAt, ct);
                 trace.Fail("superseded", new { name = env.Name });
@@ -218,9 +238,8 @@ public sealed class PythonEnvironmentBuilderHostedService : BackgroundService
 
             Directory.Move(tmpDir, finalDir);
             var previous = SwapInto(envsDir, env.Name, finalDir);
-            PruneOldBuilds(envsDir, env.Name, keep: [finalDir, previous]);
+            PruneOldBuilds(envsDir, env.Name, keep: [finalDir, previous], _logger);
 
-            var resolved = freeze.Stdout.Trim();
             var marked = await db.PythonEnvironments
                 .Where(e => e.PythonEnvironmentId == env.PythonEnvironmentId
                     && e.Status == PythonEnvironment.StatusBuilding
@@ -245,17 +264,21 @@ public sealed class PythonEnvironmentBuilderHostedService : BackgroundService
         catch (OperationCanceledException) when (ct.IsCancellationRequested)
         {
             // Shutting down mid-build. Leave the row `building`; the stale-claim window
-            // hands it to the next process instead of recording a failure that was not one.
-            TryDeleteDirectory(tmpDir);
+            // hands it to the next process instead of recording a failure that was not one. The build directory goes
+            // only if every uv process was confirmed stopped (ChildProcessExit records that before it rethrows).
+            DeleteBuildDirectory(tmpDir, cleanup, env, "cancelled");
             throw;
         }
         catch (Exception ex)
         {
-            TryDeleteDirectory(tmpDir);
-            await MarkFailedAsync(db, env.PythonEnvironmentId, claimedAt,
-                PythonEnvironmentRules.Tail(ex.Message, 1000), ct);
+            // Also reached when recording a failure itself failed (a database error): the same rule holds.
+            DeleteBuildDirectory(tmpDir, cleanup, env, "error");
+            // The stored row and the trace carry a stable classification; the exception itself goes to the server
+            // log only (it comes from the backend, the database or the file system, never from uv's output).
+            var failure = UnexpectedFailure(ex);
+            await MarkFailedAsync(db, env.PythonEnvironmentId, claimedAt, failure, ct);
             _logger.LogError(ex, "python.env.build.error id={Id} name={Name}", env.PythonEnvironmentId, env.Name);
-            trace.Fail(ex.Message, new { name = env.Name });
+            trace.Fail(failure, new { name = env.Name });
             return true;
         }
         finally
@@ -266,13 +289,14 @@ public sealed class PythonEnvironmentBuilderHostedService : BackgroundService
 
     private async Task<bool> FailBuildAsync(
         AppDbContext db, PythonEnvironment env, DateTime claimedAt, string step, ProcessResult result,
-        string tmpDir, ITraceScope trace, CancellationToken ct)
+        string tmpDir, ChildProcessExit.CleanupState cleanup, ITraceScope trace, CancellationToken ct)
     {
-        TryDeleteDirectory(tmpDir);
-        var detail = string.IsNullOrWhiteSpace(result.Stderr) ? result.Stdout : result.Stderr;
-        // Stored as-is (the row keeps whatever uv said) and masked on every way out:
-        // uv echoes the index URL it could not reach, credentials included.
-        var error = $"{step} failed (exit {result.Exit}): {PythonEnvironmentRules.Tail(detail, 2000)}";
+        // Never published either way (only a successful build is swapped in). Removed unless a process uv started
+        // could not be confirmed stopped: then it stays for an operator (or a later prune) rather than being pulled
+        // out from under a survivor.
+        if (KeepsBuildDirectory(result)) cleanup.Unconfirmed();
+        DeleteBuildDirectory(tmpDir, cleanup, env, step);
+        var error = BuildFailure(step, result.Exit, result.Stdout, result.Stderr);
         await MarkFailedAsync(db, env.PythonEnvironmentId, claimedAt, error, ct);
         _logger.LogWarning("python.env.build.failed id={Id} name={Name} step={Step} exit={Exit}",
             env.PythonEnvironmentId, env.Name, step, result.Exit);
@@ -398,8 +422,10 @@ public sealed class PythonEnvironmentBuilderHostedService : BackgroundService
 
     // Keeps the current build and the one before it — a job that resolved the previous
     // build just before the swap is still running on it — and removes older ones and
-    // any abandoned .tmp of this environment.
-    private void PruneOldBuilds(string envsDir, string name, IEnumerable<string?> keep)
+    // any abandoned .tmp of this environment. A directory retained because a process an
+    // earlier build started could not be confirmed stopped is never removed here (see
+    // IsRetained): that survivor may still be using it, across restarts too.
+    internal static void PruneOldBuilds(string envsDir, string name, IEnumerable<string?> keep, ILogger logger)
     {
         var kept = new HashSet<string>(keep.Where(k => k is not null).Select(k => Path.GetFullPath(k!)),
             StringComparer.Ordinal);
@@ -416,13 +442,79 @@ public sealed class PythonEnvironmentBuilderHostedService : BackgroundService
                 var suffix = info.Name[(name.Length + 1)..];
                 var isBuild = suffix.Length >= 8 && suffix[..8].All(Uri.IsHexDigit);
                 if (!isBuild && !suffix.StartsWith("legacy-", StringComparison.Ordinal)) continue;
+                if (IsRetained(dir))
+                {
+                    logger.LogWarning("python.env.prune_skipped_retained name={Name} dir={Dir} marker={Marker}",
+                        name, info.Name, HasRetainedMarker(dir));
+                    continue;
+                }
                 TryDeleteDirectory(dir);
             }
         }
         catch (Exception ex)
         {
-            _logger.LogWarning(ex, "python.env.prune_failed name={Name}", name);
+            logger.LogWarning(ex, "python.env.prune_failed name={Name}", name);
         }
+    }
+
+    /// <summary>
+    /// The file written into a build directory kept because a process the build started could not be confirmed
+    /// stopped. On disk, so it outlives this process: pruning skips the directory until an operator removes it.
+    /// </summary>
+    internal const string RetainedMarkerFile = ".nashira-cleanup-unconfirmed";
+
+    // Every build directory this process retained (normalized full paths). It protects a directory whose marker could
+    // not be written (a full disk or a permission error) for as long as this process runs; the marker covers restarts.
+    private static readonly ConcurrentDictionary<string, byte> RetainedInProcess = new(StringComparer.Ordinal);
+
+    /// <summary>Whether <paramref name="dir"/> was retained: by this process (whether or not its marker could be
+    /// written), or by any process that wrote <see cref="RetainedMarkerFile"/> into it.</summary>
+    internal static bool IsRetained(string dir) =>
+        RetainedInProcess.ContainsKey(NormalizedPath(dir)) || HasRetainedMarker(dir);
+
+    private static string NormalizedPath(string dir) => Path.TrimEndingDirectorySeparator(Path.GetFullPath(dir));
+
+    private static bool HasRetainedMarker(string dir) => File.Exists(Path.Combine(dir, RetainedMarkerFile));
+
+    /// <summary>
+    /// Marks <paramref name="dir"/> retained. It is recorded in memory first, so pruning in this process skips it even
+    /// when the marker cannot be written. The directory is created when the build had not made it yet, so a survivor
+    /// that creates it later still finds it marked. False when the marker could not be written.
+    /// </summary>
+    internal static bool RetainBuildDirectory(string dir)
+    {
+        RetainedInProcess.TryAdd(NormalizedPath(dir), 0);
+        try
+        {
+            Directory.CreateDirectory(dir);
+            File.WriteAllText(Path.Combine(dir, RetainedMarkerFile),
+                "A process this build started could not be confirmed stopped. Remove this directory by hand once it has.\n");
+            return true;
+        }
+        catch (Exception)
+        {
+            return false;
+        }
+    }
+
+    /// <summary>Whether a build directory may be removed: only when every process the build started is confirmed
+    /// stopped.</summary>
+    internal static bool MayDeleteBuildDirectory(ChildProcessExit.CleanupState cleanup) => cleanup.Confirmed;
+
+    private void DeleteBuildDirectory(string dir, ChildProcessExit.CleanupState cleanup, PythonEnvironment env, string reason)
+    {
+        if (MayDeleteBuildDirectory(cleanup))
+        {
+            TryDeleteDirectory(dir);
+            return;
+        }
+        var marked = RetainBuildDirectory(dir);
+        _logger.LogError("python.env.build.dir_kept id={Id} name={Name} reason={Reason} marked={Marked}",
+            env.PythonEnvironmentId, env.Name, reason, marked);
+        if (!marked)
+            _logger.LogError(
+                "python.env.build.retain_marker_failed id={Id} name={Name} protected=in_process_until_restart",
+                env.PythonEnvironmentId, env.Name);
     }
 
     private static void TryDeleteDirectory(string dir)
@@ -431,61 +523,88 @@ public sealed class PythonEnvironmentBuilderHostedService : BackgroundService
         catch { /* best effort; the next prune retries */ }
     }
 
-    private sealed record ProcessResult(int Exit, string Stdout, string Stderr);
+    /// <param name="Lingering">The process (or something it started) could not be confirmed stopped.</param>
+    internal sealed record ProcessResult(
+        int Exit, string Stdout, string Stderr, bool StdoutTruncated = false, bool Lingering = false);
 
-    private async Task<ProcessResult> RunAsync(string file, IReadOnlyList<string> args, CancellationToken ct)
+    /// <summary>The note stored when a run's processes could not be confirmed stopped.</summary>
+    internal const string LingeringNote = ChildProcessOutput.CleanupUnconfirmedMarker + "that the process and everything it started stopped";
+
+    /// <summary>
+    /// A finished uv run as the builder reads it. A run whose processes could not be confirmed stopped is a failure,
+    /// whatever its exit code, and its build directory is kept (see <see cref="KeepsBuildDirectory"/>): a survivor may
+    /// still be using it.
+    /// </summary>
+    internal static ProcessResult ToResult(ChildProcessExit.Run run, string file, int timeoutSeconds)
     {
-        var psi = new ProcessStartInfo
-        {
-            FileName = file,
-            RedirectStandardOutput = true,
-            RedirectStandardError = true,
-            UseShellExecute = false,
-            CreateNoWindow = true,
-        };
-        foreach (var a in args) psi.ArgumentList.Add(a);
+        if (!run.Started) return new ProcessResult(-1, string.Empty, ChildProcessOutput.CouldNotStartMarker + Path.GetFileName(file));
+        if (!run.Gone) return new ProcessResult(-1, string.Empty, LingeringNote, Lingering: true);
+        if (run.TimedOut) return new ProcessResult(-1, string.Empty, $"{ChildProcessOutput.TimedOutMarker}{timeoutSeconds}s");
+        return new ProcessResult(run.ExitCode, run.Stdout, run.Stderr, run.StdoutTruncated);
+    }
 
+    /// <summary>Whether a failed build's directory is left where it is: only when a process may still be using it.</summary>
+    internal static bool KeepsBuildDirectory(ProcessResult result) => result.Lingering;
+
+    /// <summary>
+    /// The row's error for a failed uv step: the step (the backend's own name for it), the exit code and a fixed
+    /// classification of why (see ChildProcessOutput.Classify). Nothing uv printed is stored.
+    /// </summary>
+    internal static string BuildFailure(string step, int exit, string stdout, string stderr) =>
+        $"{step} failed (exit {exit}): {ChildProcessOutput.Describe(PythonPackageProvisionerHostedService.Classify(stdout, stderr))}";
+
+    /// <summary>The stored text for an exception during a build: its class only, never its message.</summary>
+    internal static string UnexpectedFailure(Exception ex) => $"build failed ({ex.GetType().Name})";
+
+    /// <summary>The package list from a successful <c>uv pip freeze</c>, or null when its output was cut (a cut list
+    /// would be a wrong record of the build, not just a short one).</summary>
+    internal static string? ResolvedPackages(string stdout, bool truncated) => truncated ? null : stdout.Trim();
+
+    // At most this much of each stream is kept (the end of it: uv explains a failure last). The freeze output, the
+    // only stdout that is used on success, is one line per package.
+    internal const int MaxCapturedChars = 1024 * 1024;
+
+    /// <summary>
+    /// The complete environment of a uv process: the base allowlist (PATH, locale, TZ, TMPDIR), NO_COLOR and
+    /// UV_NO_CONFIG, the cache and interpreter directories (the host's values when set, else under the packages
+    /// root), and the proxy and CA variables listed under ChildProcess:PassThrough. Not the image's PYTHONPATH: it
+    /// points at the SSH runner's modules and would leak onto sys.path of every probe uv runs.
+    /// </summary>
+    internal static Dictionary<string, string> ChildEnvironment(
+        System.Collections.IDictionary hostEnvironment, string packagesRoot, IEnumerable<string>? passThrough)
+    {
         // The image sets both under the persistent volume; a deployment that does not
         // still gets them there instead of in a home directory the app user may not have.
-        var root = PythonPackagesLayout.ResolveRoot(_config);
-        if (string.IsNullOrEmpty(Environment.GetEnvironmentVariable("UV_CACHE_DIR")))
-            psi.Environment["UV_CACHE_DIR"] = Path.Combine(root, PythonPackagesLayout.UvCacheDirName);
-        if (string.IsNullOrEmpty(Environment.GetEnvironmentVariable("UV_PYTHON_INSTALL_DIR")))
-            psi.Environment["UV_PYTHON_INSTALL_DIR"] = Path.Combine(root, PythonPackagesLayout.UvPythonDirName);
-        // The image's PYTHONPATH points at the SSH runner's modules; it has no business
-        // inside a build, where it would leak onto sys.path of every probe uv runs.
-        psi.Environment.Remove("PYTHONPATH");
-        psi.Environment["NO_COLOR"] = "1";
+        string Dir(string name, string fallback) =>
+            ChildProcessEnvironment.Lookup(hostEnvironment, name) is { Length: > 0 } value
+                ? value
+                : Path.Combine(packagesRoot, fallback);
+        return ChildProcessEnvironment.Build(ChildProcessSite.EnvironmentBuilder, hostEnvironment,
+            new Dictionary<string, string>
+            {
+                ["UV_CACHE_DIR"] = Dir("UV_CACHE_DIR", PythonPackagesLayout.UvCacheDirName),
+                ["UV_PYTHON_INSTALL_DIR"] = Dir("UV_PYTHON_INSTALL_DIR", PythonPackagesLayout.UvPythonDirName),
+            },
+            passThrough);
+    }
 
-        using var proc = new Process { StartInfo = psi };
-        try
-        {
-            proc.Start();
-        }
-        catch (Exception ex)
-        {
-            return new ProcessResult(-1, string.Empty, $"could not start {file}: {ex.Message}");
-        }
-        var stdout = proc.StandardOutput.ReadToEndAsync(ct);
-        var stderr = proc.StandardError.ReadToEndAsync(ct);
+    internal static ChildProcessStart BuildStartInfo(
+        string file, IReadOnlyList<string> args, System.Collections.IDictionary hostEnvironment, string packagesRoot,
+        IEnumerable<string>? passThrough) =>
+        ChildProcessEnvironment.CreateStartInfo(ChildProcessSite.EnvironmentBuilder, file, args,
+            ChildEnvironment(hostEnvironment, packagesRoot, passThrough), passThrough: passThrough);
 
-        using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-        cts.CancelAfter(TimeSpan.FromSeconds(BuildTimeoutSeconds));
-        try
-        {
-            await proc.WaitForExitAsync(cts.Token);
-        }
-        catch (OperationCanceledException) when (!ct.IsCancellationRequested)
-        {
-            try { proc.Kill(entireProcessTree: true); } catch { /* already gone */ }
-            return new ProcessResult(-1, string.Empty, $"timed out after {BuildTimeoutSeconds}s");
-        }
-        catch (OperationCanceledException)
-        {
-            try { proc.Kill(entireProcessTree: true); } catch { /* already gone */ }
-            throw;
-        }
+    // One deadline covers uv's exit and the end of its output; on the timeout or a shutdown the whole tree is stopped
+    // (ChildProcessExit), so neither uv nor anything it left holding a pipe outlives the step.
+    private async Task<ProcessResult> RunAsync(
+        string file, IReadOnlyList<string> args, ChildProcessExit.CleanupState cleanup, CancellationToken ct)
+    {
+        var launch = BuildStartInfo(file, args, ChildProcessEnvironment.Host(), PythonPackagesLayout.ResolveRoot(_config),
+            ChildProcessEnvironment.ConfiguredPassThrough(_config));
 
-        return new ProcessResult(proc.ExitCode, await stdout, await stderr);
+        var run = await ChildProcessExit.RunAsync(launch, TimeSpan.FromSeconds(BuildTimeoutSeconds),
+            new ChildProcessExit.OutputLimit(MaxCapturedChars, KeepTail: true), ct, cleanup: cleanup);
+        if (!run.Gone) _logger.LogError("python.env.kill_incomplete file={File}", Path.GetFileName(file));
+        return ToResult(run, file, BuildTimeoutSeconds);
     }
 }

@@ -4,6 +4,65 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 
+## Unreleased: child processes start with a minimal environment
+
+Every process the backend starts (the SSH runner, the pip provisioner and its import probes,
+the uv environment builder, `python_snippet`, `ansible_playbook` and the host-key scanner) now
+gets an environment built from an explicit per-site allowlist by one shared helper. Nothing
+else of the backend's environment is passed on. **Read the upgrade notes before upgrading.**
+
+- **One allowlist per launch site.** The SSH runner gets `PATH`, `LANG`, `LC_ALL`, `LC_CTYPE`,
+  `TZ` and `PYTHONPATH` set to the runner's own directory only. pip gets the same base plus
+  `TMPDIR` and `PIP_NO_INPUT=1` (the import probes add `PYTHONPATH` set to the packages
+  directory). uv gets the same base plus `TMPDIR`, `NO_COLOR=1`, `UV_NO_CONFIG=1`,
+  `UV_CACHE_DIR` and `UV_PYTHON_INSTALL_DIR`. `python_snippet`, `ansible_playbook` and the
+  host-key scanner keep exactly the environment they had. Connection strings, signing keys,
+  SMTP and provider credentials, `NASHIRA_*` and `ASPNETCORE_*` settings, `SSH_AUTH_SOCK`,
+  cloud credentials and package index variables never reach a child process.
+- **Proxy and CA pass-through is opt-in.** The new configuration setting
+  `ChildProcess:PassThrough` (environment variable `ChildProcess__PassThrough`, a comma
+  separated list, or a configuration array) names the proxy and CA variables pip and uv may
+  receive: `HTTP_PROXY`, `HTTPS_PROXY`, `NO_PROXY`, `ALL_PROXY` (and their lowercase forms),
+  `SSL_CERT_FILE`, `SSL_CERT_DIR`, `REQUESTS_CA_BUNDLE`, `CURL_CA_BUNDLE` and `PIP_CERT`.
+  Any other name in the list is ignored. It is empty by default, it is not an Admin setting,
+  and it never applies to the SSH runner, `python_snippet`, `ansible_playbook` or the host-key
+  scanner.
+- **SSH runner failures carry a fixed message.** A runner that exits non-zero is reported as
+  `SSH runner failed (<kind>, exit <code>)`, and a runner that cannot start or fails unexpectedly
+  is reported without the exception text. The record of a first attempt retried under the SSH
+  fallback environment carries that message, or a fixed reason when a command reported the
+  incompatibility. The runner's stderr is classified and never logged or returned: the server
+  log gets only a fixed class (a runner fatal prefix such as `connect_failed`, a traceback's
+  exception type when it is on a fixed list, or `other`) and the length of the stderr it
+  retained. The runner's output is read while the request is written. Its stderr is read up
+  to 65,536 characters (the rest is dropped, so the logged length is at most that); stdout is
+  read up to 16,777,216 characters, and a successful run whose stdout exceeds that fails as
+  `bad_output`.
+- **pip and uv errors are stored as fixed classifications.** The error saved on an allowlisted
+  package or a Python environment carries the exit code and a fixed phrase for why the run
+  failed (for example `no matching distribution`, `dependency resolution failed`,
+  `network or package index unreachable`, `TLS certificate verification failed`,
+  `hash mismatch`, `package build failed`, `timed out`, `could not start`, or
+  `unrecognized failure`). Nothing pip or uv printed is stored or shown, apart from the package
+  list of a successful `uv pip freeze`, which is stored as the environment's resolved packages.
+  A failed import check reports only a known Python exception type. An exception during
+  provisioning or a build is stored as its class only. The installed version shown for a
+  package is kept only when the import probe printed a plain version string (at most 64
+  characters). Each pip, probe and uv run has one deadline covering its exit and the end of
+  its output; on the timeout or a shutdown the process and anything it started are stopped,
+  and a run whose processes cannot be confirmed stopped fails (a uv build then keeps its
+  temporary directory rather than removing it). Captured output is bounded (262,144
+  characters per stream for pip, 1,048,576 for uv), and a cut `uv pip freeze` fails the build
+  instead of storing a partial package list.
+- *Upgrade notes:* a deployment whose pip or uv installs rely on an ambient proxy or custom CA
+  bundle must list those variables in `ChildProcess:PassThrough`. Package index settings in
+  environment variables (`PIP_INDEX_URL`, `PIP_EXTRA_INDEX_URL`, `UV_INDEX_URL`, `UV_INDEX`
+  and similar) no longer reach pip or uv: put the index in the environment's requirements
+  (`--index-url` / `--extra-index-url` lines) or, for the system pip, in a pip configuration
+  file (`/etc/pip.conf`), which pip still reads. A runner `PYTHONPATH` that pointed at extra
+  module directories beyond the runner's own no longer reaches the SSH runner.
+
+
 ## Unreleased — NOCA Phase 0: authority hardening (Control 1)
 
 Six ways around the platform's secret and device authority checks are closed; each now fails
