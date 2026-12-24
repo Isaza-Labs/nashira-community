@@ -1,0 +1,133 @@
+platform: mikrotik_routeros
+description: MikroTik RouterOS v7. Slash-prefixed menu commands.
+commands:
+  - intent: show_version
+    command: /system resource print
+    description: RouterOS version, uptime and resources.
+  - intent: show_running_config
+    command: /export
+    description: Compact configuration export for comparison. Defaults and sensitive values are omitted.
+  - intent: show_interfaces
+    command: /interface print detail
+    description: Per-interface detail and counters.
+  - intent: show_interfaces_brief
+    command: /interface print
+    description: One line per interface with status.
+  - intent: show_ip_interfaces
+    command: /ip address print
+    description: Interface addresses.
+  - intent: show_arp
+    command: /ip arp print
+    description: ARP table.
+  - intent: show_mac_table
+    command: /interface bridge host print
+    description: Bridge MAC host table.
+  - intent: show_lldp_neighbors
+    command: /ip neighbor print
+    description: Discovered neighbours.
+  - intent: show_route_table
+    command: /ip route print
+    description: IPv4 routing table.
+  - intent: show_bgp_summary
+    command: /routing bgp session print
+    description: BGP session summary.
+  - intent: show_ospf_neighbors
+    command: /routing ospf neighbor print
+    description: OSPF adjacencies.
+  - intent: show_vlans
+    command: /interface bridge vlan print
+    description: Bridge VLAN table with VLAN IDs and tagged/untagged port membership.
+  - intent: show_vlan_interfaces
+    command: /interface vlan print
+    description: VLAN interfaces.
+  - intent: show_inventory
+    command: /system routerboard print
+    description: RouterBOARD hardware details.
+  - intent: show_cpu
+    command: /system resource print
+    description: CPU utilization.
+  - intent: show_memory
+    command: /system resource print
+    description: Memory utilization.
+  - intent: show_logs
+    command: /log print
+    description: System log.
+  - intent: show_clock
+    command: /system clock print
+    description: System date and time.
+  - intent: show_users
+    command: /user active print
+    description: Active management sessions.
+  - intent: show_environment
+    command: /system health print
+    description: Power, fan and temperature readings.
+  - intent: show_interface_errors
+    command: /interface ethernet print stats
+    description: Per-port Ethernet errors including FCS and alignment errors where supported.
+  - intent: show_interface_counters
+    command: /interface print stats
+    description: Per-interface packet and byte counters.
+  - intent: show_spanning_tree
+    command: /interface bridge monitor [find] once
+    description: One-shot bridge monitor with operational STP root/role and topology-change state.
+  - intent: show_etherchannel
+    command: /interface bonding print
+    description: Bonding bundle status.
+  - intent: show_qos
+    command: /queue simple print
+    description: Simple queue configuration.
+  - intent: show_policy_map
+    command: /ip firewall filter print
+    description: Firewall filter rules.
+  - intent: show_vrf
+    command: /ip vrf print
+    description: VRF definitions.
+  - intent: show_bgp_neighbors
+    command: /routing bgp session print
+    description: Detailed BGP session state.
+  - intent: show_ospf_interface
+    command: /routing ospf interface print
+    description: OSPF interface parameters.
+  - intent: show_ntp
+    command: /system ntp client print
+    description: NTP client configuration.
+  - intent: show_aaa
+    command: /user aaa print
+    description: AAA configuration.
+  - intent: show_snmp
+    command: /snmp print
+    description: SNMP configuration.
+  - intent: show_license
+    command: /system license print
+    description: License information.
+  - intent: show_boot
+    command: /system routerboard print
+    description: Boot and hardware information.
+  - intent: show_filesystem
+    command: /file print
+    description: Filesystem contents.
+  - intent: show_transceiver
+    command: /interface ethernet monitor [find] once
+    description: Sample all Ethernet ports once for optical transmit and receive power and temperature on supported modules.
+  - intent: show_power
+    command: /system health print
+    description: Power and health readings.
+  - intent: show_fan
+    command: /system health print
+    description: Fan status.
+  - intent: show_temperature
+    command: /system health print
+    description: Temperature readings.
+  - intent: show_logging
+    command: /log print
+    description: System log.
+  - intent: show_rollback
+    command: /system history print
+    description: Recent configuration changes and undo flags since the last reboot.
+  - intent: show_tech
+    command: /system resource print
+    description: System resource summary.
+  - intent: save_config
+    command: /system backup save
+    description: Write an unencrypted binary backup on the device. Use a separate protected backup procedure if encryption is required.
+    read_only: false
