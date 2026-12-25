@@ -59,6 +59,29 @@ public static class PythonPackagesLayout
     public static string Interpreter(string envDir) =>
         Path.Combine(BinDir(envDir), OperatingSystem.IsWindows() ? "python.exe" : "python");
 
+    // ── Pre-built environments (image) ───────────────────────────────────────
+    //
+    // Environments built into the image at build time, outside the persistent volume so an
+    // existing volume cannot hide them (Docker copies image content into a named volume only
+    // the first time an empty volume is mounted). Read-only to the app user. At startup the
+    // seeder points <envs>/<name> at one when the row's definition matches it (see
+    // PythonEnvironmentSeeder.AdoptPrebuiltAsync), so it serves executions without a runtime
+    // build.
+    //
+    //   <prebuilt>/<name>                          the venv (bin/python, lib/...)
+    //   <prebuilt>/<name>/.nashira-requirements.txt  the hashed requirements it was installed
+    //                                              from; written last, so its presence means
+    //                                              the install and pip check completed
+    public const string PrebuiltEnvsConfigKey = "Python:PrebuiltEnvsDir";
+    public const string DefaultPrebuiltEnvsDir = "/opt/nashira/python-envs";
+    public const string PrebuiltMarkerFile = ".nashira-requirements.txt";
+
+    public static string ResolvePrebuiltEnvsDir(IConfiguration config)
+    {
+        var dir = (config[PrebuiltEnvsConfigKey] ?? string.Empty).Trim();
+        return dir.Length == 0 ? DefaultPrebuiltEnvsDir : dir;
+    }
+
     // The site dir only when something is actually installed there. Null keeps the
     // sandbox harness byte-identical to what it was before packages existed, so a
     // deployment that never approved a pip package cannot be affected by this at all.

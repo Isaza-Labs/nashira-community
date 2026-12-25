@@ -174,9 +174,11 @@
 		// The server refuses it and now says exactly that, so letting the request
 		// through gets a better answer than stopping it here did.
 		const spec = fPipSpec.trim();
-		if (fSource === 'pip' && spec && !/^[A-Za-z0-9._\-[\]=<>!~,]+$/.test(spec)) {
+		// The shape of the server's exact-pin rule (extras may list several names, comma-separated); the
+		// server checks the full grammar.
+		if (fSource === 'pip' && !/^[A-Za-z0-9._-]+(\[[A-Za-z0-9._-]+(,[A-Za-z0-9._-]+)*\])?==[A-Za-z0-9.!+_-]+$/.test(spec)) {
 			formError =
-				'A pip requirement takes no spaces and no flags — just the package, extras and any version pin.';
+				'A pip requirement is one exact pin, with no spaces or flags: the package, any extras, == and the version (netmiko==4.8.0).';
 			return;
 		}
 		formError = '';
@@ -201,7 +203,9 @@
 			modalOpen = false;
 			toast.success(
 				editing ? 'Module updated' : 'Module allowed',
-				fSource === 'pip' && !editing ? { description: 'Installing in the background…' } : undefined
+				fSource === 'pip' && !editing
+					? { description: 'Queued. Installs run only while runtime provisioning is enabled.' }
+					: undefined
 			);
 			await load();
 		} catch (e) {
@@ -408,7 +412,9 @@
 			<Input
 				label="pip requirement"
 				bind:value={fPipSpec}
-				hint="Defaults to the module name. Set it when they differ — pip install pyyaml imports as yaml — or to pin a version: netmiko==4.3.0"
+				required
+				placeholder="netmiko==4.8.0"
+				hint="One exact pin: name==version (extras allowed, as in name[extra]==version). Ranges and unpinned names are refused. The module name may differ: pyyaml==6.0.3 imports as yaml. Installs run only when the deployment enables runtime provisioning."
 			/>
 			<fieldset class="space-y-2">
 				<legend class="mb-1 text-sm font-medium text-surface-800-200">Install in</legend>

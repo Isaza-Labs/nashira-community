@@ -1,13 +1,15 @@
 // Python environments built with uv (`/api/python-environments`).
 //
-// Each environment is a named set of pinned packages the backend builds at runtime:
-// `uv venv` + `uv pip install`, swapped into place when it finishes. Devices (for the
+// Each environment is a named set of exactly pinned packages the backend builds at runtime
+// (only when the deployment enables runtime provisioning): `uv venv` + `uv pip install`,
+// swapped into place when it finishes. Devices (for the
 // SSH runner) and python_snippet / ansible_playbook snippets can pick one; null means
 // the system Python, which is what everything used before environments existed.
 //
 // Why: paramiko 5 removed the `ssh-rsa` host key algorithm, so a device that offers
-// nothing else fails to connect. The seeded `ssh-legacy` environment pins paramiko < 5
-// and is the SSH fallback — a connection failing that way is retried once with it.
+// nothing else fails to connect. The seeded `ssh-legacy` environment pins paramiko 4.0.0,
+// ships pre-built in the image, and is the SSH fallback: a connection failing that way
+// is retried once with it.
 //
 // Reads are Operator (the device and snippet pickers need them); writes are Admin,
 // because building an environment installs and later runs third-party code. Index URL

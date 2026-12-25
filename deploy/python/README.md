@@ -104,9 +104,89 @@ its SSH sessions: the runner is then started with that environment's interpreter
 Why: paramiko 5 removed the `ssh-rsa` host key algorithm, so a device that offers nothing
 else (Extreme EXOS on OpenSSH 8.1) fails with
 `Incompatible ssh peer (no acceptable host key)`. The seeded `ssh-legacy` environment pins
-`netmiko>=4,<5`, `paramiko>=3.5,<5`, `textfsm>=1.1`, `ntc-templates>=4` and is the SSH
+`netmiko==4.8.0`, `paramiko==4.0.0`, `textfsm==2.1.2`, `ntc-templates==9.4.1` and is the SSH
 fallback: a session failing with that error is retried once under it, and the output says
 so (`python_environment`, `ssh_env_fallback`, `ssh_env_fallback_error`).
+
+## Runtime provisioning policy
+
+Runtime installs (pip installs of approved allowlist packages, uv environment builds) are
+**off by default**. Set `PYTHON_PACKAGE_PROVISIONING=true` in `deploy/.env` to allow them
+(`Python__PackageProvisioningEnabled`). The deployment value is the ceiling: the Admin
+settings screen can turn provisioning off, never on past the deployment; a stored Admin value
+that is not `true` or `false` counts as off. Each service logs
+`python.pkg.provisioner.policy` / `python.env.builder.policy` at startup with the reason.
+
+What is enforced is the direct requirements and the indexes they name: exact pins and
+explicit index options on allowed hosts. Transitive dependencies of a runtime install still
+resolve from the index without hashes, and an index's redirects are followed.
+
+When enabled:
+
+- Every package is an exact pin. A `pip_spec` is `name==version` (or `name[extra]==version`).
+  An environment's requirements hold only comments, blank lines, `name==version` lines
+  (optionally followed by `--hash=sha256:<64 hex>`), and index options. Ranges, wildcards,
+  markers, direct URLs, VCS, `file://` and local paths, and other pip options are refused,
+  on save and again before every build or install. An environment or package that is already
+  built keeps working; only new saves, rebuilds and installs are checked.
+- `--index-url` / `-i` / `--extra-index-url` must be a plain https URL on a host listed in
+  `PYTHON_ALLOWED_INDEX_HOSTS` (`Python:AllowedIndexHosts`, comma-separated, empty by
+  default): `user:password@` of unencoded characters is allowed, a query, fragment,
+  percent-encoding, backslash or quoting is not (a quoted URL is refused). Without an index
+  option the default index is used.
+- Forms pip and uv could read differently are refused: `$` anywhere (both expand `${VAR}`),
+  a backslash anywhere but at the end of a continued line, a continued option line (each
+  option goes on one line; only a pin may be continued, and only onto its `--hash` options),
+  a comment line ending in a backslash, a continued line carrying a comment, characters
+  outside printable ASCII. A build hands uv a canonical copy of the validated lines (one per
+  line, no continuations or comments), not the text as saved.
+- uv never downloads an interpreter (`--no-python-downloads`, `UV_PYTHON_DOWNLOADS=never`):
+  a `python_version` the image lacks fails the build. pip runs with `--isolated` and
+  `PIP_CONFIG_FILE=/dev/null`, so no pip configuration file or `PIP_*` variable is read; a
+  `PIP_CERT` listed in `ChildProcess:PassThrough` is passed to pip as `--cert` instead.
+- Both workers check the policy before every claim and again before anything runs, so turning
+  provisioning off (a configuration reload or the Admin setting) stops the next install.
+  Until the stored Admin values have been read once after startup, provisioning is off.
+
+Upgrade: a deployment that uses Admin runtime installs or environment builds sets
+`PYTHON_PACKAGE_PROVISIONING=true` and moves its specs to exact `==` pins. Rollback is setting
+it back to `true` (the old default).
+
+## Pre-built ssh-legacy
+
+`ssh-legacy` is the SSH fallback, so it must work with provisioning off. The image builds it
+from `requirements-ssh-legacy.txt` (the system set with `paramiko==4.0.0`, hashed like
+`requirements.txt`, installed with `--require-hashes --only-binary :all: --no-deps` and then
+`pip check`) into `/opt/nashira/python-envs/ssh-legacy` with the image's python3, and writes
+the requirements it used to `.nashira-requirements.txt` in it as the completion marker.
+
+It is outside `/app/pyenv` on purpose. That path is the `backend_pyenv` named volume, and
+Docker copies image content into a named volume only the first time an empty volume is
+mounted, so an existing deployment would never see a copy placed there. At startup the
+backend points `/app/pyenv/envs/ssh-legacy` (a symlink, the layout the builder uses) at the
+image copy and marks the row `ready` when all of these hold:
+
+- the marker and the interpreter exist;
+- the row is not usable now (not `ready`, or `ready` with its build missing from disk) and is
+  not being built;
+- the row uses the image's python3, no allowlist package targets it, and its requirements are
+  the seeded pins, which `requirements-ssh-legacy.txt` pins at the same versions.
+
+Adoption claims the row with the builder's conditional claim, re-checks the effective
+requirements under that claim, and publishes with a second conditional update, so another
+replica, a running builder or an Admin edit made meanwhile wins and the row is left to it. A
+`building` row whose claim is older than the builder's stale window (30 minutes) counts as
+not usable. A file or directory at the link path is never replaced.
+
+The row's `requirements_hash` is set to what a runtime build of the same definition records.
+A row with a usable build, an edited row and an occupied path are left alone. A row that still
+carries the range list earlier releases seeded is moved to the exact pins only while it has no
+usable build (nothing runs on it, and that text is the seeder's); one with a working build keeps
+it, and fails with the reason if it is rebuilt before its requirements are updated.
+
+`SupplyChainPinningTests` checks that the ssh-legacy file keeps paramiko below 5 and pins the
+versions the seeded row names. Dependabot's `pip` entry covers this file too: a pull request
+that bumps paramiko to 5 there fails that test.
 
 The runner works under paramiko 3, 4 and 5: `_load_pkey` no longer names `paramiko.DSSKey`
 (removed in 4.0) directly, which used to break every key-based credential.
@@ -127,6 +207,11 @@ and names every file that can be installed on Python 3.12 or later, with its has
 `requirements.txt` (which may also hash wheels for older Pythons, since uv lists every file
 on the index), and each package must have a hashed wheel for CPython 3.12 on manylinux
 x86_64 and aarch64.
+
+`requirements-ssh-legacy.txt` and `pylock.ssh-legacy.toml` are generated and checked the same
+way. Regenerate them with the commands below, reading and writing those two files instead
+(keep `paramiko` below 5, and keep the four pins of `PythonEnvironmentSeeder.SshLegacyRequirements`
+in step).
 
 Regenerate both after changing a pin, from `deploy/python/` with [uv](https://docs.astral.sh/uv/):
 

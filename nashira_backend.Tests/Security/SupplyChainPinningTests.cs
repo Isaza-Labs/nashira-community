@@ -13,11 +13,14 @@ namespace nashira_backend.Tests.Security;
 //     `docker create` and `docker pull` images) names a tag AND a sha256 digest, and a remote ADD is checksum pinned;
 //   - every pip install in a Dockerfile, in whatever form it is written (shell or exec form RUN, a here-document,
 //     a wrapper such as env or sh -c, python -m pip, uv pip), verifies hashes, takes wheels only, installs exactly
-//     the pinned set from the copied deploy/python/requirements.txt, fails the build when it fails, and is followed
-//     by a pip check; no Dockerfile sets a PIP_* or UV_* variable that changes what an install fetches;
-//   - every requirement in deploy/python/requirements.txt is an exact ==-pin followed only by sha256 hashes, every
-//     file the committed pylock.toml lists for it is hashed and named for that package and version, and wheels exist
-//     for the runtime Python on x86_64 and aarch64;
+//     the pinned set from a copied checked requirements file (deploy/python/requirements.txt for the system Python,
+//     deploy/python/requirements-ssh-legacy.txt for the pre-built ssh-legacy environment), fails the build when it
+//     fails, and is followed by a pip check; no Dockerfile sets a PIP_* or UV_* variable that changes what an install
+//     fetches;
+//   - every requirement in each checked requirements file is an exact ==-pin followed only by sha256 hashes, every
+//     file its committed lock (pylock.toml, pylock.ssh-legacy.toml) lists for it is hashed and named for that package
+//     and version, and wheels exist for the runtime Python on x86_64 and aarch64;
+//   - the ssh-legacy set keeps paramiko below 5 and pins the versions the seeded ssh-legacy row names;
 //   - every `uses:` in a workflow is pinned to a full 40-hex commit SHA (docker:// to a digest);
 //   - the CI Trivy scan covers the whole repository with all three scanners, fails the job on findings, and its
 //     SARIF upload still runs when it does;
@@ -1174,12 +1177,39 @@ public partial class SupplyChainPinningTests
         return violations;
     }
 
-    [Fact]
-    public void Python_requirements_are_pinned_and_hashed()
+    [Theory]
+    [InlineData("deploy/python/requirements.txt")]
+    [InlineData("deploy/python/requirements-ssh-legacy.txt")]
+    public void Python_requirements_are_pinned_and_hashed(string file)
     {
-        var violations = RequirementsViolations(ReadRepoFile("deploy/python/requirements.txt"), out var count);
-        Assert.True(count > 0, "deploy/python/requirements.txt lists no requirements");
+        var violations = RequirementsViolations(ReadRepoFile(file), out var count);
+        Assert.True(count > 0, $"{file} lists no requirements");
         Assert.True(violations.Count == 0, "requirements without a pin or hash:\n" + string.Join("\n", violations));
+    }
+
+    // The pre-built ssh-legacy environment exists for paramiko < 5 (paramiko 5 removed ssh-rsa). A bump to 5 would
+    // silently remove the fallback, and a seeded row naming other versions than the image installs would never be
+    // adopted (PythonEnvironmentSeeder.AdoptPrebuiltAsync).
+    [Fact]
+    public void Ssh_legacy_requirements_keep_paramiko_below_5_and_match_the_seeded_environment()
+    {
+        var pins = RequirementLines(ReadRepoFile("deploy/python/requirements-ssh-legacy.txt"))
+            .Select(l => PinToken().Match(Tokens(l)[0]))
+            .Where(m => m.Success)
+            .ToDictionary(m => NormalizeName(m.Groups["name"].Value), m => m.Groups["version"].Value, StringComparer.Ordinal);
+        Assert.True(pins.TryGetValue("paramiko", out var paramiko), "ssh-legacy does not pin paramiko");
+        Assert.True(int.Parse(paramiko!.Split('.')[0]) < 5, $"ssh-legacy pins paramiko {paramiko}; it must stay below 5");
+
+        var seeded = nashira_backend.Services.Ai.Seed.PythonEnvironmentSeeder.SshLegacyRequirements.Split('\n');
+        Assert.NotEmpty(seeded);
+        foreach (var line in seeded)
+        {
+            var pin = PinToken().Match(line);
+            Assert.True(pin.Success, $"seeded ssh-legacy line is not an exact pin: {line}");
+            var name = NormalizeName(pin.Groups["name"].Value);
+            Assert.True(pins.TryGetValue(name, out var version) && version == pin.Groups["version"].Value,
+                $"seeded {line} is not what requirements-ssh-legacy.txt pins ({version ?? "nothing"})");
+        }
     }
 
     private const string NetmikoHash = "--hash=sha256:b4875b36604bcc7a72339f3b4d3091ce545ce0b4629f77f7844413b1c380d0e6";
@@ -1387,11 +1417,12 @@ public partial class SupplyChainPinningTests
         return violations;
     }
 
-    [Fact]
-    public void Python_requirements_hash_every_locked_file_and_cover_both_runtime_architectures()
+    [Theory]
+    [InlineData("deploy/python/requirements.txt", "deploy/python/pylock.toml")]
+    [InlineData("deploy/python/requirements-ssh-legacy.txt", "deploy/python/pylock.ssh-legacy.toml")]
+    public void Python_requirements_hash_every_locked_file_and_cover_both_runtime_architectures(string requirements, string pylock)
     {
-        var violations = WheelCoverageViolations(
-            ReadRepoFile("deploy/python/requirements.txt"), ReadRepoFile("deploy/python/pylock.toml"));
+        var violations = WheelCoverageViolations(ReadRepoFile(requirements), ReadRepoFile(pylock));
         Assert.True(violations.Count == 0, "wheel coverage:\n" + string.Join("\n", violations));
     }
 
@@ -1738,8 +1769,10 @@ public partial class SupplyChainPinningTests
         return violations;
     }
 
-    // The checked requirements file, and the directory holding it.
-    private const string RequirementsSource = "deploy/python/requirements.txt";
+    // The checked requirements files, and the directory holding them. An install may read one of them only.
+    private static readonly string[] RequirementsSources =
+        ["deploy/python/requirements.txt", "deploy/python/requirements-ssh-legacy.txt"];
+    private const string RequirementsSource = "deploy/python/requirements.txt or deploy/python/requirements-ssh-legacy.txt";
     private const string RequirementsDirectory = "deploy/python";
 
     // An absolute container path: relative paths taken from the working directory, . and .. resolved, no trailing slash.
@@ -1764,15 +1797,23 @@ public partial class SupplyChainPinningTests
     {
         public bool Covers(string path) => path == Dest || path.StartsWith(Dest.TrimEnd('/') + "/", StringComparison.Ordinal);
 
-        // True when this step puts the checked requirements file, unchanged, at path.
-        public bool CopiesRequirementsTo(string path)
+        // True when this step puts a checked requirements file, unchanged, at path.
+        public bool CopiesRequirementsTo(string path) => CheckedFileAt(path) is not null;
+
+        // The checked requirements file this step puts, unchanged, at path, or null.
+        public string? CheckedFileAt(string path)
         {
-            if (FromElsewhere || Sources.Count != 1) return false;
+            if (FromElsewhere || Sources.Count != 1) return null;
             var source = Sources[0].StartsWith("./", StringComparison.Ordinal) ? Sources[0][2..] : Sources[0];
             source = source.TrimEnd('/');
-            var fileInDest = ContainerPath(Dest, "requirements.txt");
-            return source == RequirementsSource ? path == (IntoDirectory ? fileInDest : Dest)
-                : source == RequirementsDirectory && path == fileInDest;
+            foreach (var checkedFile in RequirementsSources)
+            {
+                var fileInDest = ContainerPath(Dest, Path.GetFileName(checkedFile));
+                if (source == checkedFile ? path == (IntoDirectory ? fileInDest : Dest)
+                    : source == RequirementsDirectory && path == fileInDest)
+                    return checkedFile;
+            }
+            return null;
         }
     }
 
@@ -1801,18 +1842,54 @@ public partial class SupplyChainPinningTests
     /// <summary>
     /// What is wrong with the Python installs in a Dockerfile. Every pip command is found (see <see cref="ParsePip"/>,
     /// <see cref="InstructionCommands"/>). Each install (pip install, uv pip install or sync) must pass
-    /// <see cref="PipInstallViolations"/>, read exactly one requirements file, and that file must be, at that point, the
-    /// copy of deploy/python/requirements.txt made in the same stage (by the last COPY or ADD that writes that path,
+    /// <see cref="PipInstallViolations"/>, read exactly one requirements file, and that file must be, at that point, a
+    /// copy of a checked requirements file (<see cref="RequirementsSources"/>) made in the same stage (by the last COPY or ADD that writes that path,
     /// with no RUN command naming the path in between). A failed install must fail the build, and a pip check (pip,
     /// pip3 or python3 -m pip) whose failure fails the build must run after it in the same stage.
     /// </summary>
-    internal static List<string> PythonInstallViolations(string dockerfile, out int installCount)
+    internal static List<string> PythonInstallViolations(string dockerfile, out int installCount) =>
+        PythonInstallViolations(dockerfile, out installCount, out _);
+
+    /// <summary>One install: the checked requirements file it reads (null when it reads none, or another file) and
+    /// the interpreter it installs into (its --python value, null for the pip program's own).</summary>
+    internal sealed record PythonInstall(string? Requirements, string? Python);
+
+    // The interpreter a pip command acts on: the value of its last --python option (pip's general option, before or
+    // after the subcommand), or null for the interpreter pip itself runs under.
+    internal static string? PipPython(List<string> args)
+    {
+        string? python = null;
+        for (var i = 0; i < args.Count; i++)
+        {
+            if (args[i] == "--") break;
+            if (args[i] == "--python" && i + 1 < args.Count) python = args[++i];
+            else if (args[i].StartsWith("--python=", StringComparison.Ordinal)) python = args[i]["--python=".Length..];
+        }
+        return python;
+    }
+
+    // Whether args are options only (a `pip check` takes no positional argument). The value of a space-separated
+    // `--python <path>` is the option's, not a positional argument.
+    internal static bool OnlyOptions(List<string> args)
+    {
+        for (var i = 0; i < args.Count; i++)
+        {
+            if (args[i] == "--python" && i + 1 < args.Count) { i++; continue; }
+            if (!args[i].StartsWith('-')) return false;
+        }
+        return true;
+    }
+
+    internal static List<string> PythonInstallViolations(string dockerfile, out int installCount, out List<PythonInstall> found)
     {
         var violations = new List<string>();
         var commands = new List<ShellCommand>();
         var stageOfRun = new Dictionary<int, int>();
         var installs = new List<int>();
+        var installTargets = new Dictionary<int, string?>();
         var checks = new List<int>();
+        var checkTargets = new Dictionary<int, string?>();
+        found = new List<PythonInstall>();
         var copies = new List<CopyStep>();
         var workdir = "/";
         int stage = 0, run = 0;
@@ -1854,6 +1931,8 @@ public partial class SupplyChainPinningTests
                         {
                             installCount++;
                             installs.Add(index);
+                            installTargets[index] = PipPython(pip.Args);
+                            string? checkedFile = null;
                             violations.AddRange(PipInstallViolations(pip.Args, out var files).Select(v => $"{command}: {v}"));
                             if (files.Count > 1)
                                 violations.Add($"{command}: reads {files.Count} requirement files; it may read only the copy of {RequirementsSource}");
@@ -1865,14 +1944,17 @@ public partial class SupplyChainPinningTests
                                     violations.Add($"{command}: {file} is not the copy of {RequirementsSource} (last written by {copy?.Text ?? "nothing in this stage"})");
                                     continue;
                                 }
+                                checkedFile = copy.CheckedFileAt(file);
                                 foreach (var earlier in commands.Skip(copy.CommandsBefore).Take(index - copy.CommandsBefore))
                                     if (earlier.Assignments.Concat(earlier.Words).Any(w => w.Contains(file, StringComparison.Ordinal)))
                                         violations.Add($"{command}: {file} may be changed by `{earlier}` before the install");
                             }
+                            found.Add(new PythonInstall(files.Count == 1 ? checkedFile : null, installTargets[index]));
                         }
-                        else if (pip.Subcommand == "check" && pip.Args.All(a => a.StartsWith('-')))
+                        else if (pip.Subcommand == "check" && OnlyOptions(pip.Args))
                         {
                             checks.Add(index);
+                            checkTargets[index] = PipPython(pip.Args);
                         }
                     }
                     break;
@@ -1884,8 +1966,10 @@ public partial class SupplyChainPinningTests
             if (!FailureFailsRun(commands, i))
                 violations.Add($"{commands[i]}: a failed install would not fail the build (a later command decides the RUN's exit status)");
             var installStage = stageOfRun[commands[i].Run];
-            if (!checks.Any(c => c > i && stageOfRun[commands[c].Run] == installStage && FailureFailsRun(commands, c)))
-                violations.Add($"{commands[i]}: no pip check runs after it in the same stage with its failure failing the build");
+            // The check must look at the interpreter the install wrote to: a check of another one proves nothing.
+            if (!checks.Any(c => c > i && stageOfRun[commands[c].Run] == installStage && FailureFailsRun(commands, c)
+                                 && checkTargets[c] == installTargets[i]))
+                violations.Add($"{commands[i]}: no pip check of the same interpreter ({installTargets[i] ?? "pip's own"}) runs after it in the same stage with its failure failing the build");
         }
         return violations;
     }
@@ -1945,15 +2029,24 @@ public partial class SupplyChainPinningTests
         var dockerfiles = FindRepoFiles(IsDockerfileName);
         Assert.Contains("deploy/Dockerfile", dockerfiles);
         var violations = new List<string>();
-        var backendInstalls = 0;
+        List<PythonInstall> backendInstalls = [];
         foreach (var file in dockerfiles)
         {
             var text = ReadRepoFile(file);
-            violations.AddRange(PythonInstallViolations(text, out var installs).Concat(PipEnvironmentViolations(text)).Select(v => $"{file}: {v}"));
-            if (file == "deploy/Dockerfile") backendInstalls = installs;
+            violations.AddRange(PythonInstallViolations(text, out _, out var found).Concat(PipEnvironmentViolations(text)).Select(v => $"{file}: {v}"));
+            if (file == "deploy/Dockerfile") backendInstalls = found;
         }
-        Assert.True(backendInstalls > 0, "deploy/Dockerfile runs no pip install");
         Assert.True(violations.Count == 0, string.Join("\n", violations));
+        // Exactly the two installs, each from its own checked file into its own interpreter (and, from the
+        // checker, each followed by a pip check of that interpreter): the system set into the image's Python, and
+        // the ssh-legacy set into the pre-built environment. Neither file may stand in for the other, and neither
+        // install may be missing.
+        Assert.Equal(
+            [
+                new PythonInstall("deploy/python/requirements.txt", null),
+                new PythonInstall("deploy/python/requirements-ssh-legacy.txt", "/opt/nashira/python-envs/ssh-legacy/bin/python"),
+            ],
+            backendInstalls);
     }
 
     private const string GoodPip =
@@ -2040,6 +2133,18 @@ public partial class SupplyChainPinningTests
     [InlineData("RUN " + GoodPip + " -r /other.txt && pip3 check")]
     [InlineData("RUN pip3 install --ignore-installed --require-hashes --only-binary :all: --no-deps -r /other.txt && pip3 check")]
     [InlineData("COPY deploy/python/other.txt /r.txt\n" + GoodRun)]
+    // the check looks at another interpreter than the install wrote to
+    [InlineData("COPY deploy/python/requirements-ssh-legacy.txt /o/requirements-ssh-legacy.txt\n"
+        + "RUN pip3 --python /v/bin/python install --ignore-installed --require-hashes --only-binary :all: --no-deps "
+        + "-r /o/requirements-ssh-legacy.txt && pip3 check")]
+    [InlineData("COPY deploy/python/requirements-ssh-legacy.txt /o/requirements-ssh-legacy.txt\n"
+        + "RUN pip3 --python /v/bin/python install --ignore-installed --require-hashes --only-binary :all: --no-deps "
+        + "-r /o/requirements-ssh-legacy.txt && pip3 --python=/w/bin/python check")]
+    [InlineData("RUN " + GoodPip + " && pip3 --python=/v/bin/python check")]
+    // a file named like the ssh-legacy requirements, copied from somewhere else
+    [InlineData("COPY deploy/python/other.txt /o/requirements-ssh-legacy.txt\n"
+        + "RUN pip3 --python /v/bin/python install --ignore-installed --require-hashes --only-binary :all: --no-deps "
+        + "-r /o/requirements-ssh-legacy.txt && pip3 --python=/v/bin/python check")]
     [InlineData("COPY extra/ /\n" + GoodRun)]
     [InlineData("RUN echo 'netmiko' >> /r.txt\n" + GoodRun)]
     [InlineData("RUN sed -i 1d /r.txt && " + GoodPip + " && pip3 check")]
@@ -2090,12 +2195,48 @@ public partial class SupplyChainPinningTests
             + "RUN python3 -m pip check",
             // grouped short flags, an attached -r value, set -e in a here-document, exec form check
             CopyRequirements + "RUN <<EOF\nset -eu\npip3 -q install -qI --require-hashes --only-binary :all: --no-deps -r/r.txt\nEOF\nRUN [\"pip3\", \"check\"]",
+            // the pre-built ssh-legacy environment: the second checked file, into a venv made by uv, checked after
+            "FROM x\nCOPY deploy/python/requirements-ssh-legacy.txt /o/requirements-ssh-legacy.txt\n"
+            + "RUN uv venv /v --python /usr/bin/python3 --no-config --no-python-downloads \\\n"
+            + " && pip3 --python /v/bin/python install --no-cache-dir --ignore-installed --require-hashes --only-binary :all: --no-deps \\\n"
+            + "      -r /o/requirements-ssh-legacy.txt \\\n && pip3 --python=/v/bin/python check \\\n && cp /o/requirements-ssh-legacy.txt /v/m.txt",
+            // the same, checked with a space-separated --python after and before the subcommand
+            "FROM x\nCOPY deploy/python/requirements-ssh-legacy.txt /o/requirements-ssh-legacy.txt\n"
+            + "RUN pip3 --python /v/bin/python install --ignore-installed --require-hashes --only-binary :all: --no-deps "
+            + "-r /o/requirements-ssh-legacy.txt && pip3 check --python /v/bin/python",
+            "FROM x\nCOPY deploy/python/requirements-ssh-legacy.txt /o/requirements-ssh-legacy.txt\n"
+            + "RUN pip3 --python /v/bin/python install --ignore-installed --require-hashes --only-binary :all: --no-deps "
+            + "-r /o/requirements-ssh-legacy.txt && pip3 --python /v/bin/python check",
         };
         foreach (var dockerfile in dockerfiles)
         {
             Assert.Empty(AllPythonViolations(dockerfile, out var installs));
             Assert.Equal(1, installs);
         }
+    }
+
+    // What the checker reports for each install: the checked file it read and the interpreter it wrote to.
+    [Fact]
+    public void Pip_checker_reports_each_installs_file_and_interpreter()
+    {
+        const string twoInstalls =
+            "FROM x\nCOPY deploy/python/requirements.txt /r/requirements.txt\n"
+            + "RUN pip3 install --ignore-installed --require-hashes --only-binary :all: --no-deps -r /r/requirements.txt && pip3 check\n"
+            + "COPY deploy/python/requirements-ssh-legacy.txt /r/requirements-ssh-legacy.txt\n"
+            + "RUN pip3 --python /v/bin/python install --ignore-installed --require-hashes --only-binary :all: --no-deps "
+            + "-r /r/requirements-ssh-legacy.txt && pip3 --python=/v/bin/python check\n";
+        Assert.Empty(PythonInstallViolations(twoInstalls, out var count, out var found));
+        Assert.Equal(2, count);
+        Assert.Equal(
+            [new PythonInstall("deploy/python/requirements.txt", null), new PythonInstall("deploy/python/requirements-ssh-legacy.txt", "/v/bin/python")],
+            found);
+
+        // The same file read by both installs is reported as such, so the repository test can tell it apart.
+        var sameFileTwice = twoInstalls.Replace("COPY deploy/python/requirements-ssh-legacy.txt", "COPY deploy/python/requirements.txt");
+        PythonInstallViolations(sameFileTwice, out _, out var twice);
+        Assert.Equal(
+            [new PythonInstall("deploy/python/requirements.txt", null), new PythonInstall("deploy/python/requirements.txt", "/v/bin/python")],
+            twice);
     }
 
     // ── GitHub workflows ───────────────────────────────────────────────────────────────────────────

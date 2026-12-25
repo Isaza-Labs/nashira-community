@@ -34,6 +34,13 @@ public sealed class AppSettingsProvider
     // a consistent set of values, never a half-applied update.
     private volatile Dictionary<string, string?> _values = new();
 
+    // Set by the first successful refresh. Until then nothing stored has been read, which is
+    // not the same statement as "nothing is stored".
+    private volatile bool _loaded;
+
+    /// <summary>Whether the stored values have been read at least once.</summary>
+    public bool Loaded => _loaded;
+
     public AppSettingsProvider(
         IServiceScopeFactory scopes, IConfiguration config, ILogger<AppSettingsProvider> logger)
     {
@@ -63,6 +70,21 @@ public sealed class AppSettingsProvider
         return long.TryParse(raw, out var v) ? v : _config.GetValue(key, fallback);
     }
 
+    /// <summary>
+    /// The value an Admin stored for this key, or null when nothing is stored (no row, or a
+    /// cleared one, which the settings screen stores as a database NULL). Any other stored value
+    /// that is not <c>true</c> (any case, surrounding whitespace aside) is false, including an
+    /// empty or whitespace-only string: only a hand-edited row can hold one, and for a safety
+    /// switch it must fail closed rather than read as "no Admin decision". Unlike <see cref="Raw"/>,
+    /// blank is not treated as absent here.
+    /// Configuration is not consulted: for a key whose deployment value is a ceiling, the
+    /// caller combines the two itself (see PythonProvisioningPolicy).
+    /// </summary>
+    public bool? GetStoredBool(string key) =>
+        _values.TryGetValue(key, out var stored) && stored is not null
+            ? string.Equals(stored.Trim(), "true", StringComparison.OrdinalIgnoreCase)
+            : null;
+
     /// <summary>The stored value, or null when no row overrides this key.</summary>
     private string? Raw(string key) =>
         _values.TryGetValue(key, out var v) && !string.IsNullOrWhiteSpace(v) ? v : null;
@@ -83,6 +105,7 @@ public sealed class AppSettingsProvider
                 .ToListAsync(ct);
 
             _values = rows.ToDictionary(r => r.SettingKey, r => r.SettingValue);
+            _loaded = true;
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {

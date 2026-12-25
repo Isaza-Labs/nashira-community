@@ -4,6 +4,7 @@ using Microsoft.EntityFrameworkCore;
 using nashira_backend.Configuration.Modules;
 using nashira_backend.Data.Db;
 using nashira_backend.Data.Models;
+using nashira_backend.Services.Ai.Seed;
 using nashira_backend.Services.Settings;
 using nashira_backend.Services.Trace;
 using nashira_backend.Services.Worker;
@@ -19,9 +20,13 @@ namespace nashira_backend.BackgroundServices;
 // decision, "may an admin screen make this server install packages"), the same
 // wheels-only default (Python:PipOnlyBinary), the same trace and timeout handling.
 //
-//     uv venv <envs>/<name>.<id>.tmp --python <version|python3> --relocatable
-//     uv pip install --python <tmp>/bin/python -r <effective requirements> [--only-binary :all:]
-//     uv pip freeze --python <tmp>/bin/python
+//     uv venv <envs>/<name>.<id>.tmp --python <version|python3> --relocatable --no-python-downloads
+//     uv pip install --python <tmp>/bin/python -r <effective requirements> --no-python-downloads [--only-binary :all:]
+//     uv pip freeze --python <tmp>/bin/python --no-python-downloads
+//
+// Only while runtime provisioning is enabled (PythonProvisioningPolicy), and only for
+// effective requirements that are exact pins from an allowed index
+// (PythonEnvironmentRules.RequirementsProblem).
 //
 // then the finished build is renamed to <envs>/<name>.<id> and the symlink
 // <envs>/<name> is swapped onto it with one rename(2). An execution resolves the link
@@ -48,7 +53,7 @@ public sealed class PythonEnvironmentBuilderHostedService : BackgroundService
 {
     // A claim older than this belonged to a process that died mid-build. Longer than
     // the provisioner's: an environment is several packages, not one.
-    private static readonly TimeSpan StaleClaim = TimeSpan.FromMinutes(30);
+    internal static readonly TimeSpan StaleClaim = TimeSpan.FromMinutes(30);
 
     private readonly IServiceScopeFactory _scopes;
     private readonly ITraceLogger _trace;
@@ -97,7 +102,30 @@ public sealed class PythonEnvironmentBuilderHostedService : BackgroundService
     internal static int ClampBuildTimeoutSeconds(int configured) =>
         Math.Clamp(configured, MinBuildTimeoutSeconds, MaxBuildTimeoutSeconds);
 
-    private bool ProvisioningEnabled => _settings.GetBool("Python:PackageProvisioningEnabled", true);
+    // The same rule as the pip provisioner: the deployment value is the ceiling, the Admin
+    // setting can only turn it off.
+    internal PythonProvisioningDecision Policy => PythonProvisioningPolicy.Decide(_config, _settings);
+
+    private bool ProvisioningEnabled => Policy.Enabled;
+
+    // The last decision logged, so the policy is logged at startup and whenever it changes.
+    private string? _loggedReason;
+
+    private bool CheckPolicy()
+    {
+        var policy = Policy;
+        if (policy.Reason != _loggedReason)
+        {
+            _loggedReason = policy.Reason;
+            _logger.LogInformation("python.env.builder.policy enabled={Enabled} reason={Reason}",
+                policy.Enabled, policy.Reason);
+        }
+        return policy.Enabled;
+    }
+
+    // Index hosts a requirements file may name with --index-url / --extra-index-url.
+    // Deployment configuration only; empty means the default index alone.
+    private IReadOnlyCollection<string> AllowedIndexHosts => PythonEnvironmentRules.AllowedIndexHosts(_config);
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
@@ -106,8 +134,7 @@ public sealed class PythonEnvironmentBuilderHostedService : BackgroundService
             _logger.LogInformation("python.env.builder.disabled reason=no_fleet_or_automation");
             return;
         }
-        if (!ProvisioningEnabled)
-            _logger.LogInformation("python.env.builder.disabled reason=setting");
+        CheckPolicy();
 
         var envsDir = PythonPackagesLayout.ResolveEnvsDir(_config);
         _logger.LogInformation(
@@ -119,14 +146,22 @@ public sealed class PythonEnvironmentBuilderHostedService : BackgroundService
         {
             try
             {
-                // Re-checked every cycle, like the provisioner: switching it off stops the
-                // next build, and pending rows build when it is switched back on.
-                if (ProvisioningEnabled)
-                {
-                    while (!stoppingToken.IsCancellationRequested && await BuildOneAsync(envsDir, stoppingToken))
-                    {
-                    }
-                }
+                await RetryAdoptionAsync(stoppingToken);
+            }
+            catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
+            {
+                break;
+            }
+            catch (Exception ex)
+            {
+                _logger.LogWarning(ex, "python.env.prebuilt_retry_failed name={Name}", PythonEnvironmentSeeder.SshLegacyName);
+            }
+
+            try
+            {
+                // Re-checked before every claim, like the provisioner: switching it off stops
+                // the next build, and pending rows build when it is switched back on.
+                await DrainAsync(envsDir, stoppingToken);
             }
             catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
             {
@@ -144,8 +179,39 @@ public sealed class PythonEnvironmentBuilderHostedService : BackgroundService
         _logger.LogInformation("python.env.builder.stopped");
     }
 
+    // Whether adopting the pre-built ssh-legacy environment has reached an outcome that a later
+    // attempt cannot change. Startup adoption (PythonEnvironmentSeeder) runs once; when it found
+    // the row under a live claim (for example its own claim from a process that stopped within
+    // the stale window) or contended, nothing else would try again while provisioning is off.
+    private volatile bool _adoptionSettled;
+
+    /// <summary>
+    /// Tries the pre-built ssh-legacy adoption again until it settles, every cycle and whatever the
+    /// provisioning policy (adoption installs nothing). Returns the outcome, or null once settled.
+    /// </summary>
+    internal async Task<PythonEnvironmentSeeder.PrebuiltOutcome?> RetryAdoptionAsync(CancellationToken ct)
+    {
+        if (_adoptionSettled) return null;
+        using var scope = _scopes.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<AppDbContext>();
+        var outcome = await PythonEnvironmentSeeder.AdoptPrebuiltAsync(db,
+            PythonPackagesLayout.ResolveEnvsDir(_config), PythonPackagesLayout.ResolvePrebuiltEnvsDir(_config), ct);
+        if (outcome is not (PythonEnvironmentSeeder.PrebuiltOutcome.Building or PythonEnvironmentSeeder.PrebuiltOutcome.Contended))
+        {
+            _adoptionSettled = true;
+            if (outcome == PythonEnvironmentSeeder.PrebuiltOutcome.Adopted)
+                _logger.LogInformation("python.env.prebuilt name={Name} outcome={Outcome}",
+                    PythonEnvironmentSeeder.SshLegacyName, outcome);
+        }
+        return outcome;
+    }
+
+    /// <summary>Builds claimable rows until none is left or provisioning is turned off.</summary>
+    internal Task<int> DrainAsync(string envsDir, CancellationToken ct) =>
+        PythonProvisioningPolicy.DrainAsync(CheckPolicy, c => BuildOneAsync(envsDir, c), ct);
+
     // Returns true when a row was processed, so the caller keeps draining.
-    private async Task<bool> BuildOneAsync(string envsDir, CancellationToken ct)
+    internal async Task<bool> BuildOneAsync(string envsDir, CancellationToken ct)
     {
         using var scope = _scopes.CreateScope();
         var db = scope.ServiceProvider.GetRequiredService<AppDbContext>();
@@ -153,6 +219,16 @@ public sealed class PythonEnvironmentBuilderHostedService : BackgroundService
         var claim = await ClaimNextAsync(db, ct);
         if (claim is null) return false;
         var (env, claimedAt) = claim.Value;
+
+        // Checked again now that the row is claimed and before uv starts: provisioning may
+        // have been turned off since the caller looked. The row goes back to pending.
+        if (!ProvisioningEnabled)
+        {
+            await RequeueAsync(db, env.PythonEnvironmentId, claimedAt, ct);
+            _logger.LogInformation("python.env.build.released id={Id} name={Name} reason=provisioning_off",
+                env.PythonEnvironmentId, env.Name);
+            return false;
+        }
 
         if (!PythonEnvironmentRules.IsValidName(env.Name))
         {
@@ -168,6 +244,21 @@ public sealed class PythonEnvironmentBuilderHostedService : BackgroundService
         var included = await PythonEnvironmentService.IncludedSpecsAsync(db, env.PythonEnvironmentId, ct);
         var requirements = PythonEnvironmentRules.EffectiveRequirements(env.Requirements, included);
         var hash = PythonEnvironmentRules.Hash(env.PythonVersion, requirements);
+
+        // What is installed must be exact pins from an allowed index, whoever wrote it: the
+        // row (possibly saved before these rules existed) or an allowlist row targeting it.
+        // Refused before uv runs, so nothing unpinned is ever fetched. uv is handed the canonical
+        // form (one validated logical line per line, no continuation or comment), so the bytes it
+        // reads are exactly what was validated and no difference between how uv and this
+        // validator read a requirements file can matter.
+        var canonical = PythonEnvironmentRules.CanonicalRequirements(requirements, AllowedIndexHosts, out var refused);
+        if (canonical is null)
+        {
+            await MarkFailedAsync(db, env.PythonEnvironmentId, claimedAt, $"requirements refused: {refused}", ct);
+            _logger.LogWarning("python.env.build.refused id={Id} name={Name} reason=requirements_policy",
+                env.PythonEnvironmentId, env.Name);
+            return true;
+        }
         var buildId = Guid.NewGuid().ToString("N")[..8];
         var finalDir = Path.Combine(envsDir, $"{env.Name}.{buildId}");
         var tmpDir = finalDir + ".tmp";
@@ -188,29 +279,31 @@ public sealed class PythonEnvironmentBuilderHostedService : BackgroundService
         try
         {
             Directory.CreateDirectory(envsDir);
-            await File.WriteAllTextAsync(requirementsFile, requirements + "\n", ct);
+            await File.WriteAllTextAsync(requirementsFile, canonical + "\n", ct);
 
-            // --relocatable: entry-point scripts (ansible-playbook, netmiko's CLI tools)
-            // get a shebang relative to themselves instead of the absolute .tmp path,
-            // which would no longer exist once the build is renamed into place.
             var venv = await RunAsync(UvExecutable,
-                ["venv", tmpDir, "--python", env.PythonVersion ?? PythonExecutable, "--relocatable", "--no-config"],
-                cleanup, ct);
+                VenvArguments(tmpDir, env.PythonVersion ?? PythonExecutable), cleanup, ct);
             if (venv.Exit != 0)
                 return await FailBuildAsync(db, env, claimedAt, "uv venv", venv, tmpDir, cleanup, trace, ct);
 
-            var tmpPython = PythonPackagesLayout.Interpreter(tmpDir);
-            var installArgs = new List<string>
+            // Checked once more before the step that fetches packages: provisioning turned off
+            // while the venv was made stops the build here, and the row goes back to pending.
+            if (!ProvisioningEnabled)
             {
-                "pip", "install", "--python", tmpPython, "-r", requirementsFile, "--no-config",
-            };
-            // Wheels only: never builds, and so never executes, an sdist's packaging code.
-            if (OnlyBinary) { installArgs.Add("--only-binary"); installArgs.Add(":all:"); }
-            var install = await RunAsync(UvExecutable, installArgs, cleanup, ct);
+                DeleteBuildDirectory(tmpDir, cleanup, env, "provisioning_off");
+                await RequeueAsync(db, env.PythonEnvironmentId, claimedAt, ct);
+                trace.Fail("provisioning turned off", new { name = env.Name });
+                _logger.LogInformation("python.env.build.released id={Id} name={Name} reason=provisioning_off",
+                    env.PythonEnvironmentId, env.Name);
+                return false;
+            }
+
+            var tmpPython = PythonPackagesLayout.Interpreter(tmpDir);
+            var install = await RunAsync(UvExecutable, InstallArguments(tmpPython, requirementsFile, OnlyBinary), cleanup, ct);
             if (install.Exit != 0)
                 return await FailBuildAsync(db, env, claimedAt, "uv pip install", install, tmpDir, cleanup, trace, ct);
 
-            var freeze = await RunAsync(UvExecutable, ["pip", "freeze", "--python", tmpPython, "--no-config"], cleanup, ct);
+            var freeze = await RunAsync(UvExecutable, FreezeArguments(tmpPython), cleanup, ct);
             if (freeze.Exit != 0)
                 return await FailBuildAsync(db, env, claimedAt, "uv pip freeze", freeze, tmpDir, cleanup, trace, ct);
             // The package list is stored as the build's record: a cut one would be wrong, not just short.
@@ -304,6 +397,33 @@ public sealed class PythonEnvironmentBuilderHostedService : BackgroundService
         return true;
     }
 
+    // --no-python-downloads on every uv command (and UV_PYTHON_DOWNLOADS=never in its
+    // environment): an interpreter is used only when it is already installed. A python_version
+    // the image does not have fails the build instead of downloading a managed interpreter.
+
+    /// <summary>The arguments of <c>uv venv</c>.</summary>
+    /// <remarks>--relocatable: entry-point scripts (ansible-playbook, netmiko's CLI tools) get a
+    /// shebang relative to themselves instead of the absolute .tmp path, which would no longer
+    /// exist once the build is renamed into place.</remarks>
+    internal static List<string> VenvArguments(string dir, string python) =>
+        ["venv", dir, "--python", python, "--relocatable", "--no-config", "--no-python-downloads"];
+
+    /// <summary>The arguments of <c>uv pip install</c> of the effective requirements file.</summary>
+    internal static List<string> InstallArguments(string python, string requirementsFile, bool onlyBinary)
+    {
+        var args = new List<string>
+        {
+            "pip", "install", "--python", python, "-r", requirementsFile, "--no-config", "--no-python-downloads",
+        };
+        // Wheels only: never builds, and so never executes, an sdist's packaging code.
+        if (onlyBinary) { args.Add("--only-binary"); args.Add(":all:"); }
+        return args;
+    }
+
+    /// <summary>The arguments of <c>uv pip freeze</c>.</summary>
+    internal static List<string> FreezeArguments(string python) =>
+        ["pip", "freeze", "--python", python, "--no-config", "--no-python-downloads"];
+
     // Conditional UPDATE: only the process that flips a claimable row to `building`
     // wins, so replicas sharing the volume never build the same environment at once.
     private async Task<(PythonEnvironment Env, DateTime ClaimedAt)?> ClaimNextAsync(AppDbContext db, CancellationToken ct)
@@ -362,18 +482,23 @@ public sealed class PythonEnvironmentBuilderHostedService : BackgroundService
                 .SetProperty(e => e.UpdatedAt, DateTime.UtcNow), ct);
 
     // Only while the claim is still ours: an edit that re-queued the row must not be
-    // overwritten with the failure of the definition it replaced.
-    private Task MarkFailedAsync(AppDbContext db, Guid id, DateTime claimedAt, string error, CancellationToken ct) =>
-        db.PythonEnvironments
+    // overwritten with the failure of the definition it replaced. The error is stored with URL
+    // credentials masked, whatever produced it, so LastError never holds a password even before
+    // a response masks it again.
+    private Task MarkFailedAsync(AppDbContext db, Guid id, DateTime claimedAt, string error, CancellationToken ct)
+    {
+        var masked = PythonEnvironmentRules.MaskCredentials(error) ?? string.Empty;
+        return db.PythonEnvironments
             .Where(e => e.PythonEnvironmentId == id
                 && e.Status == PythonEnvironment.StatusBuilding
                 && e.ClaimedBy == _claimant && e.ClaimedAt == claimedAt)
             .ExecuteUpdateAsync(s => s
                 .SetProperty(e => e.Status, PythonEnvironment.StatusFailed)
-                .SetProperty(e => e.LastError, error)
+                .SetProperty(e => e.LastError, masked)
                 .SetProperty(e => e.ClaimedBy, (string?)null)
                 .SetProperty(e => e.ClaimedAt, (DateTime?)null)
                 .SetProperty(e => e.UpdatedAt, DateTime.UtcNow), ct);
+    }
 
     // Points <envs>/<name> at the new build and returns the build it pointed at before
     // (null when there was none).
@@ -405,16 +530,27 @@ public sealed class PythonEnvironmentBuilderHostedService : BackgroundService
             previous = aside;
         }
 
-        var tmpLink = Path.Combine(envsDir, $".{name}.{Guid.NewGuid().ToString("N")[..8]}.link");
         // Relative target, so the volume can be mounted elsewhere and still resolve.
-        Directory.CreateSymbolicLink(tmpLink, Path.GetFileName(buildDir));
+        PointLinkAt(envsDir, name, Path.GetFileName(buildDir));
+        return previous;
+    }
+
+    /// <summary>
+    /// Makes <c>&lt;envs&gt;/&lt;name&gt;</c> a symbolic link to <paramref name="target"/> with one rename(2) of a
+    /// freshly made link onto it: a reader resolving the path sees the old target or the new one, never nothing.
+    /// Replaces a link (dangling or not) or creates one; never a real directory (rename(2) refuses that). Unix only.
+    /// </summary>
+    internal static void PointLinkAt(string envsDir, string name, string target)
+    {
+        var link = Path.Combine(envsDir, name);
+        var tmpLink = Path.Combine(envsDir, $".{name}.{Guid.NewGuid().ToString("N")[..8]}.link");
+        Directory.CreateSymbolicLink(tmpLink, target);
         if (Rename(tmpLink, link) != 0)
         {
             var errno = Marshal.GetLastPInvokeError();
             try { File.Delete(tmpLink); } catch { /* best effort */ }
-            throw new IOException($"could not swap {link} onto {buildDir} (errno {errno})");
+            throw new IOException($"could not point {link} at {target} (errno {errno})");
         }
-        return previous;
     }
 
     [DllImport("libc", EntryPoint = "rename", SetLastError = true)]
@@ -550,8 +686,19 @@ public sealed class PythonEnvironmentBuilderHostedService : BackgroundService
     /// The row's error for a failed uv step: the step (the backend's own name for it), the exit code and a fixed
     /// classification of why (see ChildProcessOutput.Classify). Nothing uv printed is stored.
     /// </summary>
-    internal static string BuildFailure(string step, int exit, string stdout, string stderr) =>
-        $"{step} failed (exit {exit}): {ChildProcessOutput.Describe(PythonPackageProvisionerHostedService.Classify(stdout, stderr))}";
+    internal static string BuildFailure(string step, int exit, string stdout, string stderr)
+    {
+        var failure = PythonPackageProvisionerHostedService.Classify(stdout, stderr);
+        var text = $"{step} failed (exit {exit}): {ChildProcessOutput.Describe(failure)}";
+        // Interpreter downloads are off, so a python_version the image lacks ends here, at uv venv.
+        return step == "uv venv" && failure == ChildProcessOutput.Failure.InterpreterNotFound
+            ? text + InterpreterNotInstalledHint
+            : text;
+    }
+
+    internal const string InterpreterNotInstalledHint =
+        " (managed interpreter downloads are disabled: install that Python version in the image, "
+        + "or clear python_version to use the image's python3)";
 
     /// <summary>The stored text for an exception during a build: its class only, never its message.</summary>
     internal static string UnexpectedFailure(Exception ex) => $"build failed ({ex.GetType().Name})";
@@ -565,9 +712,9 @@ public sealed class PythonEnvironmentBuilderHostedService : BackgroundService
     internal const int MaxCapturedChars = 1024 * 1024;
 
     /// <summary>
-    /// The complete environment of a uv process: the base allowlist (PATH, locale, TZ, TMPDIR), NO_COLOR and
-    /// UV_NO_CONFIG, the cache and interpreter directories (the host's values when set, else under the packages
-    /// root), and the proxy and CA variables listed under ChildProcess:PassThrough. Not the image's PYTHONPATH: it
+    /// The complete environment of a uv process: the base allowlist (PATH, locale, TZ, TMPDIR), NO_COLOR,
+    /// UV_NO_CONFIG and UV_PYTHON_DOWNLOADS=never, the cache and interpreter directories (the host's values when set,
+    /// else under the packages root), and the proxy and CA variables listed under ChildProcess:PassThrough. Not the image's PYTHONPATH: it
     /// points at the SSH runner's modules and would leak onto sys.path of every probe uv runs.
     /// </summary>
     internal static Dictionary<string, string> ChildEnvironment(

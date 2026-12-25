@@ -4,6 +4,79 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 
+## Unreleased: runtime Python provisioning policy
+
+Runtime Python installs (pip installs of packages approved under Admin → Python modules, and
+uv builds of Admin → Python environments) are now off unless the deployment opts in, take
+exact pins only, fetch only from allowed indexes and never download an interpreter.
+**Read the upgrade note before upgrading.**
+
+- **Off by default.** `Python:PackageProvisioningEnabled` is `false` in `appsettings.json`,
+  in the code fallbacks and in `deploy/docker-compose.yml` (`PYTHON_PACKAGE_PROVISIONING`,
+  documented in `deploy/.env.example`). The deployment value is the ceiling: the Admin
+  settings row can turn provisioning off but not on while the deployment has it off, in every
+  environment, and the settings screen shows the effective value and its source accordingly.
+  The pip provisioner and the uv builder share one rule (`PythonProvisioningPolicy`), check it
+  before every claim and again before anything runs (so a configuration reload or an Admin
+  change stops the next install, not the next sweep), treat it as off until the stored Admin
+  values have been read once, and log it at startup and whenever it changes (`enabled`,
+  `deployment_off`, `settings_not_loaded`, `admin_off`). Only an exact `true` (any case) in
+  the deployment value enables it. Only a missing or cleared (NULL) Admin value leaves the
+  deployment value in charge; any other stored value that is not `true`, including an empty or
+  blank string, counts as off.
+- **Exact pins.** An allowlist `pip_spec` must be `name==version` (extras allowed). An
+  environment's requirements may hold only comments, blank lines, `name==version` lines
+  optionally followed by `--hash=sha256:` options, and allowed index options. Every form pip
+  and uv could read differently is refused: a continued option line (uv does not join it, so it
+  would read the next line on its own; only a pin may be continued, and only onto its `--hash`
+  options), a backslash anywhere but at the end of a continued line, a comment line ending in a
+  backslash, a continued line carrying a comment, `$` anywhere (both expand `${VAR}` before
+  parsing), and characters outside printable ASCII. A build hands uv a canonical copy of the
+  validated lines (one per line, no continuations or comments), so uv reads exactly what was
+  checked. The rule is checked on save and again on the effective requirements before every
+  build (allowlist contributions included) and before every pip install, so a row saved
+  earlier with a range fails its next build or install with the reason. Builds and installs
+  that already completed are not touched.
+- **Index allowlist.** `--index-url` / `-i` / `--extra-index-url` are accepted only for a
+  plain https URL whose host is listed in the new deployment setting `Python:AllowedIndexHosts`
+  (`PYTHON_ALLOWED_INDEX_HOSTS`, empty by default): optional `user:password@` of unencoded
+  characters, no query, fragment, percent-encoding, backslash or quotes. `--find-links`, `--trusted-host`,
+  `--no-index`, every other pip option, direct URL, VCS, `file://` and local path requirements
+  and http indexes are refused. With no index option the default index is used. What is
+  enforced at runtime is the direct requirements and the indexes they name: transitive
+  dependencies still resolve from the index without hashes, and index redirects are followed.
+- **No interpreter downloads.** Every uv command passes `--no-python-downloads` and runs with
+  `UV_PYTHON_DOWNLOADS=never`; a `python_version` the image does not have fails the build with
+  that reason. pip installs pass `--isolated` and `--no-input` and run with
+  `PIP_CONFIG_FILE=/dev/null`, so no `PIP_*` variable and no pip configuration file (global,
+  site or user) changes what is fetched. A `PIP_CERT` listed in `ChildProcess:PassThrough`,
+  which `--isolated` would ignore, is passed to pip as `--cert`.
+- **`ssh-legacy` ships pre-built.** The image builds it into `/opt/nashira/python-envs/ssh-legacy`
+  from the new `deploy/python/requirements-ssh-legacy.txt` (the SSH runner's set with
+  `paramiko==4.0.0`, every file sha256-hashed, wheels only, `--no-deps`, then `pip check`;
+  `pylock.ssh-legacy.toml` lists its files). The seeded row now pins `netmiko==4.8.0`,
+  `paramiko==4.0.0`, `textfsm==2.1.2`, `ntc-templates==9.4.1`. At startup a row with exactly
+  those pins and no usable build is pointed at the pre-built copy and marked `ready`, with the
+  `requirements_hash` a runtime build would record, so the SSH fallback works with
+  provisioning off. A row with a usable build is left as it is; a row still carrying the old
+  seeded range list is moved to the new pins only while it has no usable build. Adoption
+  claims the row the way the builder does and publishes only if nothing changed meanwhile, so
+  it is safe with several replicas, a running builder or an Admin edit; the link is swapped
+  and the row marked ready under one row lock, so a lost claim never repoints it. A build claim
+  older than the builder's stale window no longer blocks it, an adoption that could not finish
+  at startup is retried by the builder's loop whatever the policy, and a file or directory at
+  the link path is never replaced.
+- **Regression tests** for the defaults, the ceiling in both services, the pin grammar, the
+  index allowlist, the uv and pip argument lists, the pre-built adoption, and the hashed,
+  wheel-only ssh-legacy install (`SupplyChainPinningTests`).
+
+Upgrade note: a deployment that relies on Admin runtime installs or environment builds must
+set `PYTHON_PACKAGE_PROVISIONING=true` and use exact `==` pins (and list any private index
+host in `PYTHON_ALLOWED_INDEX_HOSTS`). Packages and environments already installed keep
+working; pending ones wait until provisioning is enabled. An existing `ssh-legacy` row with
+the old range list keeps its current build; to rebuild it, replace its requirements with the
+pins above. Rollback: set `PYTHON_PACKAGE_PROVISIONING=true` again.
+
 ## Unreleased: build supply chain pins
 
 - **Hashed Python dependencies.** `deploy/python/requirements.txt` lists the sha256 of every

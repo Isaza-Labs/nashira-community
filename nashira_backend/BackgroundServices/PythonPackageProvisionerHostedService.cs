@@ -20,7 +20,10 @@ namespace nashira_backend.BackgroundServices;
 // ImportError that pointed at the script rather than at the missing install. The row
 // carried Status/PipSpec columns for exactly this and nothing ever moved them.
 //
-//     pip3 install --target <PackagesDir>/site [--only-binary :all:] <pip_spec>
+//     pip3 install --isolated --no-input --target <PackagesDir>/site [--only-binary :all:] <name==version>
+//
+// Only while runtime provisioning is enabled (PythonProvisioningPolicy: off unless the
+// deployment opts in), and only for an exact name==version pin.
 //
 // Runs OUTSIDE the snippet sandbox — this process has network, the sandbox is the
 // thing that does not. Rows are claimed with a conditional UPDATE, so several replicas
@@ -65,17 +68,33 @@ public sealed partial class PythonPackageProvisionerHostedService : BackgroundSe
 
     // Checked every cycle rather than once at startup. Read once, turning provisioning
     // off would have taken effect only on restart, and turning it back on would have
-    // needed another one — while the queued packages sat there looking broken.
-    private bool ProvisioningEnabled =>
-        _settings.GetBool("Python:PackageProvisioningEnabled", true);
+    // needed another one, while the queued packages sat there looking broken.
+    // The deployment value is the ceiling; the Admin setting can only turn it off (see
+    // PythonProvisioningPolicy, shared with the environment builder).
+    internal PythonProvisioningDecision Policy => PythonProvisioningPolicy.Decide(_config, _settings);
+
+    private bool ProvisioningEnabled => Policy.Enabled;
+
+    // The last decision logged, so the policy is logged at startup and whenever it changes.
+    private string? _loggedReason;
+
+    private bool CheckPolicy()
+    {
+        var policy = Policy;
+        if (policy.Reason != _loggedReason)
+        {
+            _loggedReason = policy.Reason;
+            _logger.LogInformation("python.pkg.provisioner.policy enabled={Enabled} reason={Reason}",
+                policy.Enabled, policy.Reason);
+        }
+        return policy.Enabled;
+    }
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
-        // Opt-out for a deployment that does not want pip reachable from an admin
-        // screen at all. Default on: the column exists, the UI offers it, and a
-        // silently-never-installed package is worse than no feature.
-        if (!ProvisioningEnabled)
-            _logger.LogInformation("python.pkg.provisioner.disabled reason=setting");
+        // Off unless the deployment opts in (PYTHON_PACKAGE_PROVISIONING=true): pip
+        // reachable from an Admin screen is a deployment decision, not a default.
+        CheckPolicy();
 
         var siteDir = PythonPackagesLayout.ResolveSiteDir(_config);
         _logger.LogInformation(
@@ -90,7 +109,7 @@ public sealed partial class PythonPackageProvisionerHostedService : BackgroundSe
                 // Re-checked each cycle, so switching it off stops the next install
                 // rather than the next restart. The loop keeps turning either way:
                 // pending rows stay pending and install when it is switched back on.
-                if (!ProvisioningEnabled)
+                if (!CheckPolicy())
                 {
                     try { await Task.Delay(TimeSpan.FromSeconds(IntervalSeconds), stoppingToken); }
                     catch (OperationCanceledException) { return; }
@@ -98,10 +117,9 @@ public sealed partial class PythonPackageProvisionerHostedService : BackgroundSe
                 }
 
                 // Drain everything claimable before sleeping: approving five packages
-                // at once should not take five sweeps.
-                while (!stoppingToken.IsCancellationRequested && await ProvisionOneAsync(siteDir, stoppingToken))
-                {
-                }
+                // at once should not take five sweeps. The policy is checked again before
+                // every claim, so turning it off stops the next install.
+                await DrainAsync(siteDir, stoppingToken);
             }
             catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
             {
@@ -119,16 +137,69 @@ public sealed partial class PythonPackageProvisionerHostedService : BackgroundSe
         _logger.LogInformation("python.pkg.provisioner.stopped");
     }
 
+    /// <summary>Processes claimable rows until none is left or provisioning is turned off.</summary>
+    internal Task<int> DrainAsync(string siteDir, CancellationToken ct) =>
+        PythonProvisioningPolicy.DrainAsync(CheckPolicy, c => ProvisionOneAsync(siteDir, c), ct);
+
     // Returns true when a row was processed, so the caller keeps draining.
-    private async Task<bool> ProvisionOneAsync(string siteDir, CancellationToken ct)
+    internal async Task<bool> ProvisionOneAsync(string siteDir, CancellationToken ct)
     {
         using var scope = _scopes.CreateScope();
         var db = scope.ServiceProvider.GetRequiredService<AppDbContext>();
 
-        var module = await ClaimNextAsync(db, ct);
-        if (module is null) return false;
+        var claim = await ClaimNextAsync(db, ct);
+        if (claim is null) return false;
+        var (module, claimedAt) = claim.Value;
+
+        // Every update below is conditional on this claim (status `installing` and the UpdatedAt the
+        // claim wrote): an edit that changes the install, a retry, a revoke or another worker taking
+        // over a stale claim changes UpdatedAt, and this worker's outcome must then not overwrite
+        // theirs. An update that matches no row means the claim was lost: that is logged, and the
+        // outcome is not reported as recorded.
+        void ClaimLost(string outcome) =>
+            _logger.LogWarning("python.pkg.install.claim_lost id={Id} module={Module} outcome={Outcome} "
+                + "reason=row_changed_while_claimed", module.AllowedPythonModuleId, module.Module, outcome);
+
+        async Task<bool> MarkFailedAsync(string error)
+        {
+            if (await MarkFailedClaimedAsync(db, module.AllowedPythonModuleId, claimedAt, error, ct) == 1) return true;
+            ClaimLost("failed");
+            return false;
+        }
+
+        async Task<bool> MarkReadyClaimedAsync(string? version)
+        {
+            if (await MarkReadyAsync(db, module.AllowedPythonModuleId, claimedAt, version, ct) == 1) return true;
+            ClaimLost("ready");
+            return false;
+        }
+
+        // Checked again now that the row is claimed and before anything runs: provisioning
+        // may have been turned off since the caller looked. The row goes back to pending.
+        if (!ProvisioningEnabled)
+        {
+            if (await ReleaseClaimAsync(db, module.AllowedPythonModuleId, claimedAt, ct) == 1)
+                _logger.LogInformation("python.pkg.install.released id={Id} module={Module} reason=provisioning_off",
+                    module.AllowedPythonModuleId, module.Module);
+            else
+                ClaimLost("released");
+            return false;
+        }
 
         var spec = string.IsNullOrWhiteSpace(module.PipSpec) ? module.Module : module.PipSpec.Trim();
+
+        // Only an exact name==version pin is installed or marked ready. The API refuses anything
+        // else on save; a row saved before that rule (an unpinned name, a range) fails here with
+        // the reason rather than installing whatever version the index offers today. Checked for
+        // rows that skip the system install too: the environments they target refuse such a spec
+        // in their effective requirements anyway, and a ready row should mean a valid pin.
+        if (PythonEnvironmentRules.ExactPinProblem(spec) is { } pinProblem)
+        {
+            await MarkFailedAsync(pinProblem);
+            _logger.LogWarning("python.pkg.install.refused id={Id} module={Module} reason=not_exact_pin",
+                module.AllowedPythonModuleId, module.Module);
+            return true;
+        }
 
         // A row whose install targets do not include the system Python has nothing to
         // install here: the uv environments it targets get it through their effective
@@ -138,13 +209,13 @@ public sealed partial class PythonPackageProvisionerHostedService : BackgroundSe
         var plan = PlanSystemInstall(module);
         if (plan.Kind != SystemInstallKind.Install)
         {
-            if (plan.Kind == SystemInstallKind.SkipReady)
-                await MarkReadyAsync(db, module.AllowedPythonModuleId, version: null, ct);
-            else
-                await MarkFailedAsync(db, module.AllowedPythonModuleId, plan.Error!, ct);
-            _logger.LogInformation(
-                "python.pkg.install.skipped id={Id} module={Module} reason=not_a_system_target outcome={Outcome}",
-                module.AllowedPythonModuleId, module.Module, plan.Kind);
+            var recorded = plan.Kind == SystemInstallKind.SkipReady
+                ? await MarkReadyClaimedAsync(version: null)
+                : await MarkFailedAsync(plan.Error!);
+            if (recorded)
+                _logger.LogInformation(
+                    "python.pkg.install.skipped id={Id} module={Module} reason=not_a_system_target outcome={Outcome}",
+                    module.AllowedPythonModuleId, module.Module, plan.Kind);
             return true;
         }
 
@@ -165,8 +236,7 @@ public sealed partial class PythonPackageProvisionerHostedService : BackgroundSe
             var install = await InstallAsync(siteDir, spec, ct);
             if (install.Exit != 0)
             {
-                await MarkFailedAsync(db, module.AllowedPythonModuleId,
-                    InstallFailure(install.Exit, install.Stdout, install.Stderr), ct);
+                await MarkFailedAsync(InstallFailure(install.Exit, install.Stdout, install.Stderr));
                 _logger.LogWarning(
                     "python.pkg.install.failed id={Id} module={Module} exit={Exit}",
                     module.AllowedPythonModuleId, module.Module, install.Exit);
@@ -187,12 +257,19 @@ public sealed partial class PythonPackageProvisionerHostedService : BackgroundSe
             if (discovered is { Length: > 0 }
                 && !string.Equals(discovered, module.Module, StringComparison.OrdinalIgnoreCase))
             {
-                var renamed = await RenameModuleAsync(db, module, discovered, ct);
-                if (!renamed)
+                var renamed = await RenameModuleAsync(db, module, discovered, claimedAt, ct);
+                if (renamed == RenameOutcome.ClaimLost)
                 {
-                    await MarkFailedAsync(db, module.AllowedPythonModuleId,
+                    _logger.LogInformation("python.pkg.install.superseded id={Id} module={Module}",
+                        module.AllowedPythonModuleId, module.Module);
+                    trace.Fail("superseded", new { module = module.Module, spec });
+                    return true;
+                }
+                if (renamed == RenameOutcome.Taken)
+                {
+                    await MarkFailedAsync(
                         $"'{spec}' imports as '{discovered}', which is already on the allowlist — "
-                        + "remove one of the two rows", ct);
+                        + "remove one of the two rows");
                     trace.Fail($"'{discovered}' already allowed", new { module = module.Module, spec });
                     return true;
                 }
@@ -209,9 +286,9 @@ public sealed partial class PythonPackageProvisionerHostedService : BackgroundSe
             // harmless today, and relying on that reading is how it stops being.)
             if (!ImportNameRegex().IsMatch(module.Module))
             {
-                await MarkFailedAsync(db, module.AllowedPythonModuleId,
+                await MarkFailedAsync(
                     $"'{spec}' installed, but the module it provides could not be determined — "
-                    + "set the module name by hand (the name a script writes after `import`)", ct);
+                    + "set the module name by hand (the name a script writes after `import`)");
                 _logger.LogWarning(
                     "python.pkg.import_name.unresolved id={Id} spec={Spec}",
                     module.AllowedPythonModuleId, spec);
@@ -222,9 +299,9 @@ public sealed partial class PythonPackageProvisionerHostedService : BackgroundSe
             var verify = await VerifyImportAsync(siteDir, module.Module, ct);
             if (verify.Exit != 0)
             {
-                await MarkFailedAsync(db, module.AllowedPythonModuleId,
+                await MarkFailedAsync(
                     $"installed, but '{module.Module}' did not import — check the module name against the "
-                    + $"pip package (pip install pyyaml imports as yaml); {ChildProcessOutput.ClassifyImport(verify.Stderr)}", ct);
+                    + $"pip package (pip install pyyaml imports as yaml); {ChildProcessOutput.ClassifyImport(verify.Stderr)}");
                 _logger.LogWarning(
                     "python.pkg.verify.failed id={Id} module={Module}",
                     module.AllowedPythonModuleId, module.Module);
@@ -235,7 +312,13 @@ public sealed partial class PythonPackageProvisionerHostedService : BackgroundSe
 
             // Only a bounded, single-line version string is kept: whatever else the import printed is not stored.
             var version = InstalledVersion(verify.Stdout, verify.StdoutTruncated);
-            await MarkReadyAsync(db, module.AllowedPythonModuleId, version, ct);
+            if (!await MarkReadyClaimedAsync(version))
+            {
+                // Installed, but the row changed while it was claimed: the result is not recorded and
+                // not reported as a success. The row's new state (re-queued, revoked, taken over) decides.
+                trace.Fail("claim lost before the result was recorded", new { module = module.Module, spec });
+                return true;
+            }
             _logger.LogInformation(
                 "python.pkg.install.ok id={Id} module={Module} version={Version}",
                 module.AllowedPythonModuleId, module.Module, version);
@@ -254,7 +337,7 @@ public sealed partial class PythonPackageProvisionerHostedService : BackgroundSe
             // The stored row and the trace carry a stable classification; the exception itself goes to the server
             // log only (it comes from the backend, the database or the file system, never from pip's output).
             var failure = UnexpectedFailure(ex);
-            await MarkFailedAsync(db, module.AllowedPythonModuleId, failure, ct);
+            await MarkFailedAsync(failure);
             _logger.LogError(ex, "python.pkg.install.error id={Id} module={Module}",
                 module.AllowedPythonModuleId, module.Module);
             trace.Fail(failure, new { module = module.Module, spec });
@@ -292,7 +375,8 @@ public sealed partial class PythonPackageProvisionerHostedService : BackgroundSe
 
     // Conditional UPDATE: only the process that flips a claimable row to `installing`
     // wins, so replicas never install the same package concurrently into one volume.
-    private static async Task<AllowedPythonModule?> ClaimNextAsync(AppDbContext db, CancellationToken ct)
+    // Returns the claimed row and the UpdatedAt the claim wrote, which identifies the claim.
+    internal static async Task<(AllowedPythonModule Module, DateTime ClaimedAt)?> ClaimNextAsync(AppDbContext db, CancellationToken ct)
     {
         var staleBefore = DateTime.UtcNow - StaleClaim;
 
@@ -308,34 +392,52 @@ public sealed partial class PythonPackageProvisionerHostedService : BackgroundSe
 
         foreach (var id in candidates)
         {
+            // Truncated to whole microseconds, which is what Postgres stores, so the claim
+            // checks on the way out compare like with like.
+            var now = DateTime.UtcNow;
+            now = new DateTime(now.Ticks - now.Ticks % 10, DateTimeKind.Utc);
             var claimed = await db.AllowedPythonModules
                 .Where(m => m.AllowedPythonModuleId == id
                     && (m.Status == AllowedPythonModule.StatusPending
                         || (m.Status == AllowedPythonModule.StatusInstalling && m.UpdatedAt < staleBefore)))
                 .ExecuteUpdateAsync(s => s
                     .SetProperty(m => m.Status, AllowedPythonModule.StatusInstalling)
-                    .SetProperty(m => m.UpdatedAt, DateTime.UtcNow), ct);
+                    .SetProperty(m => m.UpdatedAt, now), ct);
 
             if (claimed == 1)
-                return await db.AllowedPythonModules.AsNoTracking()
+            {
+                var row = await db.AllowedPythonModules.AsNoTracking()
                     .FirstOrDefaultAsync(m => m.AllowedPythonModuleId == id, ct);
+                if (row is not null) return (row, now);
+            }
         }
 
         return null;
     }
 
-    private static Task MarkReadyAsync(AppDbContext db, Guid id, string? version, CancellationToken ct) =>
+    // Hands a claimed row back to the queue untouched, only while the claim is still this one.
+    internal static Task<int> ReleaseClaimAsync(AppDbContext db, Guid id, DateTime claimedAt, CancellationToken ct) =>
         db.AllowedPythonModules
-            .Where(m => m.AllowedPythonModuleId == id)
+            .Where(m => m.AllowedPythonModuleId == id && m.Status == AllowedPythonModule.StatusInstalling
+                && m.UpdatedAt == claimedAt)
+            .ExecuteUpdateAsync(s => s
+                .SetProperty(m => m.Status, AllowedPythonModule.StatusPending)
+                .SetProperty(m => m.UpdatedAt, DateTime.UtcNow), ct);
+
+    internal static Task<int> MarkReadyAsync(AppDbContext db, Guid id, DateTime claimedAt, string? version, CancellationToken ct) =>
+        db.AllowedPythonModules
+            .Where(m => m.AllowedPythonModuleId == id && m.Status == AllowedPythonModule.StatusInstalling
+                && m.UpdatedAt == claimedAt)
             .ExecuteUpdateAsync(s => s
                 .SetProperty(m => m.Status, AllowedPythonModule.StatusReady)
                 .SetProperty(m => m.InstalledVersion, version)
                 .SetProperty(m => m.Error, (string?)null)
                 .SetProperty(m => m.UpdatedAt, DateTime.UtcNow), ct);
 
-    private static Task MarkFailedAsync(AppDbContext db, Guid id, string error, CancellationToken ct) =>
+    internal static Task<int> MarkFailedClaimedAsync(AppDbContext db, Guid id, DateTime claimedAt, string error, CancellationToken ct) =>
         db.AllowedPythonModules
-            .Where(m => m.AllowedPythonModuleId == id)
+            .Where(m => m.AllowedPythonModuleId == id && m.Status == AllowedPythonModule.StatusInstalling
+                && m.UpdatedAt == claimedAt)
             .ExecuteUpdateAsync(s => s
                 .SetProperty(m => m.Status, AllowedPythonModule.StatusFailed)
                 .SetProperty(m => m.Error, error)
@@ -343,23 +445,55 @@ public sealed partial class PythonPackageProvisionerHostedService : BackgroundSe
 
     private Task<ProcessResult> InstallAsync(string targetDir, string spec, CancellationToken ct)
     {
+        var cert = PipCert(ChildProcessEnvironment.ConfiguredPassThrough(_config), ChildProcessEnvironment.Host());
+        var args = InstallArguments(targetDir, spec, OnlyBinary, cert);
+
+        // The only run that reaches the network: the operator-listed proxy and CA variables go to it alone.
+        return RunAsync(PipExecutable, args, pythonPath: null, network: true, InstallTimeoutSeconds, ct);
+    }
+
+    /// <summary>
+    /// The CA bundle pip is to use: the value of <c>PIP_CERT</c> when the deployment lists it under
+    /// ChildProcess:PassThrough and it is set, else null. --isolated makes pip ignore every PIP_* option variable,
+    /// this one included, so a listed PIP_CERT is passed as <c>--cert</c> instead; no other PIP_* variable is.
+    /// </summary>
+    internal static string? PipCert(IReadOnlyList<string> passThrough, System.Collections.IDictionary hostEnvironment)
+    {
+        if (!passThrough.Contains("PIP_CERT", StringComparer.Ordinal)) return null;
+        var value = (hostEnvironment["PIP_CERT"] as string)?.Trim();
+        return string.IsNullOrEmpty(value) || value.Contains('\0') ? null : value;
+    }
+
+    // The result of pointing a claimed row at the name it actually imports as.
+    private enum RenameOutcome { Renamed, Taken, ClaimLost }
+
+    /// <summary>The arguments of one pip install of <paramref name="spec"/> into <paramref name="targetDir"/>.</summary>
+    internal static List<string> InstallArguments(string targetDir, string spec, bool onlyBinary, string? cert = null)
+    {
         var args = new List<string>
         {
-            "install", "--target", targetDir,
+            "install",
+            // --isolated: pip ignores the user config file and every PIP_* option variable;
+            // PIP_CONFIG_FILE=/dev/null in the child environment (ChildProcessEnvironment)
+            // makes it skip the global and site pip.conf too. So nothing outside this
+            // argument list (an index, find-links, trusted hosts) changes what is fetched.
+            // --no-input replaces PIP_NO_INPUT, which --isolated ignores.
+            "--isolated", "--no-input",
+            "--target", targetDir,
             // --upgrade so re-approving a pinned version actually replaces what is
             // already in the target dir instead of pip deciding it is satisfied.
             "--upgrade",
             "--break-system-packages", "--no-cache-dir",
             "--no-warn-script-location", "--disable-pip-version-check",
         };
+        // A custom CA bundle the deployment passed as PIP_CERT, which --isolated would ignore.
+        if (cert is not null) { args.Add("--cert"); args.Add(cert); }
         // Wheels only: never builds or executes an sdist's packaging code.
-        if (OnlyBinary) { args.Add("--only-binary"); args.Add(":all:"); }
-        // One token, charset-validated at the API layer, and passed via ArgumentList
-        // so there is no shell to inject into either way.
+        if (onlyBinary) { args.Add("--only-binary"); args.Add(":all:"); }
+        // One token, an exact pin validated at the API layer and again before the install,
+        // passed via ArgumentList so there is no shell to inject into either way.
         args.Add(spec);
-
-        // The only run that reaches the network: the operator-listed proxy and CA variables go to it alone.
-        return RunAsync(PipExecutable, args, pythonPath: null, network: true, InstallTimeoutSeconds, ct);
+        return args;
     }
 
     /// <summary>
@@ -440,22 +574,22 @@ public sealed partial class PythonPackageProvisionerHostedService : BackgroundSe
     /// and it happens while the row is still `pending`, so no snippet can have seen
     /// the interim name: the allowlist only offers `ready` rows.
     /// </remarks>
-    private static async Task<bool> RenameModuleAsync(
-        AppDbContext db, AllowedPythonModule module, string importName, CancellationToken ct)
+    private static async Task<RenameOutcome> RenameModuleAsync(
+        AppDbContext db, AllowedPythonModule module, string importName, DateTime claimedAt, CancellationToken ct)
     {
         var taken = await db.AllowedPythonModules.AnyAsync(
             m => m.Module == importName && m.AllowedPythonModuleId != module.AllowedPythonModuleId, ct);
-        if (taken) return false;
+        if (taken) return RenameOutcome.Taken;
 
-        var row = await db.AllowedPythonModules.FirstOrDefaultAsync(
-            m => m.AllowedPythonModuleId == module.AllowedPythonModuleId, ct);
-        if (row is null) return false;
-
-        row.Module = importName;
-        row.UpdatedAt = DateTime.UtcNow;
-        await db.SaveChangesAsync(ct);
+        // Only while the claim is still this one; UpdatedAt is left as the claim wrote it, so the
+        // updates that follow can still recognise the claim.
+        var renamed = await db.AllowedPythonModules
+            .Where(m => m.AllowedPythonModuleId == module.AllowedPythonModuleId
+                && m.Status == AllowedPythonModule.StatusInstalling && m.UpdatedAt == claimedAt)
+            .ExecuteUpdateAsync(s => s.SetProperty(m => m.Module, importName), ct);
+        if (renamed != 1) return RenameOutcome.ClaimLost;
         module.Module = importName;
-        return true;
+        return RenameOutcome.Renamed;
     }
 
     [GeneratedRegex("^[a-z_][a-z0-9_]*$", RegexOptions.IgnoreCase)]

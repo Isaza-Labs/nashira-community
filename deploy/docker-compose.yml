@@ -77,10 +77,16 @@ services:
       # arbitrary code executing at approval time rather than at snippet time —
       # turn this off only for a package you need and have looked at.
       Python__PipOnlyBinary: ${PYTHON_PIP_ONLY_BINARY:-true}
-      # Set false to refuse pip installs entirely; the allowlist then only ever
-      # grants stdlib modules. Also stops the uv builder of Admin → Python
-      # environments (their builds live under the same volume, in envs/).
-      Python__PackageProvisioningEnabled: ${PYTHON_PACKAGE_PROVISIONING:-true}
+      # Runtime pip installs (Admin → Python modules) and uv environment builds
+      # (Admin → Python environments). Off by default; set true to allow them. This
+      # is the ceiling: the Admin settings screen can turn it off, never on. While
+      # off nothing new is installed or built; packages and environments that are
+      # already ready stay usable, and the image's pre-built ssh-legacy environment
+      # still serves the SSH fallback.
+      Python__PackageProvisioningEnabled: ${PYTHON_PACKAGE_PROVISIONING:-false}
+      # Hosts (comma-separated) an environment's requirements may name in
+      # --index-url / --extra-index-url, https only. Empty: the default index only.
+      Python__AllowedIndexHosts: ${PYTHON_ALLOWED_INDEX_HOSTS:-}
       # python_snippet needs an OS sandbox in front of the interpreter, or it is refused:
       # snippet code would otherwise run with this container's filesystem, including the
       # Data Protection keyring. PYTHON_SANDBOX_COMMAND is the wrapper (`;`-separated
