@@ -233,13 +233,16 @@ public partial class NocaPhase0PrReviewFixTests
 
         Assert.Contains("ssh.runner.env_fallback", logs);
         Assert.DoesNotContain(ReferencedLogin, logs);
-        Assert.Contains(SecretRedactor.Mask, logs);
+        Assert.Contains("stderr_class=incompatible_host_key", logs);
         Assert.DoesNotContain(ReferencedLogin, outcome.SshEnvFallbackError);
 
-        // The control: a login that was not resolved from a reference is an ordinary name, logged as it is.
+        // The control: a login that was not resolved from a reference is not masked as material, but the runner's
+        // stderr is never logged or carried at all now (only a fixed class is logged), so it does not appear either.
         var (plain, plainLogs) = await FallbackRunAsync(usernameIsMaterial: false);
-        Assert.Contains(ReferencedLogin, plainLogs);
-        Assert.Contains(ReferencedLogin, plain.SshEnvFallbackError);
+        Assert.Contains("ssh.runner.env_fallback", plainLogs);
+        Assert.DoesNotContain(ReferencedLogin, plainLogs);
+        Assert.DoesNotContain(ReferencedLogin, plain.SshEnvFallbackError);
+        Assert.Equal(SshCommandRunner.ExitMessage("connect_failed", 5), plain.SshEnvFallbackError);
     }
 
     [Theory]

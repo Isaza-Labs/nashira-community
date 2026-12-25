@@ -265,15 +265,14 @@ public sealed class AnsiblePlaybookSnippetHandler : ISnippetHandler
             var masked = targets.SelectMany(t => new[] { t.Password, t.Username })
                 .Where(v => !string.IsNullOrEmpty(v)).Distinct(StringComparer.Ordinal).ToList();
 
-            var psi = StartInfo(
+            var launch = StartInfo(
                 environment is null ? "ansible-playbook" : Path.Combine(environment.BinDir, "ansible-playbook"),
                 ["-i", inventoryFile, playbookFile, "--extra-vars", "@" + extraVarsFile, "-l", "targets"],
                 tmpDir,
                 ChildEnvironment(Environment.GetEnvironmentVariables(), layout, environment?.BinDir,
                     environment?.Directory));
 
-            using var proc = new Process { StartInfo = psi };
-            proc.Start();
+            using var proc = launch.Start();
             childGone = false;
 
             // The play's exit and the end of its output share the deadline: a descendant left holding an inherited
@@ -698,9 +697,11 @@ public sealed class AnsiblePlaybookSnippetHandler : ISnippetHandler
     // Host variables the child may inherit as they are: what a process needs to find binaries and decode text.
     // Everything else of the backend's environment (ConnectionStrings__*, ASPNETCORE_*, NASHIRA_*, the Data
     // Protection keyring path, provider keys, …) is dropped.
-    internal static readonly string[] InheritedVariables = ["PATH", "LANG", "LC_ALL", "LC_CTYPE", "TZ"];
+    internal static readonly string[] InheritedVariables =
+        [.. ChildProcessEnvironment.PolicyFor(ChildProcessSite.AnsiblePlaybook).Inherited];
 
-    private const string DefaultPath = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
+    private static readonly string DefaultPath =
+        ChildProcessEnvironment.PolicyFor(ChildProcessSite.AnsiblePlaybook).Defaults["PATH"];
 
     /// <summary>
     /// The complete environment of the ansible-playbook process: the inherited allowlist, an isolated HOME/TMPDIR,
@@ -744,24 +745,12 @@ public sealed class AnsiblePlaybookSnippetHandler : ISnippetHandler
     }
 
     /// <summary>The process to start, with its environment replaced (not merged) by <paramref name="environment"/>.</summary>
-    internal static ProcessStartInfo StartInfo(
-        string fileName, IEnumerable<string> arguments, string workingDirectory, IReadOnlyDictionary<string, string> environment)
-    {
-        var psi = new ProcessStartInfo
-        {
-            FileName = fileName,
-            RedirectStandardOutput = true,
-            RedirectStandardError = true,
-            UseShellExecute = false,
-            CreateNoWindow = true,
-            WorkingDirectory = workingDirectory,
-        };
-        foreach (var a in arguments) psi.ArgumentList.Add(a);
-        // ProcessStartInfo starts from a copy of this process's environment: clear it, then add only what was chosen.
-        psi.Environment.Clear();
-        foreach (var (k, v) in environment) psi.Environment[k] = v;
-        return psi;
-    }
+    internal static ChildProcessStart StartInfo(
+        string fileName, IEnumerable<string> arguments, string workingDirectory, IReadOnlyDictionary<string, string> environment) =>
+        // The shared helper clears the start info's copy of this process's environment, then adds only what was chosen
+        // (and refuses a name the ansible policy does not declare).
+        ChildProcessEnvironment.CreateStartInfo(
+            ChildProcessSite.AnsiblePlaybook, fileName, arguments, environment, workingDirectory);
 
     /// <summary>
     /// The run's YAML inventory: every target in the <c>targets</c> group, with its own <c>ansible_user</c> and

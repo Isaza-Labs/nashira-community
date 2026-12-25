@@ -79,14 +79,6 @@ public sealed class PythonSandbox : IPythonSandbox
     private const int MaxOutputChars = 200_000;
     private const int GraceSeconds = 5;
 
-    // Everything else is withheld. PATH is needed to find the interpreter;
-    // the rest keep encoding and temp-file handling sane on each platform.
-    private static readonly string[] PassThroughEnv =
-    [
-        "PATH", "SystemRoot", "COMSPEC", "TEMP", "TMP", "TMPDIR",
-        "LANG", "LC_ALL", "LC_CTYPE",
-    ];
-
     private readonly string _executable;
     private readonly string? _sandboxCommand;
     private readonly bool _allowUnsandboxed;
@@ -109,6 +101,46 @@ public sealed class PythonSandbox : IPythonSandbox
             _logger.LogWarning(
                 "python.sandbox.not_configured — neither Python:SandboxCommand nor Python:AllowUnsandboxed " +
                 "is set, so python_snippet steps are refused");
+    }
+
+    /// <summary>
+    /// The snippet process's complete environment. The single most valuable control here, because it is the one that
+    /// survives a full interpreter escape: the child never sees the connection string, the JWT signing key, or any
+    /// provider token the backend holds in its environment. Allowlisted rather than denylisted: a new secret added to
+    /// the deployment must not silently become visible.
+    /// </summary>
+    internal static Dictionary<string, string> ChildEnvironment(System.Collections.IDictionary hostEnvironment) =>
+        ChildProcessEnvironment.Build(ChildProcessSite.PythonSandbox, hostEnvironment);
+
+    /// <summary>
+    /// The start info of one snippet run: the wrapper (when configured) in front of the interpreter, then
+    /// <c>-I -B -u -</c>, in its own working directory.
+    /// </summary>
+    /// <remarks>
+    /// -I isolated: ignores PYTHONPATH and the user site directory, so a snippet cannot pick up whatever is installed
+    /// in the invoking user's home. It does NOT drop a venv's own site-packages (those belong to the interpreter's
+    /// prefix, not to the user), which is exactly what makes an environment's packages importable, and only through
+    /// the allowlist guard in the harness. -B: no bytecode written next to anything. -: read the program from stdin,
+    /// so it never touches disk.
+    /// </remarks>
+    internal static ChildProcessStart BuildStartInfo(
+        IReadOnlyList<string> wrapper, string executable, string workDir, System.Collections.IDictionary hostEnvironment)
+    {
+        var arguments = new List<string>();
+        string fileName;
+        if (wrapper.Count > 0)
+        {
+            fileName = wrapper[0];
+            arguments.AddRange(wrapper.Skip(1));
+            arguments.Add(executable);
+        }
+        else
+        {
+            fileName = executable;
+        }
+        arguments.AddRange(["-I", "-B", "-u", "-"]);
+        return ChildProcessEnvironment.CreateStartInfo(ChildProcessSite.PythonSandbox, fileName, arguments,
+            ChildEnvironment(hostEnvironment), workDir, redirectStandardInput: true);
     }
 
     private static List<string> SplitCommand(string? command) =>
@@ -155,16 +187,6 @@ public sealed class PythonSandbox : IPythonSandbox
         // cwd, so a relative path in a snippet reaches the application directory.
         var workDir = Directory.CreateTempSubdirectory("nashira-py-").FullName;
 
-        var psi = new ProcessStartInfo
-        {
-            RedirectStandardInput = true,
-            RedirectStandardOutput = true,
-            RedirectStandardError = true,
-            UseShellExecute = false,
-            CreateNoWindow = true,
-            WorkingDirectory = workDir,
-        };
-
         // A Python environment changes WHICH interpreter starts and nothing else: the
         // wrapper still goes in front of it, and every flag, the scrubbed environment, the
         // harness and its import guard, the deadline and the output caps below are applied
@@ -172,59 +194,28 @@ public sealed class PythonSandbox : IPythonSandbox
         // resolver from a validated slug under the packages volume.
         var executable = string.IsNullOrWhiteSpace(request.Interpreter) ? _executable : request.Interpreter;
 
-        if (wrapper.Count > 0)
+        if (wrapper.Count == 0 && !_warnedNoIsolation)
         {
-            psi.FileName = wrapper[0];
-            foreach (var arg in wrapper.Skip(1)) psi.ArgumentList.Add(arg);
-            psi.ArgumentList.Add(executable);
-        }
-        else
-        {
-            psi.FileName = executable;
-            if (!_warnedNoIsolation)
-            {
-                _warnedNoIsolation = true;
-                _logger.LogWarning(
-                    "python.sandbox.no_os_isolation — Python:AllowUnsandboxed is set and Python:SandboxCommand " +
-                    "is not, so python_snippet runs with the worker's own filesystem and network access");
-            }
+            _warnedNoIsolation = true;
+            _logger.LogWarning(
+                "python.sandbox.no_os_isolation — Python:AllowUnsandboxed is set and Python:SandboxCommand " +
+                "is not, so python_snippet runs with the worker's own filesystem and network access");
         }
 
-        // -I isolated: ignores PYTHONPATH and the user site directory, so a snippet
-        // cannot pick up whatever is installed in the invoking user's home. It does NOT
-        // drop a venv's own site-packages — those belong to the interpreter's prefix, not
-        // to the user — which is exactly what makes an environment's packages importable,
-        // and only through the allowlist guard in the harness.
-        // -B: no bytecode written next to anything.
-        // -: read the program from stdin, so it never touches disk.
-        psi.ArgumentList.Add("-I");
-        psi.ArgumentList.Add("-B");
-        psi.ArgumentList.Add("-u");
-        psi.ArgumentList.Add("-");
+        var launch = BuildStartInfo(wrapper, executable, workDir, ChildProcessEnvironment.Host());
 
-        // The single most valuable control here, because it is the one that
-        // survives a full interpreter escape: the child never sees the connection
-        // string, the JWT signing key, or any provider token the backend holds in
-        // its environment. Allowlisted rather than denylisted — a new secret added
-        // to the deployment must not silently become visible.
-        psi.Environment.Clear();
-        foreach (var name in PassThroughEnv)
-        {
-            var value = Environment.GetEnvironmentVariable(name);
-            if (!string.IsNullOrEmpty(value)) psi.Environment[name] = value;
-        }
-
-        using var proc = new Process { StartInfo = psi };
+        Process started;
         try
         {
-            proc.Start();
+            started = launch.Start();
         }
         catch (Exception ex)
         {
             TryDelete(workDir);
-            _logger.LogError(ex, "python.sandbox.unavailable exe={Exe}", psi.FileName);
+            _logger.LogError(ex, "python.sandbox.unavailable exe={Exe}", launch.FileName);
             return Fail("runtime_unavailable", $"Python runtime not available: {ex.Message}");
         }
+        using var proc = started;
 
         var deadline = TimeSpan.FromSeconds(Math.Clamp(request.TimeoutSeconds, 1, 300) + GraceSeconds);
         using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);

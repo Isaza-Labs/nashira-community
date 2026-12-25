@@ -648,7 +648,8 @@ public partial class NocaPhase0PrReviewFixTests
         Assert.False(outcome.Ok);
         // The fallback ran (positive control), and its log line and the outcome's record of the first error are masked.
         Assert.Contains("ssh.runner.env_fallback", logs.All());
-        Assert.Contains(SecretRedactor.Mask, logs.All());
+        // The runner's stderr is classified, never logged: nothing of it (masked or not) is in the log lines.
+        Assert.Contains("stderr_class=incompatible_host_key", logs.All());
         AssertNoCanary(logs.All(), "the runner's log lines");
         Assert.DoesNotContain(PemLine2, logs.All());
         Assert.NotNull(outcome.SshEnvFallbackError);
