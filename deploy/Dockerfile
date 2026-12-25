@@ -1,8 +1,9 @@
-# syntax=docker/dockerfile:1.7
+# syntax=docker/dockerfile:1.7@sha256:a57df69d0ea827fb7266491f2813635de6f17269be881f696fbfdf2d83dda33e
 
 # nashira backend — API only. The SvelteKit frontend is its own service/image
 # (see deploy/Dockerfile.frontend + the `frontend` service in docker-compose.yml).
-FROM mcr.microsoft.com/dotnet/sdk:10.0 AS build
+# Base images carry the tag (tracked by Dependabot) and the multi-arch index digest.
+FROM mcr.microsoft.com/dotnet/sdk:10.0@sha256:20ea3ff66cb468380b277c332b64cf816a385e44179a11f43fbd9385de4b0f60 AS build
 WORKDIR /src
 
 COPY nashira_backend/nashira_backend.csproj nashira_backend/packages.lock.json nashira_backend/
@@ -12,7 +13,7 @@ COPY nashira_backend/ nashira_backend/
 RUN dotnet publish nashira_backend/nashira_backend.csproj \
     -c Release --no-restore -o /app/publish /p:UseAppHost=false
 
-FROM mcr.microsoft.com/dotnet/aspnet:10.0 AS runtime
+FROM mcr.microsoft.com/dotnet/aspnet:10.0@sha256:482bca7e7729e4a3231f67968b91a9ae167943e8d9f1c9b3e8f4ec0216c3afeb AS runtime
 WORKDIR /app
 
 # Hybrid .NET + Python image. Python backs the multi-vendor SSH runner (netmiko);
@@ -36,15 +37,21 @@ RUN apt-get update \
 
 # netmiko/paramiko back the SSH runner. Pinned to netmiko 4.x. This is the "system"
 # Python environment — what every execution uses unless an admin points it at another.
+# requirements.txt pins every package, transitive ones included, with sha256 hashes:
+# --require-hashes refuses any file whose hash is not listed, --only-binary :all: installs
+# wheels only (no sdist build code runs), and --no-deps installs exactly the listed set.
+# pip check then fails the build if that set is missing a dependency.
 COPY deploy/python/requirements.txt /usr/local/lib/nashira_python/requirements.txt
 RUN pip3 install --no-cache-dir --break-system-packages --ignore-installed \
-      -r /usr/local/lib/nashira_python/requirements.txt
+      --require-hashes --only-binary :all: --no-deps \
+      -r /usr/local/lib/nashira_python/requirements.txt \
+ && pip3 check
 
 # uv builds the Python environments admins define under Admin → Python environments
 # (each with its own pinned packages, e.g. `ssh-legacy` with paramiko < 5 for devices
 # that only offer the ssh-rsa host key paramiko 5 removed). Static binaries copied
-# from the official image, pinned to an exact release.
-COPY --from=ghcr.io/astral-sh/uv:0.13.8 /uv /uvx /usr/local/bin/
+# from the official image, pinned to an exact release and its multi-arch index digest.
+COPY --from=ghcr.io/astral-sh/uv:0.13.8@sha256:5cc1805e2426484abca4ad46ea783bab281fdb225fd82d8ce6d66a81254bac85 /uv /uvx /usr/local/bin/
 
 # SSH runner + helpers (nashira_ssh_runner.py + parsers/clean + ntc_templates_extra),
 # lifted from flow-weaver. Imported as sibling modules via PYTHONPATH.

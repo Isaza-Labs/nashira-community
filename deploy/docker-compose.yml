@@ -2,7 +2,8 @@ name: nashira
 
 services:
   db:
-    image: postgres:17-alpine
+    # Tag plus multi-arch index digest; bump both together.
+    image: postgres:17-alpine@sha256:84962f84a57fd2e6333de040999ad81cb6497e10bbf428579955fec06c5db325
     container_name: nashira-db
     restart: unless-stopped
     environment:
@@ -34,6 +35,9 @@ services:
       context: ..
       dockerfile: deploy/Dockerfile
     image: nashira-backend:latest
+    # Always built from this repository, never pulled: a registry image with this
+    # local tag would otherwise be used in place of the build.
+    pull_policy: build
     container_name: nashira-backend
     restart: unless-stopped
     depends_on:
@@ -159,6 +163,9 @@ services:
       context: ..
       dockerfile: deploy/Dockerfile.frontend
     image: nashira-frontend:latest
+    # Always built from this repository, never pulled: a registry image with this
+    # local tag would otherwise be used in place of the build.
+    pull_policy: build
     container_name: nashira-frontend
     restart: unless-stopped
     depends_on:
