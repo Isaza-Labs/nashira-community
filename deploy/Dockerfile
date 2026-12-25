@@ -3,7 +3,7 @@
 # nashira backend — API only. The SvelteKit frontend is its own service/image
 # (see deploy/Dockerfile.frontend + the `frontend` service in docker-compose.yml).
 # Base images carry the tag (tracked by Dependabot) and the multi-arch index digest.
-FROM mcr.microsoft.com/dotnet/sdk:10.0@sha256:20ea3ff66cb468380b277c332b64cf816a385e44179a11f43fbd9385de4b0f60 AS build
+FROM mcr.microsoft.com/dotnet/sdk:11.0@sha256:d50f6bd1a60bcc7a16eb0ea542e5663a7ddba5308a35f106c53e5c4465873831 AS build
 WORKDIR /src
 
 COPY nashira_backend/nashira_backend.csproj nashira_backend/packages.lock.json nashira_backend/
