@@ -6,15 +6,17 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 WHAT="${1:-all}"
 
+# Scanner images are pinned to tag plus multi-arch index digest; bump both together.
+
 run_gitleaks() {
   echo "== gitleaks (secrets) =="
-  docker run --rm -v "$PWD:/repo:ro" zricethezav/gitleaks:v8.30.1 detect \
+  docker run --rm -v "$PWD:/repo:ro" zricethezav/gitleaks:v8.30.1@sha256:c00b6bd0aeb3071cbcb79009cb16a60dd9e0a7c60e2be9ab65d25e6bc8abbb7f detect \
     --source=/repo --config=/repo/.gitleaks.toml --verbose --redact --exit-code 1
 }
 
 run_semgrep() {
   local -a scan=(
-    docker run --rm -v "$PWD:/src:ro" -w /src semgrep/semgrep:1.190.0
+    docker run --rm -v "$PWD:/src:ro" -w /src semgrep/semgrep:1.190.0@sha256:7addb2e70ff1a67e571b3b5ace219c6148b3cb0ba533008a6e1cf5d6ef164402
     semgrep scan --config p/default --metrics=off
     --exclude nashira_backend.Tests --exclude frontend/node_modules --exclude frontend/.svelte-kit
   )
@@ -28,7 +30,7 @@ run_semgrep() {
 
 run_trivy() {
   echo "== trivy (vulns, secrets, misconfig) =="
-  docker run --rm -v "$PWD:/repo:ro" aquasec/trivy:0.77.0 fs /repo \
+  docker run --rm -v "$PWD:/repo:ro" aquasec/trivy:0.77.0@sha256:6c905f47039ccead7e05e9c452b9a880e02d5a410d7eb6b70fa71fd9f7f54a36 fs /repo \
     --scanners vuln,secret,misconfig --severity HIGH,CRITICAL --exit-code 1
 }
 

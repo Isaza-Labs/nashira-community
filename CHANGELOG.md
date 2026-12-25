@@ -4,6 +4,32 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 
+## Unreleased: build supply chain pins
+
+- **Hashed Python dependencies.** `deploy/python/requirements.txt` lists the sha256 of every
+  file PyPI publishes for each pinned version, 330 hashes in all (313 wheels and 17 source
+  distributions; pins unchanged). The backend image installs it with
+  `--require-hashes --only-binary :all: --no-deps` and then runs `pip3 check`, so the build
+  fails on any file whose hash is not listed, never runs sdist build code, and installs
+  exactly the pinned set. `deploy/python/pylock.toml`, generated from the same pins, names the
+  287 of those files that install on Python 3.12 or later (wheels for every architecture, and
+  the source distributions); `deploy/python/README.md` documents how to regenerate both with uv.
+- **Image digests.** Every base image, the BuildKit syntax image, the uv image copied into the
+  backend, the Postgres image in `deploy/docker-compose.yml` and the scanner images in
+  `scripts/security-scan.sh` are pinned to their tag plus multi-arch index digest
+  (linux/amd64 and linux/arm64 included). Bump the tag and digest together. The `backend` and
+  `frontend` compose services set `pull_policy: build`, so their local tags are always built
+  and never pulled.
+- **Blocking Trivy in CI.** The Security workflow's Trivy scan now fails the job on HIGH or
+  CRITICAL findings, and its SARIF report is still uploaded to code scanning when it does
+  (unless the run was cancelled).
+- **Regression tests.** `SupplyChainPinningTests` checks the digest pins (Dockerfiles, compose,
+  workflow containers and scripts), the compose pull policy, the flags, requirements file and
+  following `pip3 check` of every pip install, the requirement lines (exact pins followed only
+  by hashes) and their x86_64 and aarch64 wheel coverage, the scope of the blocking Trivy step
+  and its SARIF upload, commit SHA pins for every workflow action, and
+  `npm ci --ignore-scripts` in the frontend image.
+
 ## Unreleased: child processes start with a minimal environment
 
 Every process the backend starts (the SSH runner, the pip provisioner and its import probes,
