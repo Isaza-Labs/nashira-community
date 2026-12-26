@@ -11,6 +11,7 @@ using nashira_backend.Services.Ai.Skills;
 using nashira_backend.Services.Common;
 using nashira_backend.Services.Identity;
 using SkillEntity = nashira_backend.Data.Models.AiPromptSkill;
+using BuiltinSkillOverride = nashira_backend.Data.Models.BuiltinSkillOverride;
 using ValidationRecordEntity = nashira_backend.Data.Models.ValidationRecord;
 using nashira_backend.Services.Audit;
 using Microsoft.AspNetCore.RateLimiting;
@@ -75,18 +76,20 @@ public class AiPromptSkillController : ControllerBase
     }
 
     // Built-in file skills (Skills/*.md) that prefix every tenant prompt, in prompt
-    // order. Read-only: they ship with the backend image and are not editable here.
+    // order, each with the content the prompt uses: an admin's stored edit when there is
+    // one (overridden = true), the shipped file otherwise.
     [HttpGet("builtin")]
     public async Task<ActionResult<IEnumerable<BuiltinSkillResponse>>> Builtin(CancellationToken ct)
     {
         var builtins = await _loader.ListBuiltinsAsync(ct);
-        return new OkObjectResult(builtins
-            .Select(b => new BuiltinSkillResponse { Name = b.Name, Content = b.Content }).ToList());
+        return new OkObjectResult(builtins.Select(ToResponse).ToList());
     }
 
-    // Edits a built-in file skill in place. Same security validation as uploaded
-    // skills. NOTE: the write lands on the container filesystem — a redeploy
-    // restores the shipped content unless the Skills dir is volume-mounted.
+    // Edits a built-in skill. Same security validation as uploaded skills. The edit is
+    // stored in the database and served in place of the shipped file, which is never
+    // written: it survives a redeploy, every replica sees it, and the container can run
+    // with a read-only root filesystem. DELETE below puts the shipped content back.
+    [SkipAudit] // a required audit row, committed with the change (CommitBuiltinChangeAsync)
     [HttpPut("builtin/{**name}")]
     [EnableRateLimiting(RateLimitingConfiguration.WriteNormal)]
     public async Task<ActionResult<BuiltinSkillResponse>> UpdateBuiltin(
@@ -95,11 +98,91 @@ public class AiPromptSkillController : ControllerBase
         if (string.IsNullOrWhiteSpace(dto.Content)) throw new ValidationException("content is required");
         await ValidateAndRecordAsync(name, dto.Content, ct);
 
-        if (!await _loader.SaveBuiltinAsync(name, dto.Content, ct))
-            throw new NotFoundException($"built-in skill '{name}' not found");
-
-        return new OkObjectResult(new BuiltinSkillResponse { Name = name, Content = dto.Content });
+        var change = await CommitBuiltinChangeAsync(name, dto.Content, "update", ct)
+            ?? throw new NotFoundException($"built-in skill '{name}' not found");
+        return new OkObjectResult(ToResponse(change.After));
     }
+
+    // Resets a built-in skill to the content shipped with this backend by deleting its
+    // stored edit. Idempotent: with no stored edit it changes nothing (and records
+    // nothing) and still answers with the shipped content. 404 for a name the PUT would
+    // refuse.
+    [SkipAudit] // a required audit row, committed with the change (CommitBuiltinChangeAsync)
+    [HttpDelete("builtin/{**name}")]
+    [EnableRateLimiting(RateLimitingConfiguration.WriteNormal)]
+    public async Task<ActionResult<BuiltinSkillResponse>> ResetBuiltin(string name, CancellationToken ct)
+    {
+        var change = await CommitBuiltinChangeAsync(name, null, "reset", ct)
+            ?? throw new NotFoundException($"built-in skill '{name}' not found");
+        return new OkObjectResult(ToResponse(change.After));
+    }
+
+    // The change and its required audit row commit together or not at all, and the row's
+    // before and after are what the change read and wrote inside that transaction (the
+    // loader serializes changes of one skill), so neither a concurrent edit nor a failure
+    // after the commit can leave a change unaudited or recorded against the wrong content.
+    // Built-in skills are text that goes into every system prompt, like the uploaded ones,
+    // so the record carries the content on both sides. Its own entity type: a built-in has
+    // no row id, and "ai_prompt_skill" delete events are restorable rows.
+    private async Task<BuiltinSkillChange?> CommitBuiltinChangeAsync(
+        string name, string? content, string action, CancellationToken ct)
+    {
+        BuiltinSkillChange? change = null;
+        var editor = _user.IsAuthenticated ? _user.UserId : (Guid?)null;
+        async Task<AuditChange?> Apply(CancellationToken token)
+        {
+            change = await _loader.ApplyBuiltinChangeAsync(_db, name, content, editor, token);
+            return change is { Changed: true } c ? new AuditChange(Snapshot(c.Before), Snapshot(c.After)) : null;
+        }
+
+        try
+        {
+            if (_audit is ITransactionalAuditLogger atomic)
+            {
+                await atomic.LogRequiredWithChangeDiffAsync(Apply, BuiltinAuditEntity, null, action, ct);
+            }
+            else
+            {
+                // Any other logger (tests): a plain transaction around the change and its required row.
+                await using var tx = _db.Database.IsRelational() ? await _db.Database.BeginTransactionAsync(ct) : null;
+                if (await Apply(ct) is { } diff)
+                {
+                    await _audit.LogRequiredAsync(BuiltinAuditEntity, null, action,
+                        new { before = diff.Before, after = diff.After }, ct);
+                    await _db.SaveChangesAsync(ct);
+                    if (tx is not null) await tx.CommitAsync(ct);
+                }
+            }
+        }
+        catch
+        {
+            // Nothing was committed: nothing of it stays staged in this request's context either.
+            foreach (var entry in _db.ChangeTracker.Entries<BuiltinSkillOverride>().ToList())
+                entry.State = EntityState.Detached;
+            throw;
+        }
+
+        // Logged and the prompt cache dropped only now, after the commit.
+        if (change is not null) _loader.BuiltinChangeCommitted(change);
+        return change;
+    }
+
+    internal const string BuiltinAuditEntity = "builtin_skill";
+
+    private static object Snapshot(BuiltinSkill b) => new
+    {
+        name = b.Name,
+        overridden = b.Overridden,
+        content = b.Content,
+    };
+
+    private static BuiltinSkillResponse ToResponse(BuiltinSkill b) => new()
+    {
+        Name = b.Name,
+        Content = b.Content,
+        Overridden = b.Overridden,
+        UpdatedAt = b.UpdatedAt,
+    };
 
     [HttpGet("{id:guid}")]
     public async Task<ActionResult<AiPromptSkillResponse>> GetById(Guid id, CancellationToken ct)

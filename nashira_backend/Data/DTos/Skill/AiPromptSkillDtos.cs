@@ -72,6 +72,10 @@ public class BuiltinSkillResponse
 {
     [JsonPropertyName("name")] public string Name { get; set; } = string.Empty;
     [JsonPropertyName("content")] public string Content { get; set; } = string.Empty;
+    // True when content is an admin's stored edit rather than the shipped file.
+    [JsonPropertyName("overridden")] public bool Overridden { get; set; }
+    // When the stored edit was saved; null for shipped content.
+    [JsonPropertyName("updated_at")] public DateTime? UpdatedAt { get; set; }
 }
 
 public class UpdateBuiltinSkill

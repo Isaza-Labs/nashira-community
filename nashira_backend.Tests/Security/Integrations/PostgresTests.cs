@@ -74,12 +74,13 @@ public sealed class PostgresTests(PostgresDatabase pg) : IClassFixture<PostgresD
     private const string Phase24 = "20261206203849_Phase24_HybridP1Enforcement";
     private const string Phase25 = "20261206230903_Phase25_HybridP1AdminBaseline";
     private const string Phase26 = "20261209090000_Phase26_HybridP1ConnectionUniqueness";
+    private const string Latest = "20261226120000_Phase27_BuiltinSkillOverrides";
 
     [PostgresFact]
     public async Task Every_migration_runs_and_the_p1_migrations_go_down_and_up_again()
     {
         await using var db = pg.NewContext();
-        Assert.Equal(Phase26, (await db.Database.GetAppliedMigrationsAsync()).Last());
+        Assert.Equal(Latest, (await db.Database.GetAppliedMigrationsAsync()).Last());
         Assert.Empty(await db.Database.GetPendingMigrationsAsync());
 
         var migrator = db.GetService<IMigrator>();
@@ -91,6 +92,9 @@ public sealed class PostgresTests(PostgresDatabase pg) : IClassFixture<PostgresD
         Assert.Equal(Phase25, (await db.Database.GetAppliedMigrationsAsync()).Last());
         await migrator.MigrateAsync(Phase26);
         Assert.Equal(Phase26, (await db.Database.GetAppliedMigrationsAsync()).Last());
+        // Back to the latest, so the rest of this class runs on the full schema.
+        await migrator.MigrateAsync();
+        Assert.Equal(Latest, (await db.Database.GetAppliedMigrationsAsync()).Last());
 
         // Existing rows (and any insert that does not say) are legacy: the column default in the database.
         await using var conn = new NpgsqlConnection(pg.ConnectionString);
@@ -1612,6 +1616,22 @@ public sealed class ConnectionUniquenessDownPostgresTests(PostgresDatabase pg) :
 {
     private const string Phase25 = "20261206230903_Phase25_HybridP1AdminBaseline";
     private const string Phase26 = "20261209090000_Phase26_HybridP1ConnectionUniqueness";
+
+    // Later migrations (Phase27 on) touch none of this; each test starts from Phase26 so the step
+    // under test is Phase26's own down or up, and ends back on the latest.
+    private async Task AtPhase26Async()
+    {
+        await using var db = pg.NewContext();
+        await db.GetService<IMigrator>().MigrateAsync(Phase26);
+        Assert.Equal(Phase26, (await db.Database.GetAppliedMigrationsAsync()).Last());
+    }
+
+    private async Task AtLatestAsync()
+    {
+        await using var db = pg.NewContext();
+        await db.Database.MigrateAsync();
+        Assert.Empty(await db.Database.GetPendingMigrationsAsync());
+    }
     private static readonly string[] Indexes =
     [
         "IX_integrations_Name", "IX_integrations_OwnerUserId_Name", "IX_integrations_Slug", "IX_integrations_OwnerUserId_Slug",
@@ -1634,6 +1654,7 @@ public sealed class ConnectionUniquenessDownPostgresTests(PostgresDatabase pg) :
     [PostgresFact]
     public async Task Going_down_with_a_name_shared_across_audiences_fails_changes_nothing_and_succeeds_once_it_is_gone()
     {
+        await AtPhase26Async();
         var privateId = Guid.NewGuid();
         await using (var db = pg.NewContext())
         {
@@ -1674,6 +1695,7 @@ public sealed class ConnectionUniquenessDownPostgresTests(PostgresDatabase pg) :
             Assert.Equal(Phase26, (await db.Database.GetAppliedMigrationsAsync()).Last());
         }
         Assert.Equal(before, await SchemaAsync());
+        await AtLatestAsync();
     }
 
     // Up holds for existing data: a live owner-only hub row with no owner (nobody could see or use it) is
@@ -1704,5 +1726,6 @@ public sealed class ConnectionUniquenessDownPostgresTests(PostgresDatabase pg) :
             await db.SaveChangesAsync();
         }
         Assert.Equal((6, 2), ((await SchemaAsync()).Indexes, (await SchemaAsync()).Checks));
+        await AtLatestAsync();
     }
 }

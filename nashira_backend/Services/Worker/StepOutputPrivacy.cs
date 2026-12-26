@@ -60,6 +60,9 @@ public static class StepOutputPrivacy
         "sandbox_not_configured",
         "sandbox_invalid",
         "runtime_unavailable",
+        // The stored edits of the built-in skills could not be read: decided by the host before the
+        // skill is served, with a fixed message that names nothing of the database.
+        Ai.Skills.SkillPromptLoader.UnavailableCode,
     };
 
     // Never expose the payload's shape, property names, scalar values, logs or

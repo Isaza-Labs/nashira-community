@@ -22,15 +22,21 @@ public sealed class LoadSkillHandler : IToolHandler
         },"required":["name"],"additionalProperties":false}
         """).RootElement.Clone();
 
+    // Fixed: the tool result reaches the model and the chat, so it names nothing of the failure.
+    internal const string UnavailableMessage = "The built-in skills could not be loaded right now. Try again shortly.";
+
     private readonly ScopedSkillCatalog _catalog;
     private readonly ISkillPromptLoader _loader;
     private readonly AgentTurnScope _turnScope;
+    private readonly ILogger<LoadSkillHandler> _logger;
 
-    public LoadSkillHandler(ScopedSkillCatalog catalog, ISkillPromptLoader loader, AgentTurnScope turnScope)
+    public LoadSkillHandler(
+        ScopedSkillCatalog catalog, ISkillPromptLoader loader, AgentTurnScope turnScope, ILogger<LoadSkillHandler> logger)
     {
         _catalog = catalog;
         _loader = loader;
         _turnScope = turnScope;
+        _logger = logger;
     }
 
     public string Name => "load_skill";
@@ -49,7 +55,21 @@ public sealed class LoadSkillHandler : IToolHandler
             : string.Empty;
         if (name.Length == 0) return Error("name is required");
 
-        var topics = await _loader.LoadTopicsAsync(ct);
+        // The loader throws when the stored edits of the built-in skills cannot be read, rather
+        // than serve the shipped text in place of an edit. That is a database failure, not a
+        // wrong argument: logged here, answered with a fixed message and a final code (so the
+        // dispatcher does not try to correct and re-run it), and the exception text, which can
+        // name the host, the table or the SQL state, stays in the log.
+        IReadOnlyList<TopicSkill> topics;
+        try
+        {
+            topics = await _loader.LoadTopicsAsync(ct);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            _logger.LogError(ex, "ai.tool.load_skill.skills_unavailable");
+            return JsonSerializer.SerializeToElement(new { error = UnavailableMessage, error_code = SkillPromptLoader.UnavailableCode });
+        }
         if (TopicSkillCatalog.Find(name, topics) is { } topic)
         {
             var already = !_turnScope.MarkSkillLoaded(topic.LoadKey);

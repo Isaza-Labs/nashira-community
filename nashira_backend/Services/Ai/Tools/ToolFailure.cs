@@ -41,6 +41,9 @@ public static class ToolFailure
         // arguments change either answer (the key ring, the device's settings), and nothing was sent to the device.
         Worker.Handlers.SshSnippetHandler.DecryptFailedCode,
         Worker.Handlers.SshSnippetHandler.EnvironmentDeniedCode,
+        // The stored edits of the built-in skills could not be read (load_skill): a database failure, which no
+        // other arguments fix, answered with a fixed message.
+        Skills.SkillPromptLoader.UnavailableCode,
     };
 
     public static bool IsFinalCode(string? code) => code is not null && FinalCodes.Contains(code);

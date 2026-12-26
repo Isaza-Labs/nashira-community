@@ -25,7 +25,17 @@ public interface ITransactionalAuditLogger : IAuditLogger
     /// </summary>
     Task<bool> LogRequiredWithChangeAsync(Func<CancellationToken, Task<object?>> change, string entityType, Guid? entityId,
         string action, CancellationToken ct);
+
+    /// <summary>
+    /// The same, for a change that knows what it replaced: <paramref name="change"/> returns the row's before and after
+    /// (read and written inside the transaction), or null to commit nothing.
+    /// </summary>
+    Task<bool> LogRequiredWithChangeDiffAsync(Func<CancellationToken, Task<AuditChange?>> change, string entityType,
+        Guid? entityId, string action, CancellationToken ct);
 }
+
+/// <summary>The before and after of a required audit row written with its change.</summary>
+public sealed record AuditChange(object? Before, object After);
 
 public sealed class AuditLogger : ITransactionalAuditLogger
 {
@@ -70,7 +80,16 @@ public sealed class AuditLogger : ITransactionalAuditLogger
         object? after = null, CancellationToken ct = default) =>
         WriteAsync(entityType, entityId, action, null, after, true, ct);
 
-    public async Task<bool> LogRequiredWithChangeAsync(Func<CancellationToken, Task<object?>> change, string entityType,
+    public Task<bool> LogRequiredWithChangeAsync(Func<CancellationToken, Task<object?>> change, string entityType,
+        Guid? entityId, string action, CancellationToken ct) =>
+        CommitWithChangeAsync(async token => await change(token) is { } after ? new AuditChange(null, after) : null,
+            entityType, entityId, action, ct);
+
+    public Task<bool> LogRequiredWithChangeDiffAsync(Func<CancellationToken, Task<AuditChange?>> change, string entityType,
+        Guid? entityId, string action, CancellationToken ct) =>
+        CommitWithChangeAsync(change, entityType, entityId, action, ct);
+
+    private async Task<bool> CommitWithChangeAsync(Func<CancellationToken, Task<AuditChange?>> change, string entityType,
         Guid? entityId, string action, CancellationToken ct)
     {
         var userId = _user.IsAuthenticated ? _user.UserId : (Guid?)null;
@@ -93,10 +112,11 @@ public sealed class AuditLogger : ITransactionalAuditLogger
             // A row lock the change waits for is bounded too (PostgreSQL only; other providers have no such setting).
             if (tx is not null && _db.Database.ProviderName?.Contains("Npgsql", StringComparison.Ordinal) == true)
                 await _db.Database.ExecuteSqlRawAsync(RowLockTimeoutSql, ct);
-            var after = await change(ct);
-            if (after is null) return false;
+            var diff = await change(ct);
+            if (diff is null) return false;
             var at = AuditChain.ToStorageResolution(DateTime.UtcNow);
-            row = await StageRowAsync(userId, actor, ctx, at, entityType, entityId, action, null, Serialize(after), ct);
+            row = await StageRowAsync(userId, actor, ctx, at, entityType, entityId, action, Serialize(diff.Before),
+                Serialize(diff.After), ct);
             await _db.SaveChangesAsync(ct);
             if (tx is not null) await tx.CommitAsync(ct);
             return true;

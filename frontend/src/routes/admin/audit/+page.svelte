@@ -102,7 +102,7 @@
 		{
 			key: 'agent',
 			label: 'Agent behaviour',
-			entityTypes: ['agent.tool', 'ai_prompt_skill', 'ai_provider', 'agent_learning'],
+			entityTypes: ['agent.tool', 'ai_prompt_skill', 'builtin_skill', 'ai_provider', 'agent_learning'],
 			description: 'What the agent did, and what it was told to be. Includes every tool call.'
 		},
 		{
@@ -445,7 +445,8 @@
 
 	function actionTone(action: string): Tone {
 		if (action === 'delete' || action === 'clear') return 'error';
-		if (action === 'create' || action === 'set' || action === 'restore') return 'success';
+		if (action === 'create' || action === 'set' || action === 'restore' || action === 'reset')
+			return 'success';
 		if (action === 'update' || action === 'promote') return 'warning';
 		return 'neutral';
 	}

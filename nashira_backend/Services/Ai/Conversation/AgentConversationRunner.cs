@@ -134,7 +134,22 @@ public sealed class AgentConversationRunner
         var toolListText = tools.Count == 0
             ? "(none)"
             : string.Join("\n", tools.Select(t => $"- {t.Name}: {t.Description}"));
-        var basePrompt = await _skills.LoadAsync(toolListText, streamCt);
+        // The built-in skills come with any stored admin edits, and the loader fails rather than
+        // serve the shipped text in place of an edit it could not read. Say so on the stream
+        // instead of breaking it.
+        string basePrompt;
+        IReadOnlyList<TopicSkill> topics;
+        try
+        {
+            basePrompt = await _skills.LoadAsync(toolListText, streamCt);
+            topics = await _skills.LoadTopicsAsync(streamCt);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            _logger.LogError(ex, "ai.chat.skills_unavailable");
+            await sink.ErrorAsync("The agent's instructions could not be loaded. Try again shortly.", SkillPromptLoader.UnavailableCode, ct);
+            return;
+        }
         if (_integrations?.Hub == true) basePrompt += "\n\n" + Enforcement.ResultScreening.FenceInstruction;
 
         // Integration skills: the index always, the text when the integration is in
@@ -146,7 +161,6 @@ public sealed class AgentConversationRunner
         // way and share the one loaded set: integration ids and topic keys never
         // collide.
         var scopedSkills = await _scopedSkills.ListAsync(streamCt);
-        var topics = await _skills.LoadTopicsAsync(streamCt);
         var previouslyLoaded = scopedSkills.Count == 0 && topics.Count == 0
             ? []
             : await LoadLoadedSkillsAsync(request.ConversationId, streamCt);
