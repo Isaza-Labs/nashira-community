@@ -91,8 +91,10 @@ paths:
       operationId: aimeta_listBuiltinSkills
       summary: List the built-in file skills that prefix every prompt
       description: >
-        Shipped with the backend and prepended ahead of the uploaded rows. Surfaced so
-        the full prompt composition is inspectable, not just the editable part.
+        Shipped with the backend and prepended ahead of the uploaded rows. Each entry
+        carries what the prompt actually uses: an admin's stored edit when there is one
+        (overridden true, with updated_at), the shipped file otherwise. Surfaced so the
+        full prompt composition is inspectable, not just the editable part.
       tags: [skills]
       responses:
         "200":
@@ -106,6 +108,13 @@ paths:
                   properties:
                     name: { type: string }
                     content: { type: string }
+                    overridden:
+                      type: boolean
+                      description: True when content is a stored edit rather than the shipped file.
+                    updated_at:
+                      type: [string, "null"]
+                      format: date-time
+                      description: When the stored edit was saved; null for shipped content.
 
   /api/skills/{id}:
     parameters:

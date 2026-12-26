@@ -17,6 +17,7 @@ public class MigrationSnapshotTests
     private const string Phase24 = "20261206203849_Phase24_HybridP1Enforcement";
     private const string Phase25 = "20261206230903_Phase25_HybridP1AdminBaseline";
     private const string Phase26 = "20261209090000_Phase26_HybridP1ConnectionUniqueness";
+    private const string Phase27 = "20261226120000_Phase27_BuiltinSkillOverrides";
 
     [Fact]
     public void The_model_has_no_changes_pending_against_the_snapshot()
@@ -26,14 +27,42 @@ public class MigrationSnapshotTests
     }
 
     [Fact]
-    public void Phase26_is_the_latest_migration_and_follows_Phase25_Phase24_and_Phase23()
+    public void Phase27_is_the_latest_migration_and_follows_Phase26_Phase25_Phase24_and_Phase23()
     {
         using var db = NpgsqlContext();
         var migrations = db.GetService<IMigrationsAssembly>().Migrations.Keys.Order(StringComparer.Ordinal).ToList();
-        Assert.Equal(Phase26, migrations[^1]);
-        Assert.Equal(Phase25, migrations[^2]);
-        Assert.Equal(Phase24, migrations[^3]);
-        Assert.Equal(Phase23, migrations[^4]);
+        Assert.Equal(Phase27, migrations[^1]);
+        Assert.Equal(Phase26, migrations[^2]);
+        Assert.Equal(Phase25, migrations[^3]);
+        Assert.Equal(Phase24, migrations[^4]);
+        Assert.Equal(Phase23, migrations[^5]);
+    }
+
+    // Built-in skill edits move into the database: one new table with a unique name, nothing
+    // else touched, and going down drops only that table.
+    [Fact]
+    public void Phase27_creates_and_drops_only_the_builtin_skill_overrides_table()
+    {
+        using var db = NpgsqlContext();
+        var migrator = db.GetService<IMigrator>();
+        var up = migrator.GenerateScript(fromMigration: Phase26, toMigration: Phase27);
+        Assert.Contains("CREATE TABLE builtin_skill_overrides (", up);
+        Assert.Contains("\"BuiltinSkillOverrideId\" uuid NOT NULL", up);
+        Assert.Contains("\"Name\" text NOT NULL", up);
+        Assert.Contains("\"Content\" text NOT NULL", up);
+        Assert.Contains("\"Revision\" uuid NOT NULL", up);
+        Assert.Contains("\"UpdatedBy\" uuid,", up);
+        Assert.Contains("\"CreatedAt\" timestamp with time zone NOT NULL", up);
+        Assert.Contains("\"UpdatedAt\" timestamp with time zone NOT NULL", up);
+        Assert.Contains("CONSTRAINT \"PK_builtin_skill_overrides\" PRIMARY KEY (\"BuiltinSkillOverrideId\")", up);
+        Assert.Contains("CREATE UNIQUE INDEX \"IX_builtin_skill_overrides_Name\" ON builtin_skill_overrides (\"Name\");", up);
+        Assert.Equal(1, up.Split("CREATE TABLE").Length - 1);
+        Assert.DoesNotContain("ALTER TABLE", up);
+        Assert.DoesNotContain("DROP ", up);
+        var down = migrator.GenerateScript(fromMigration: Phase27, toMigration: Phase26);
+        Assert.Contains("DROP TABLE builtin_skill_overrides;", down);
+        Assert.Equal(1, down.Split("DROP TABLE").Length - 1);
+        Assert.DoesNotContain("ALTER TABLE", down);
     }
 
     // Connection names and slugs become unique per audience: the three old indexes are replaced, nothing

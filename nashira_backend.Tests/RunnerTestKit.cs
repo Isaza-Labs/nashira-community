@@ -36,7 +36,7 @@ internal sealed class RunnerTestKit : IAsyncDisposable
         ICurrentUser? caller = null, string providerConfig = "{}",
         Func<ICurrentUser, AppDbContext, (ToolRegistry Registry, ToolDispatcher Dispatcher)>? tools = null,
         string? databaseName = null, nashira_backend.Services.Ai.Specs.IApiSpecIndex? skillSpecs = null,
-        IntegrationsOptions? integrations = null)
+        IntegrationsOptions? integrations = null, ISkillPromptLoader? prompt = null)
     {
         Http = http;
         Sink = sink ?? new RecordingSink();
@@ -75,7 +75,7 @@ internal sealed class RunnerTestKit : IAsyncDisposable
             new LlmProviderFactory(Db, user, http, new PassthroughProtector(), NullLoggerFactory.Instance, chat),
             registry,
             dispatcher,
-            new Prompt(),
+            prompt ?? new Prompt(),
             new ScopedSkillCatalog(Db, skillSpecs!, user),
             new UserProfileContextLoader(Db, user),
             user,

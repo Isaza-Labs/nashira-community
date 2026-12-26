@@ -35,15 +35,30 @@ the backend **refuses to boot** in Production with a short or known-default key.
 cd deploy
 cp .env.example .env
 #   -> set JWT_KEY (required)
-#   -> set POSTGRES_PASSWORD for anything that is not your laptop
+#   -> set POSTGRES_PASSWORD (required, no default): openssl rand -hex 32
 docker compose up -d --build
 ```
+
+Compose refuses to start while `JWT_KEY` or `POSTGRES_PASSWORD` is unset or empty.
+Upgrading a deployment that relied on the old `nashira` default password? Read the
+upgrade note in `CHANGELOG.md` first: Postgres keeps the password it was initialised
+with.
 
 | | URL |
 |---|---|
 | App | <http://localhost:3006> |
-| API | <http://localhost:8080> |
-| Health | <http://localhost:8080/health/ready> |
+| API (this host only) | <http://localhost:8080> |
+| Health (this host only) | <http://localhost:8080/health/ready> |
+
+The backend port is published on `127.0.0.1` only: browsers use the app, which
+proxies `/api`. For direct API access from another machine use an SSH tunnel
+(`ssh -L 8080:127.0.0.1:8080 <host>`) or a reverse proxy.
+
+The containers run hardened: every Linux capability dropped, `no-new-privileges`,
+and a read-only root filesystem. What has to be writable is a named volume (database,
+keyring, git checkouts, Python packages) or a small tmpfs (`/tmp`, the backend user's
+home). Edits to built-in skills (Admin, Skills) are stored in the database, so they
+survive a rebuild; `DELETE /api/skills/builtin/{name}` resets one to the shipped text.
 
 Everyday diagnostics:
 
@@ -187,14 +202,12 @@ seeded, and `POST /api/auth/bootstrap` returns 404: `AuthController.Bootstrap`
 is gated on `IsDevelopment()`.
 
 This is a gap to close before the guide is published as a production install
-procedure, not a step to work around. Two documents currently describe a
-behaviour the code does not implement, and should be reconciled at the same
-time:
+procedure, not a step to work around. One document still describes a behaviour
+the code does not implement, and should be reconciled at the same time:
 
-- `deploy/.env.example` — "On a server use Production and create the first admin
-  via `POST /api/auth/bootstrap`".
-- [`nashira_e2e/README.md`](nashira_e2e/README.md) — same instruction for
-  pointing the runner at a Production deployment.
+- [`nashira_e2e/README.md`](nashira_e2e/README.md): it says to create the first
+  admin via `POST /api/auth/bootstrap` when pointing the runner at a Production
+  deployment.
 
 Until a first-admin provisioning path exists, treat Production deployment as
 blocked on it. Development remains fine for evaluation and local work.

@@ -17,9 +17,17 @@ FROM mcr.microsoft.com/dotnet/aspnet:10.0@sha256:482bca7e7729e4a3231f67968b91a9a
 WORKDIR /app
 
 # Hybrid .NET + Python image. Python backs the multi-vendor SSH runner (netmiko);
-# see deploy/python/README.md. iputils-ping backs device reachability checks
-# (System.Net.NetworkInformation.Ping shells out to /usr/bin/ping when the
-# process lacks CAP_NET_RAW).
+# see deploy/python/README.md. iputils-ping is a diagnostic for operators (the
+# workflow `ping` snippet is a TCP connect and needs no ICMP).
+#
+# The package ships /usr/bin/ping with the file capability cap_net_raw=ep. Compose
+# runs the backend with every capability dropped and no-new-privileges, and the
+# kernel refuses to exec a file whose effective capability bit names a capability
+# it cannot grant (EPERM before ping even starts). Copying the binary drops the
+# capability (cp does not carry extended attributes), so ping runs unprivileged and
+# uses an ICMP datagram socket, which the kernel allows for any group inside
+# net.ipv4.ping_group_range (Docker sets it to all groups per container). The python
+# check fails the build if the capability is still there.
 #
 # fonts-dejavu-core is for PDF exports. QuestPDF bundles Lato and its own native
 # renderer, so a PDF builds without it — but with no monospace font on the image the
@@ -33,7 +41,11 @@ WORKDIR /app
 RUN apt-get update \
  && apt-get install -y --no-install-recommends python3 python3-pip iputils-ping fonts-dejavu-core \
       openssh-client sshpass \
- && rm -rf /var/lib/apt/lists/*
+ && rm -rf /var/lib/apt/lists/* \
+ && cp /usr/bin/ping /usr/bin/ping.nocap \
+ && mv -f /usr/bin/ping.nocap /usr/bin/ping \
+ && chmod 0755 /usr/bin/ping \
+ && python3 -c "import os, sys; sys.exit('security.capability' in os.listxattr('/usr/bin/ping'))"
 
 # netmiko/paramiko back the SSH runner. Pinned to netmiko 4.x. This is the "system"
 # Python environment — what every execution uses unless an admin points it at another.
@@ -91,9 +103,17 @@ ENV PYTHONPATH=/usr/local/lib/nashira_python
 #
 # This was written for pyenv and git was left out of it, so every clone failed with a
 # permission error and the git screen had never worked.
+#
+# Only those mount points belong to `app`. The application itself (the published
+# binaries, Skills/, Specs/, KnowledgeSeed/) stays root-owned and read-only to the
+# process, so even with a writable root filesystem the backend cannot rewrite its own
+# code or prompts; compose also runs it with read_only: true. Built-in skill edits are
+# stored in the database, never in Skills/. /home/app is the app user's HOME, where
+# compose mounts a small tmpfs.
 RUN mkdir -p /app/keyring /app/pyenv/site /app/pyenv/envs /app/pyenv/uv-cache /app/pyenv/python \
-      /app/data/git && chown -R app:app /app
-COPY --from=build --chown=app:app /app/publish ./
+      /app/data/git /home/app \
+ && chown -R app:app /app/keyring /app/pyenv /app/data/git /home/app
+COPY --from=build /app/publish ./
 
 ENV ASPNETCORE_URLS=http://+:8080 \
     ASPNETCORE_ENVIRONMENT=Production \

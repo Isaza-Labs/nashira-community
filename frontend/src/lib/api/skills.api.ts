@@ -55,25 +55,37 @@ function toSkill(s: SkillShape): Skill {
 	};
 }
 
-// Built-in file skills (Skills/*.md shipped with the backend). Read-only; they
-// prefix every tenant's system prompt in the order returned (base.md first).
+// Built-in file skills (Skills/*.md shipped with the backend). They prefix every
+// tenant's system prompt in the order returned (base.md first). `content` is what the
+// prompt uses: an admin's edit (stored in the database, `overridden`) or the shipped file.
 export interface BuiltinSkill {
 	name: string;
 	content: string;
+	overridden?: boolean;
+	updated_at?: string | null;
 }
 
 export async function listBuiltinSkills(): Promise<BuiltinSkill[]> {
 	return api<BuiltinSkill[]>('/skills/builtin');
 }
 
-// Overwrites a built-in file skill (admin). The name is a relative path
-// ("vendors/cisco.md") — encode each segment, keep the slashes.
+// Stores an edit of a built-in skill (admin) in the database; the shipped file is never
+// changed. The name is a relative path ("sub/x.md"): encode each segment, keep the slashes.
 export async function saveBuiltinSkill(name: string, content: string): Promise<BuiltinSkill> {
-	const path = name.split('/').map(encodeURIComponent).join('/');
-	return api<BuiltinSkill>(`/skills/builtin/${path}`, {
+	return api<BuiltinSkill>(`/skills/builtin/${builtinPath(name)}`, {
 		method: 'PUT',
 		body: JSON.stringify({ content })
 	});
+}
+
+// Resets a built-in skill to the shipped content by deleting its stored edit (admin).
+// Answers with the shipped content; with no stored edit it changes nothing.
+export async function resetBuiltinSkill(name: string): Promise<BuiltinSkill> {
+	return api<BuiltinSkill>(`/skills/builtin/${builtinPath(name)}`, { method: 'DELETE' });
+}
+
+function builtinPath(name: string): string {
+	return name.split('/').map(encodeURIComponent).join('/');
 }
 
 // Which rows a catalog page asks for.

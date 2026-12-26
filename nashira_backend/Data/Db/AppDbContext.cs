@@ -35,6 +35,7 @@ public class AppDbContext : DbContext
     public DbSet<AgentTurn> AgentTurns => Set<AgentTurn>();
     public DbSet<AgentLearning> AgentLearnings => Set<AgentLearning>();
     public DbSet<AiPromptSkill> AiPromptSkills => Set<AiPromptSkill>();
+    public DbSet<BuiltinSkillOverride> BuiltinSkillOverrides => Set<BuiltinSkillOverride>();
     public DbSet<ValidationRecord> ValidationRecords => Set<ValidationRecord>();
     public DbSet<Snippet> Snippets => Set<Snippet>();
     public DbSet<DevicePool> DevicePools => Set<DevicePool>();
@@ -355,6 +356,15 @@ public class AppDbContext : DbContext
             // priority then name) — it runs on every prompt rebuild.
             e.HasIndex(x => new { x.IsActive, x.Priority, x.Name });
             e.HasIndex(x => x.IntegrationId);
+        });
+
+        // Admin edits of shipped Skills/*.md, one row per skill at most (a reset deletes it).
+        // SkillPromptLoader reads (Name, Revision) on every prompt load to key its cache.
+        modelBuilder.Entity<BuiltinSkillOverride>(e =>
+        {
+            e.ToTable("builtin_skill_overrides");
+            e.HasKey(x => x.BuiltinSkillOverrideId);
+            e.HasIndex(x => x.Name).IsUnique();
         });
 
         modelBuilder.Entity<ValidationRecord>(e =>

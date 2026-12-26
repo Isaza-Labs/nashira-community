@@ -568,6 +568,40 @@ namespace nashira_backend.Data.Db.Migrations
                     b.ToTable("auth_events", (string)null);
                 });
 
+            modelBuilder.Entity("nashira_backend.Data.Models.BuiltinSkillOverride", b =>
+                {
+                    b.Property<Guid>("BuiltinSkillOverrideId")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("uuid");
+
+                    b.Property<string>("Content")
+                        .IsRequired()
+                        .HasColumnType("text");
+
+                    b.Property<DateTime>("CreatedAt")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<string>("Name")
+                        .IsRequired()
+                        .HasColumnType("text");
+
+                    b.Property<Guid>("Revision")
+                        .HasColumnType("uuid");
+
+                    b.Property<DateTime>("UpdatedAt")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<Guid?>("UpdatedBy")
+                        .HasColumnType("uuid");
+
+                    b.HasKey("BuiltinSkillOverrideId");
+
+                    b.HasIndex("Name")
+                        .IsUnique();
+
+                    b.ToTable("builtin_skill_overrides", (string)null);
+                });
+
             modelBuilder.Entity("nashira_backend.Data.Models.CallApproval", b =>
                 {
                     b.Property<Guid>("ApprovalId")

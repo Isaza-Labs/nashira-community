@@ -9,7 +9,8 @@ services:
     environment:
       POSTGRES_DB: ${POSTGRES_DB:-nashira}
       POSTGRES_USER: ${POSTGRES_USER:-nashira}
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-nashira}
+      # Required, no default: compose refuses to start while it is unset or empty.
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set in deploy/.env - generate one with openssl rand -hex 32}
     # Postgres is deliberately NOT published to the host: the backend reaches it
     # over the internal network as db:5432, so a host mapping only adds exposure
     # (and a port that can collide with anything else on the machine).
@@ -22,6 +23,21 @@ services:
     #     - "127.0.0.1:${POSTGRES_PORT:-5433}:5432"
     volumes:
       - db_data:/var/lib/postgresql/data
+    # Least privilege. Started as the image's postgres user rather than as root, so the
+    # entrypoint never needs the capabilities it would use to chown the data directory
+    # and drop to postgres (CHOWN, DAC_OVERRIDE, FOWNER, SETUID, SETGID), and every
+    # capability can be dropped. The data directory of an existing volume is already
+    # owned by postgres (initdb ran as that user). Read-only root filesystem: the data
+    # volume stays writable, and the socket directory and /tmp are small tmpfs mounts.
+    user: postgres
+    read_only: true
+    tmpfs:
+      - /var/run/postgresql:size=1m,mode=1777,noexec,nosuid,nodev
+      - /tmp:size=64m,mode=1777,noexec,nosuid,nodev
+    cap_drop:
+      - ALL
+    security_opt:
+      - "no-new-privileges:true"
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-nashira} -d ${POSTGRES_DB:-nashira}"]
       interval: 10s
@@ -50,7 +66,7 @@ services:
       # operator defined it. Do not use ${NASHIRA_MODULES:-}: that would collapse
       # "absent" (all modules) and "empty" (invalid configuration).
       NASHIRA_MODULES:
-      ConnectionStrings__DefaultConnection: Host=db;Port=5432;Database=${POSTGRES_DB:-nashira};Username=${POSTGRES_USER:-nashira};Password=${POSTGRES_PASSWORD:-nashira}
+      ConnectionStrings__DefaultConnection: Host=db;Port=5432;Database=${POSTGRES_DB:-nashira};Username=${POSTGRES_USER:-nashira};Password=${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set in deploy/.env - generate one with openssl rand -hex 32}
       DataProtection__KeyRingPath: /app/keyring
       # JWT_KEY must be supplied via .env or environment (generate with: openssl rand -base64 48).
       Jwt__Key: "${JWT_KEY:?JWT_KEY env var is required - generate with openssl rand -base64 48}"
@@ -140,7 +156,35 @@ services:
       LOG_ACTIONS: ${LOG_ACTIONS:-Information}
       AI_LOG_PAYLOADS: ${AI_LOG_PAYLOADS:-false}
     ports:
-      - "${BACKEND_PORT:-8080}:8080"
+      # Loopback only. The frontend reaches the API over the compose network
+      # (backend:8080) and proxies /api for browsers, so nothing off this host needs
+      # the backend port. For direct API access from elsewhere, use an SSH tunnel or a
+      # reverse proxy rather than widening this mapping.
+      - "127.0.0.1:${BACKEND_PORT:-8080}:8080"
+    # Least privilege: no capabilities (the process runs as the non-root `app` user and
+    # binds an unprivileged port), no privilege gain through setuid or file
+    # capabilities, and a read-only root filesystem. Writable: the named volumes below
+    # and these bounded tmpfs mounts, emptied on every restart:
+    #   /tmp       Ansible run directories (Path.GetTempPath), python_snippet work
+    #              directories (Directory.CreateTempSubdirectory), pip/uv temp files and
+    #              the .NET diagnostics socket. Raise BACKEND_TMP_SIZE if runtime Python
+    #              provisioning installs large wheels.
+    #   /home/app  the app user's HOME, for tools that fall back to it for caches
+    #              (pip, fontconfig for PDF exports). Nothing there needs to persist.
+    # Ping without CAP_NET_RAW: the image strips ping's file capability (see the
+    # Dockerfile), so it runs unprivileged on an ICMP datagram socket, which the kernel
+    # allows when the group is inside net.ipv4.ping_group_range. Docker sets that range
+    # to all groups in each container network namespace by default; on a runtime that
+    # does not, ping fails rather than the container gaining a capability. The workflow
+    # `ping` snippet is a TCP connect and is not affected either way.
+    read_only: true
+    tmpfs:
+      - /tmp:size=${BACKEND_TMP_SIZE:-256m},mode=1777,noexec,nosuid,nodev
+      - /home/app:size=16m,uid=1654,gid=1654,mode=0700,noexec,nosuid,nodev
+    cap_drop:
+      - ALL
+    security_opt:
+      - "no-new-privileges:true"
     volumes:
       - backend_keyring:/app/keyring
       # Git checkouts (Git:Root = ./data/git relative to /app). Without this the
@@ -190,6 +234,15 @@ services:
     ports:
       # Host:container. Host defaults to 3006 (container always listens on 3000).
       - "${FRONTEND_PORT:-3006}:3000"
+    # Least privilege: no capabilities (runs as `node` on an unprivileged port), no
+    # privilege gain, read-only root filesystem with a small /tmp.
+    read_only: true
+    tmpfs:
+      - /tmp:size=16m,mode=1777,noexec,nosuid,nodev
+    cap_drop:
+      - ALL
+    security_opt:
+      - "no-new-privileges:true"
     networks:
       - nashira-net
 

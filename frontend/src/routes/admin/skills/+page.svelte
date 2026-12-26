@@ -5,6 +5,7 @@
 		listSkills,
 		listBuiltinSkills,
 		saveBuiltinSkill,
+		resetBuiltinSkill,
 		createSkill,
 		updateSkill,
 		deleteSkill,
@@ -44,6 +45,7 @@
 		priority: number | null; // null = built-in (file order, no priority)
 		isActive: boolean;
 		builtin: boolean;
+		overridden: boolean; // a built-in carrying an admin's stored edit
 		skill: Skill | null; // the editable row, when not built-in
 		content: string;
 	};
@@ -58,6 +60,8 @@
 	let builtinName = $state('');
 	let builtinContent = $state('');
 	let builtinSaving = $state(false);
+	let builtinOverridden = $state(false);
+	let builtinResetting = $state(false);
 
 	const rows = $derived<Row[]>([
 		...builtins.map((b) => ({
@@ -66,6 +70,7 @@
 			priority: null,
 			isActive: true,
 			builtin: true,
+			overridden: b.overridden ?? false,
 			skill: null,
 			content: b.content
 		})),
@@ -75,6 +80,7 @@
 			priority: s.priority,
 			isActive: s.isActive,
 			builtin: false,
+			overridden: false,
 			skill: s,
 			content: s.content
 		}))
@@ -138,7 +144,37 @@
 	function openBuiltin(r: Row) {
 		builtinName = r.name;
 		builtinContent = r.content;
+		builtinOverridden = r.overridden;
 		builtinOpen = true;
+	}
+
+	// Closes the editor only if it still shows the skill the save or reset was for.
+	function closeBuiltinIf(name: string) {
+		if (builtinOpen && builtinName === name) builtinOpen = false;
+	}
+
+	async function resetBuiltin() {
+		if (builtinSaving || builtinResetting) return;
+		const name = builtinName;
+		const ok = await confirm({
+			title: 'Reset to the shipped text?',
+			message: `The stored edit of "${name}" will be deleted and the agent will use the text shipped with this release.`,
+			tone: 'danger',
+			confirmLabel: 'Reset'
+		});
+		// A save may have started while the dialog was open.
+		if (!ok || builtinSaving || builtinResetting) return;
+		builtinResetting = true;
+		try {
+			await resetBuiltinSkill(name);
+			closeBuiltinIf(name);
+			toast.success(`${name} reset to the shipped text`);
+			await load();
+		} catch (e) {
+			toast.fromError(e, "Couldn't reset the built-in skill");
+		} finally {
+			builtinResetting = false;
+		}
 	}
 
 	async function saveBuiltin() {
@@ -146,11 +182,13 @@
 			toast.warning('Content cannot be empty.');
 			return;
 		}
+		if (builtinSaving || builtinResetting) return;
+		const name = builtinName;
 		builtinSaving = true;
 		try {
-			await saveBuiltinSkill(builtinName, builtinContent);
-			builtinOpen = false;
-			toast.success(`${builtinName} saved`);
+			await saveBuiltinSkill(name, builtinContent);
+			closeBuiltinIf(name);
+			toast.success(`${name} saved`);
 			await load();
 		} catch (e) {
 			toast.fromError(e, "Couldn't save the built-in skill");
@@ -372,6 +410,7 @@
 					<div class="flex items-center gap-2">
 						<span class="font-medium">{row.name}</span>
 						{#if row.builtin}<Badge>built-in</Badge>{/if}
+						{#if row.overridden}<Badge>edited</Badge>{/if}
 					</div>
 				{:else if col.key === 'priority'}
 					{#if row.builtin}
@@ -425,18 +464,22 @@
 </Modal>
 
 <!-- Editor for built-in file skills. Name is fixed; the content is validated
-     server-side like any uploaded skill and hot-reloads the agent prompt. -->
+     server-side like any uploaded skill, stored in the database (the shipped file is
+     never changed) and hot-reloads the agent prompt. Reset deletes the stored edit. -->
 <Modal bind:open={builtinOpen} title={builtinName} size="lg">
 	<CodeEditor
 		bind:value={builtinContent}
 		language="markdown"
 		rows={18}
 		accept=".md,.markdown,.txt"
-		hint="Built-in file — shipped with the backend; a redeploy restores the original unless the Skills directory is persisted"
+		hint="Built-in skill. Your edit is stored in the database and kept across redeploys and upgrades; Reset to shipped deletes it and brings back the text shipped with this release."
 	/>
 	{#snippet footer()}
+		{#if builtinOverridden}
+			<Button variant="ghost" loading={builtinResetting} disabled={builtinSaving} onclick={resetBuiltin}>Reset to shipped</Button>
+		{/if}
 		<Button variant="ghost" onclick={() => (builtinOpen = false)}>Cancel</Button>
-		<Button variant="primary" loading={builtinSaving} onclick={saveBuiltin}>Save</Button>
+		<Button variant="primary" loading={builtinSaving} disabled={builtinResetting} onclick={saveBuiltin}>Save</Button>
 	{/snippet}
 </Modal>
 

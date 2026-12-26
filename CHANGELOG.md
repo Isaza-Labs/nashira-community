@@ -4,6 +4,131 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 
+## Unreleased: hardened containers and built-in skill edits in the database
+
+The shipped deployment now runs every container with no Linux capabilities, no privilege
+gain and a read-only root filesystem, the backend API is published on loopback only, the
+database has no default password, and edits to built-in skills live in Postgres instead of
+the container filesystem. **Read the upgrade notes before upgrading.**
+
+- **Built-in skill edits are stored in the database.** `PUT /api/skills/builtin/{name}` no
+  longer writes `/app/Skills/*.md`; it stores the edit in the new `builtin_skill_overrides`
+  table (migration `Phase27_BuiltinSkillOverrides`: one row per skill, unique by its name
+  under `Skills/`, with the content, a revision, who saved it and when). The prompt, the
+  on-demand topic skills and `GET /api/skills/builtin` serve the stored edit in place of the
+  shipped file, with base.md first, `Skills/vendors` excluded and the capability filter
+  exactly as before. `GET /api/skills/builtin` now also returns `overridden` and
+  `updated_at` for each skill. The name rules are unchanged (an existing shipped `.md`
+  inside `Skills/`, no traversal, nothing under `Skills/vendors`, nothing of a disabled
+  capability); a name is now matched to the shipped file it resolves to, so `./git.md` is
+  `git.md` for the capability check as well. Symbolic links inside `Skills/` (to a file or a
+  directory) are never followed, so a mounted Skills tree cannot offer vendor data, a disabled
+  capability's skill or an outside file under an allowed alias. Edits survive a rebuild and
+  every replica sees them: the prompt cache is keyed on every stored edit's name and revision,
+  read on each prompt load, so an edit or reset made on any replica shows on the next turn
+  everywhere. A load returns the entry it built itself (a slower load that started before an
+  edit can no longer hand a later request the older prompt), and a build that lost a shipped
+  file or the uploaded rows is served but not cached.
+- **Concurrent edits.** Every change of one built-in skill takes a transaction-scoped
+  PostgreSQL advisory lock on its name, so changes from any replica run one after another; an
+  edit is a single `INSERT ... ON CONFLICT DO UPDATE` that writes the content, revision, editor
+  and time together, and a reset a single `DELETE`.
+- **Reset.** New `DELETE /api/skills/builtin/{name}` (Admin, like the PUT) deletes the
+  stored edit and answers with the shipped content. Idempotent: with no stored edit it
+  changes nothing and answers the same. 404 for a name the PUT would refuse.
+- **Audit.** Built-in edits and resets are recorded as entity `builtin_skill`, actions
+  `update` and `reset`, with the content before and after (previously the edit was recorded
+  by the generic filter as `ai_prompt_skill` / `update` with only the new content). The record
+  is required and committed in the same transaction as the change, under the audit chain's
+  lock, and its before and after are what the change read and wrote there: either both land or
+  neither does (the request fails). A reset with nothing to remove records nothing.
+- **Admin, Skills.** The built-in editor says edits are stored in the database, marks edited
+  built-ins, and offers Reset to shipped; the in-app API reference lists the DELETE route.
+- **Fail closed.** If the stored edits cannot be read, the prompt load, the topic list and
+  the listing fail (logged as `ai.skills.override_read_failed`) instead of quietly serving
+  the shipped text in place of an admin's edit, and nothing is cached. A failure to store an
+  edit or a reset is an error, never a success.
+- **Read-only root filesystem.** `deploy/docker-compose.yml` sets `read_only: true` on
+  `db`, `backend` and `frontend`. Writable: the named volumes, and bounded tmpfs mounts
+  (`noexec,nosuid,nodev`): backend `/tmp` (Ansible run directories, python_snippet work
+  directories, pip/uv temp files, the .NET diagnostics socket; size `BACKEND_TMP_SIZE`,
+  default `256m`) and `/home/app` (16m, the app user's HOME, for tools that fall back to it
+  for caches); db `/var/run/postgresql` and `/tmp`; frontend `/tmp`. Nothing in the backend
+  writes under `/app` outside the volumes (`/app/keyring`, `/app/pyenv`, `/app/data/git`).
+- **No capabilities, no privilege gain.** Every service sets `cap_drop: [ALL]` and
+  `no-new-privileges:true`. Postgres now starts as the image's `postgres` user, so its
+  entrypoint needs no root capabilities. The backend image ships `/usr/bin/ping` without its
+  `cap_net_raw` file capability (the kernel refuses to run it otherwise once capabilities are
+  dropped); ping then uses an unprivileged ICMP socket, which Docker's default
+  `net.ipv4.ping_group_range` allows. The workflow `ping` snippet is a TCP connect and is
+  unaffected.
+- **Image ownership.** The backend's application files (binaries, `Skills/`, `Specs/`) are
+  root-owned in the image; `app` owns only its volume mount points and its HOME.
+- **Loopback backend port.** The backend is published as `127.0.0.1:${BACKEND_PORT}:8080`.
+  The frontend still reaches it over the compose network.
+- **No default Postgres password.** `POSTGRES_PASSWORD` is required (`${POSTGRES_PASSWORD:?}`
+  in both the db environment and the backend connection string): `docker compose` refuses to
+  start while it is unset or empty. `deploy/.env.example` ships it empty.
+- **Regression tests**: `BuiltinSkillOverrideTests` (reads with and without edits, edits as
+  rows, reset, refused names, cache and cross-loader visibility, fail closed, a read-only
+  `Skills/` directory left byte-identical), `BuiltinSkillOverridePostgresTests` (migration up
+  and down, round-trip, unique name, two replicas, concurrent first edits) and
+  `ComposeHardeningTests` (loopback port, capabilities, no-new-privileges, read-only root and
+  tmpfs, required password, `USER app`, image ownership, ping).
+
+Upgrade notes:
+
+- **Set `POSTGRES_PASSWORD`.** Compose no longer starts without it. Postgres applies it only
+  when it initialises an empty data volume, so an existing deployment that never set it still
+  has the password `nashira` in the database. Either keep it for now by setting
+  `POSTGRES_PASSWORD=nashira` in `deploy/.env`, or rotate it. To rotate, use the running db
+  container (before or after the upgrade; `docker exec` does not read the compose file, so it
+  works while `POSTGRES_PASSWORD` is still unset, and the single quotes make the container's
+  own environment supply the user and database):
+
+  ```bash
+  openssl rand -hex 32                     # the new password; keep it for the next steps
+  docker exec -it nashira-db sh -c 'psql -U "$POSTGRES_USER" -d "$POSTGRES_DB"'
+  #   at the psql prompt:  \password        (asks for the new password twice), then  \q
+  ```
+
+  `\password` changes the password of the user psql connected as (the stack's database user)
+  and never puts it on a command line or in shell history. Then set the same value as
+  `POSTGRES_PASSWORD` in `deploy/.env` and run `docker compose up -d`, which recreates the
+  backend with the new connection string (the db container is recreated too; the data volume
+  is untouched). If the db container is not running, start it once with
+  `POSTGRES_PASSWORD=nashira` in `.env` (`docker compose up -d db`), rotate as above, then put
+  the new value in `.env`.
+- **Backend port on loopback.** Anything that reached `http://<host>:8080` from another
+  machine must go through the frontend, an SSH tunnel (`ssh -L 8080:127.0.0.1:8080 <host>`)
+  or a reverse proxy. A compose override that publishes the port differently keeps working.
+- **Read-only root filesystem.** Something that wrote into a container's filesystem outside
+  the volumes now fails with `Read-only file system`. A custom python sandbox wrapper or
+  extra tooling that needs another writable path should get its own tmpfs or volume in a
+  compose override rather than dropping `read_only`. `/tmp` is `noexec`: interpreters run
+  scripts from it (python_snippet feeds the interpreter on stdin, Ansible runs its modules
+  through the interpreter), but nothing executes a binary placed there.
+- **Postgres as `postgres`.** The data directory of an existing volume is already owned by
+  `postgres` (initdb ran as that user), so it starts unchanged. A volume whose files were
+  re-owned by hand must be owned by `postgres` (uid 70 in the alpine image) again.
+- **Built-in skill edits made on disk are not carried over.** Before this release an edit
+  overwrote the file in the container. Without a mounted `Skills` directory those edits were
+  already lost on every rebuild; any made since the last one are lost when the container is
+  recreated. The shipped content is not stored anywhere else, so an edited file cannot be told
+  apart from a shipped one reliably, and nothing is imported automatically. To keep them,
+  copy them out before upgrading (`docker cp nashira-backend:/app/Skills ./skills-backup`),
+  compare with `nashira_backend/Skills` in this release, and re-apply each through Admin,
+  Skills or `PUT /api/skills/builtin/{name}`. A deployment that mounted a volume over
+  `/app/Skills` keeps serving those files as the shipped content (read-only from now on), and
+  that mount also hides every new or updated shipped skill: remove the mount and re-apply the
+  edits through the API instead.
+- **Stored edits and shipped updates.** While a stored edit exists it is served in place of
+  the shipped file, including after an upgrade that changed that file; reset it to pick up
+  the new shipped text. An edit of a skill a later release renames or removes is kept but
+  ignored.
+- Rollback: the previous image ignores `builtin_skill_overrides` (and serves the shipped
+  files); going down past `Phase27_BuiltinSkillOverrides` drops the table and its edits.
+
 ## Unreleased: runtime Python provisioning policy
 
 Runtime Python installs (pip installs of packages approved under Admin → Python modules, and

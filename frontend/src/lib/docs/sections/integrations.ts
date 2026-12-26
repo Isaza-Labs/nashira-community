@@ -259,16 +259,17 @@ export const integrations: DocSection[] = [
 			},
 			{
 				kind: 'note',
-				tone: 'warning',
-				title: 'A built-in edit lives on the container filesystem',
-				text: 'Editing a built-in skill rewrites its file under `Skills/` inside the backend container. A redeploy restores the shipped text unless that directory is mounted as a volume. Only existing files can be edited — this endpoint never creates one.'
+				tone: 'primary',
+				title: 'A built-in edit is stored in the database',
+				text: 'Editing a built-in skill stores your text in the database and serves it in place of the shipped file, which is never changed. The edit survives redeploys and upgrades and every backend replica sees it on its next turn. While an edit exists it wins over the shipped text, including after an upgrade that changed that file: reset it (`DELETE`, or Reset to shipped in Admin, Skills) to go back to the text shipped with the running release. Only shipped skills can be edited; this endpoint never creates one.'
 			},
 			{
 				kind: 'endpoints',
 				rows: [
 					{ method: 'GET', path: '/api/skills', role: 'Admin', desc: 'List user skills. `?integrationId=` for one integration\'s skills, `?globalOnly=true` for the unscoped ones.' },
-					{ method: 'GET', path: '/api/skills/builtin', role: 'Admin', desc: 'The shipped skills.' },
-					{ method: 'PUT', path: '/api/skills/builtin/{name}', role: 'Admin', desc: 'Edit a built-in skill. `{name}` is its path under `Skills/`, e.g. `base.md`. Body `{ content }`.' },
+					{ method: 'GET', path: '/api/skills/builtin', role: 'Admin', desc: 'The built-in skills, in prompt order, each with what the prompt uses: a stored edit when there is one (`overridden: true` with its `updated_at`), the shipped text otherwise (`overridden: false`, `updated_at` null).' },
+					{ method: 'PUT', path: '/api/skills/builtin/{name}', role: 'Admin', desc: 'Edit a built-in skill. `{name}` is its path under `Skills/`, e.g. `base.md`. Body `{ content }`. Stored in the database; the response carries `overridden: true` and `updated_at`.' },
+					{ method: 'DELETE', path: '/api/skills/builtin/{name}', role: 'Admin', desc: 'Reset a built-in skill to the shipped text by deleting its stored edit. Answers with the shipped content; with no stored edit it changes nothing. 404 for a name the PUT would refuse.' },
 					{ method: 'GET', path: '/api/skills/{id}', role: 'Admin', desc: 'One skill.' },
 					{ method: 'POST', path: '/api/skills', role: 'Admin', desc: 'Create.' },
 					{ method: 'POST', path: '/api/skills/import', role: 'Admin', desc: 'Bulk import of up to 200 Markdown files: `{ files: [{ name, content, priority }], overwrite, priority, integration_id }`. Each file is validated on its own and reported as `created`, `updated`, `skipped` or `failed`, so one bad file does not strand the rest.' },

@@ -1,5 +1,6 @@
 using System.Text;
 using System.Text.Json;
+using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Http;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Configuration;
@@ -9,10 +10,14 @@ using Microsoft.Extensions.Options;
 using nashira_backend.Configuration;
 using nashira_backend.Data.Db;
 using nashira_backend.Data.Models;
+using nashira_backend.Configuration.Modules;
 using nashira_backend.Exceptions;
+using nashira_backend.Services.Ai.Conversation;
 using nashira_backend.Services.Ai.Permissions;
 using nashira_backend.Services.Ai.Secrets;
 using nashira_backend.Services.Ai.SelfCorrection;
+using nashira_backend.Services.Ai.Skills;
+using nashira_backend.Services.Ai.Specs;
 using nashira_backend.Services.Ai.Tools;
 using nashira_backend.Services.Ai.Tools.Handlers;
 using nashira_backend.Services.Ai.Tools.Handlers.Git;
@@ -90,6 +95,10 @@ public class ToolHandlerFinalCodeTests
 
         private GitHubService GitHub() => new(Db, new FixedProtector(), new RedirectRefusalMappingTests.AllowAllGuard(),
             Http, new ConfigurationBuilder().Build(), NullLogger<GitHubService>.Instance);
+
+        public IToolHandler LoadSkillTool(ISkillPromptLoader loader) => new LoadSkillHandler(
+            new ScopedSkillCatalog(Db, new EmptySpecIndex()), loader, new AgentTurnScope(),
+            NullLogger<LoadSkillHandler>.Instance);
 
         public IToolHandler CreatePrTool() => new GitHubCreatePrHandler(GitHub());
         public IToolHandler MergePrTool() => new GitHubMergePrHandler(GitHub());
@@ -226,6 +235,131 @@ public class ToolHandlerFinalCodeTests
         Assert.False(ToolFailure.From(new ValidationException("example")).TryGetProperty("error_code", out _));
         Assert.False(ToolFailure.From(new ForbiddenException("example")).TryGetProperty("error_code", out _));
         Assert.False(ToolFailure.From(new NotFoundException("example")).TryGetProperty("error_code", out _));
+    }
+
+    // load_skill reads the stored edits of the built-in skills on every call. When that read fails
+    // the call answers with a fixed message and the final skills_unavailable code: nothing of the
+    // exception (host, SQL state, table) reaches the model or the chat, and no learned correction
+    // runs it again.
+    [Fact]
+    public async Task A_load_skill_whose_stored_edits_cannot_be_read_answers_skills_unavailable_once()
+    {
+        using var h = new Harness();
+        var loader = new SkillLoader(fail: true);
+
+        var output = await h.DispatchAsync(h.LoadSkillTool(loader), new { name = "git.md" });
+
+        AssertSkillsUnavailable(output, SkillLoader.RawFailure);
+        Assert.Equal(1, loader.TopicReads);
+        Assert.Equal(0, h.Learnings.Lookups);
+    }
+
+    // The same through the real loader on a database nothing listens on: the exception the loader
+    // rethrows is whatever the driver raised, and none of it is in the result.
+    [Fact]
+    public async Task A_load_skill_on_an_unreachable_database_answers_skills_unavailable_with_nothing_of_the_exception()
+    {
+        using var h = new Harness();
+        var services = new ServiceCollection()
+            .AddDbContext<AppDbContext>(o => o.UseNpgsql("Host=127.0.0.1;Port=1;Database=x;Username=x;Password=x;Timeout=2;Pooling=false"))
+            .BuildServiceProvider();
+        var loader = new SkillPromptLoader(new NoSkillsEnv(), services.GetRequiredService<IServiceScopeFactory>(),
+            ModuleSelection.Parse(null), NullLogger<SkillPromptLoader>.Instance);
+        var raw = await Assert.ThrowsAnyAsync<Exception>(() => loader.LoadTopicsAsync(default));
+        Assert.False(string.IsNullOrWhiteSpace(raw.Message));
+
+        var output = await h.DispatchAsync(h.LoadSkillTool(loader), new { name = "git.md" });
+
+        AssertSkillsUnavailable(output, raw.Message);
+        for (var inner = raw.InnerException; inner is not null; inner = inner.InnerException)
+            if (!string.IsNullOrWhiteSpace(inner.Message)) Assert.DoesNotContain(inner.Message, output.Result.GetRawText());
+        Assert.DoesNotContain("127.0.0.1", output.Result.GetRawText());
+        Assert.Equal(0, h.Learnings.Lookups);
+    }
+
+    [Fact]
+    public async Task A_cancelled_topic_read_in_load_skill_propagates_as_cancellation()
+    {
+        using var h = new Harness();
+        var tool = h.LoadSkillTool(new SkillLoader(fail: true, cancel: true));
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+            tool.ExecuteAsync(JsonSerializer.SerializeToElement(new { name = "git.md" }), default));
+    }
+
+    // An ordinary load_skill failure (no such skill) keeps the plain shape and is still offered a
+    // correction: only the unreadable-edits case is final.
+    [Fact]
+    public async Task An_unknown_skill_name_is_still_offered_a_learned_correction()
+    {
+        using var h = new Harness();
+
+        var output = await h.DispatchAsync(h.LoadSkillTool(new SkillLoader(fail: false)), new { name = "missing.md" });
+
+        Assert.False(output.Success);
+        Assert.Equal(1, h.Learnings.Lookups);
+        Assert.False(output.Result.TryGetProperty("error_code", out _));
+    }
+
+    [Fact]
+    public void Skills_unavailable_is_a_final_code()
+    {
+        Assert.Equal("skills_unavailable", SkillPromptLoader.UnavailableCode);
+        Assert.True(ToolFailure.IsFinalCode(SkillPromptLoader.UnavailableCode));
+    }
+
+    private static void AssertSkillsUnavailable(ToolCallOutput output, string rawFailure)
+    {
+        Assert.False(output.Success);
+        Assert.Equal(SkillPromptLoader.UnavailableCode, output.Result.GetProperty("error_code").GetString());
+        Assert.Equal(LoadSkillHandler.UnavailableMessage, output.Result.GetProperty("error").GetString());
+        var text = output.Result.GetRawText();
+        Assert.DoesNotContain(rawFailure, text);
+        Assert.DoesNotContain("builtin_skill_overrides", text);
+        Assert.DoesNotContain("08006", text);
+    }
+
+    // Topic reads fail with a message that names a host, a SQL state and a table (or, with
+    // cancel, are cancelled); otherwise there are no topics.
+    private sealed class SkillLoader(bool fail, bool cancel = false) : ISkillPromptLoader
+    {
+        public const string RawFailure = "Failed to connect to example-db:5432 (08006) reading relation \"builtin_skill_overrides\"";
+        public int TopicReads;
+
+        public Task<IReadOnlyList<TopicSkill>> LoadTopicsAsync(CancellationToken ct)
+        {
+            TopicReads++;
+            if (cancel) throw new OperationCanceledException();
+            if (fail) throw new InvalidOperationException(RawFailure);
+            return Task.FromResult<IReadOnlyList<TopicSkill>>([]);
+        }
+        public Task<string> LoadAsync(string toolList, CancellationToken ct) => Task.FromResult("prompt");
+        public Task<IReadOnlyList<BuiltinSkill>> ListBuiltinsAsync(CancellationToken ct) =>
+            Task.FromResult<IReadOnlyList<BuiltinSkill>>([]);
+        public Task<bool> SaveBuiltinAsync(string name, string content, CancellationToken ct) => Task.FromResult(false);
+        public void Invalidate() { }
+    }
+
+    private sealed class EmptySpecIndex : IApiSpecIndex
+    {
+        public Task EnsureLoadedAsync(CancellationToken ct = default) => Task.CompletedTask;
+        public Task ReloadAsync(CancellationToken ct = default) => Task.CompletedTask;
+        public IReadOnlyList<ApiOperation> All() => [];
+        public IReadOnlyList<ApiOperation> Search(string keyword, string? api = null, string? method = null) => [];
+        public ApiOperation? GetByOperationId(string operationId) => null;
+    }
+
+    // A content root with no Skills directory: the loader's first database read is what fails.
+    private sealed class NoSkillsEnv : IWebHostEnvironment
+    {
+        public string ContentRootPath { get; set; } = Path.Combine(Path.GetTempPath(), $"nashira-no-skills-{Guid.NewGuid():N}");
+        public string WebRootPath { get; set; } = string.Empty;
+        public Microsoft.Extensions.FileProviders.IFileProvider WebRootFileProvider { get; set; } =
+            new Microsoft.Extensions.FileProviders.NullFileProvider();
+        public Microsoft.Extensions.FileProviders.IFileProvider ContentRootFileProvider { get; set; } =
+            new Microsoft.Extensions.FileProviders.NullFileProvider();
+        public string ApplicationName { get; set; } = "tests";
+        public string EnvironmentName { get; set; } = "Testing";
     }
 
     private sealed class EscapingHandler : IToolHandler
