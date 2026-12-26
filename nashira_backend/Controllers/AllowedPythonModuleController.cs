@@ -27,9 +27,9 @@ public class WriteAllowedModule
     // `pip`    — the provisioner installs PipSpec before the module becomes usable.
     [JsonPropertyName("source")] public string? Source { get; set; }
 
-    // The pip requirement. Defaults to the module name, which is right often enough
-    // to be a sensible default and wrong often enough to be worth setting explicitly:
-    // `pip install pyyaml` imports as `yaml`.
+    // The pip requirement: required for a pip row, and one exact pin (name==version or
+    // name[extras]==version). The distribution and the module may differ:
+    // `pyyaml==6.0.3` imports as `yaml`.
     [JsonPropertyName("pip_spec")] public string? PipSpec { get; set; }
 
     // Install targets — pip rows only; a stdlib row has nothing to install and refuses
@@ -99,12 +99,14 @@ public partial class AllowedPythonModuleController : ControllerBase
     [GeneratedRegex(@"^[a-z_][a-z0-9_]*$")]
     private static partial Regex ModuleNameRegex();
 
-    // A pip requirement specifier: name, extras, version pins. Deliberately excludes
-    // whitespace and every shell metacharacter. The spec reaches pip through
-    // ArgumentList with no shell involved, so this is defence in depth — but it is
-    // also what stops `requests --index-url http://…` from smuggling a second
-    // argument through a field that reads like it only takes a package name.
-    [GeneratedRegex(@"^[A-Za-z0-9._\-\[\]=<>!~,]+$")]
+    // The characters of a pip requirement specifier: name, extras, an exact version pin
+    // (with an optional epoch `!` or local version `+`). Deliberately excludes whitespace
+    // and every shell metacharacter. The spec reaches pip through ArgumentList with no
+    // shell involved, so this is defence in depth, but it is also what stops
+    // `requests --index-url http://...` from smuggling a second argument through a field
+    // that reads like it only takes a package name. The exact-pin grammar itself is
+    // PythonEnvironmentRules.ExactPinProblem.
+    [GeneratedRegex(@"^[A-Za-z0-9._\-\[\]=+!,]+$")]
     private static partial Regex PipSpecRegex();
 
     private readonly AppDbContext _db;
@@ -231,6 +233,9 @@ public partial class AllowedPythonModuleController : ControllerBase
         Guid id, [FromBody] WriteAllowedModule dto, CancellationToken ct)
     {
         var row = await Find(id, ct);
+        // What the system install depends on, as loaded. An edit that changes none of it
+        // leaves a running install alone (see the end of this method).
+        var (oldStatus, oldPipSpec, oldInSystem) = (row.Status, row.PipSpec, row.InstallInSystem);
         // The module name is the identity — renaming it is a different permission,
         // and editing it in place would silently change what snippets may import.
         if (dto.Description is not null) row.Description = dto.Description;
@@ -308,8 +313,58 @@ public partial class AllowedPythonModuleController : ControllerBase
         }
 
         await PythonEnvironmentService.MarkEnvironmentsPendingAsync(_db, affected, ct);
-        row.UpdatedAt = now;
-        await _db.SaveChangesAsync(ct);
+
+        // UpdatedAt is also the identity of the provisioner's claim on an `installing` row: the
+        // worker records its result only while UpdatedAt still holds the value its claim wrote.
+        var installChanged = row.Status != oldStatus
+            || !string.Equals(row.PipSpec, oldPipSpec, StringComparison.Ordinal)
+            || row.InstallInSystem != oldInSystem;
+        if (installChanged)
+        {
+            // The install changed: the row is re-queued (or settled) by this save, and any claim
+            // on it, including one taken after it was loaded, is invalidated. A re-queue writes
+            // Status even when it looks unchanged to EF (loaded `pending`, set `pending`), so a
+            // claim taken in between goes back to the queue with the new definition instead of
+            // staying `installing` under a claim nobody can finish.
+            if (row.Status == ModuleEntity.StatusPending)
+                _db.Entry(row).Property(r => r.Status).IsModified = true;
+            row.UpdatedAt = now;
+            await _db.SaveChangesAsync(ct);
+        }
+        else
+        {
+            // Nothing the system install depends on changed (description, RequiresNetwork, the
+            // environment targets: those environments were re-queued above, the system install
+            // does not read them). The columns are saved without touching UpdatedAt, then
+            // UpdatedAt moves only if the row is not being installed, in one conditional
+            // statement, so a claim held now or taken after the row was loaded survives the edit
+            // and the worker's result is kept.
+            if (_db.Database.IsRelational())
+            {
+                await _db.SaveChangesAsync(ct);
+                var touched = await _db.AllowedPythonModules
+                    .Where(m => m.AllowedPythonModuleId == row.AllowedPythonModuleId
+                        && m.Status != ModuleEntity.StatusInstalling)
+                    .ExecuteUpdateAsync(u => u.SetProperty(m => m.UpdatedAt, now), ct);
+                if (touched == 1)
+                {
+                    // The statement already wrote it. Accepted as unchanged on this context, or the
+                    // request's next save (the audit row) would write `now` again over a claim taken
+                    // since. With touched == 0 nothing is assigned and the entry stays unchanged.
+                    var updatedAt = _db.Entry(row).Property(m => m.UpdatedAt);
+                    updatedAt.CurrentValue = now;
+                    updatedAt.OriginalValue = now;
+                    updatedAt.IsModified = false;
+                }
+            }
+            else
+            {
+                // A provider without conditional updates (the in-memory test database) has no
+                // concurrent worker; the row as loaded decides.
+                if (row.Status != ModuleEntity.StatusInstalling) row.UpdatedAt = now;
+                await _db.SaveChangesAsync(ct);
+            }
+        }
         return await ToResponseAsync(row, ct);
     }
 
@@ -327,6 +382,9 @@ public partial class AllowedPythonModuleController : ControllerBase
         row.Status = ModuleEntity.StatusPending;
         row.Error = null;
         row.UpdatedAt = DateTime.UtcNow;
+        // Written even when the row was loaded `pending`: a claim taken before this save then goes
+        // back to the queue rather than staying `installing` under a claim nobody can finish.
+        _db.Entry(row).Property(r => r.Status).IsModified = true;
         await _db.SaveChangesAsync(ct);
 
         await _audit.LogAsync("allowed_python_module", row.AllowedPythonModuleId, "retry_install",
@@ -429,14 +487,26 @@ public partial class AllowedPythonModuleController : ControllerBase
         return source;
     }
 
+    /// <summary>Test seam for the pip_spec rule; the controller's own path is below.</summary>
+    internal static string ValidatePipSpecForTests(string? raw, string module) => RequirePipSpec(raw, module);
+
+    // One exact pin: name==version or name[extras]==version. Ranges, unpinned names,
+    // wildcards and URLs are refused, so what an approval installs is the version that was
+    // approved, not whatever the index serves on the day of the install.
     private static string RequirePipSpec(string? raw, string module)
     {
         var spec = (raw ?? string.Empty).Trim();
-        if (spec.Length == 0) spec = module;
+        if (spec.Length == 0)
+            throw new ValidationException(
+                $"pip_spec is required and must pin one exact version, for example `{module}==1.2.3`",
+                "pip_spec_not_pinned");
         if (!PipSpecRegex().IsMatch(spec))
             throw new ValidationException(
-                "pip_spec may only contain letters, digits and . _ - [ ] = < > ! ~ , "
-                + "— no spaces: one requirement per row, and pip flags do not belong here");
+                "pip_spec may only contain letters, digits and . _ - [ ] = + ! , "
+                + "(no spaces): one requirement per row, and pip flags do not belong here",
+                "pip_spec_not_pinned");
+        if (PythonEnvironmentRules.ExactPinProblem(spec) is { } problem)
+            throw new ValidationException(problem, "pip_spec_not_pinned");
         return spec;
     }
 

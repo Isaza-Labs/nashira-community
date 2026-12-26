@@ -48,10 +48,31 @@ RUN pip3 install --no-cache-dir --break-system-packages --ignore-installed \
  && pip3 check
 
 # uv builds the Python environments admins define under Admin → Python environments
-# (each with its own pinned packages, e.g. `ssh-legacy` with paramiko < 5 for devices
-# that only offer the ssh-rsa host key paramiko 5 removed). Static binaries copied
-# from the official image, pinned to an exact release and its multi-arch index digest.
+# (each with its own exact pins) when runtime provisioning is enabled. Static binaries
+# copied from the official image, pinned to an exact release and its multi-arch index digest.
 COPY --from=ghcr.io/astral-sh/uv:0.13.8@sha256:5cc1805e2426484abca4ad46ea783bab281fdb225fd82d8ce6d66a81254bac85 /uv /uvx /usr/local/bin/
+
+# The `ssh-legacy` environment, pre-built: paramiko 4.0.0 for devices that only offer the
+# ssh-rsa host key paramiko 5 removed. It is the SSH fallback, so it has to work with
+# runtime provisioning off. Built here from requirements-ssh-legacy.txt with the same rules
+# as the system install (every package pinned with sha256 hashes, wheels only, exactly the
+# listed set, pip check), using the image's python3 and no interpreter download.
+#
+# It lives outside /app/pyenv on purpose: that path is the backend_pyenv volume, and Docker
+# copies image content into a named volume only the first time an EMPTY volume is mounted,
+# so an existing deployment would never see it there. Root-owned and read-only to `app`. At
+# startup the backend points /app/pyenv/envs/ssh-legacy at it and marks the row ready
+# (PythonEnvironmentSeeder.AdoptPrebuiltAsync). The marker file is written last: its
+# presence means the install and the check completed.
+COPY deploy/python/requirements-ssh-legacy.txt /usr/local/lib/nashira_python/requirements-ssh-legacy.txt
+RUN uv venv /opt/nashira/python-envs/ssh-legacy --python /usr/bin/python3 --relocatable \
+      --no-config --no-python-downloads --no-cache \
+ && pip3 --python /opt/nashira/python-envs/ssh-legacy/bin/python install --no-cache-dir \
+      --ignore-installed --require-hashes --only-binary :all: --no-deps \
+      -r /usr/local/lib/nashira_python/requirements-ssh-legacy.txt \
+ && pip3 --python=/opt/nashira/python-envs/ssh-legacy/bin/python check \
+ && cp /usr/local/lib/nashira_python/requirements-ssh-legacy.txt \
+      /opt/nashira/python-envs/ssh-legacy/.nashira-requirements.txt
 
 # SSH runner + helpers (nashira_ssh_runner.py + parsers/clean + ntc_templates_extra),
 # lifted from flow-weaver. Imported as sibling modules via PYTHONPATH.

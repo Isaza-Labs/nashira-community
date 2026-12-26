@@ -68,7 +68,8 @@ public class PythonModuleInstallTargetTests
     private static WriteAllowedModule Pip(
         string module, string? spec = null, bool? inSystem = null, params Guid[] envs) => new()
     {
-        Module = module, Source = "pip", PipSpec = spec, InstallInSystem = inSystem,
+        // Exact pins only: a row without one is refused, so the default is a pinned spec.
+        Module = module, Source = "pip", PipSpec = spec ?? $"{module}==1.0.0", InstallInSystem = inSystem,
         EnvironmentIds = envs.Length == 0 ? null : envs.ToList(),
     };
 
@@ -137,12 +138,12 @@ public class PythonModuleInstallTargetTests
 
         await modules.Post(Pip("netmiko", "netmiko==4.3.0", envs: env), default);
         await modules.Post(Pip("jinja2", envs: [env, other]), default);
-        var revoked = Value(await modules.Post(Pip("yaml", "pyyaml", envs: env), default));
+        var revoked = Value(await modules.Post(Pip("yaml", "pyyaml==6.0.3", envs: env), default));
         await modules.Delete(revoked.Id, default);
         await modules.Post(Pip("textfsm"), default); // system only
 
-        Assert.Equal(["jinja2", "netmiko==4.3.0"], await PythonEnvironmentService.IncludedSpecsAsync(db, env, default));
-        Assert.Equal(["jinja2"], await PythonEnvironmentService.IncludedSpecsAsync(db, other, default));
+        Assert.Equal(["jinja2==1.0.0", "netmiko==4.3.0"], await PythonEnvironmentService.IncludedSpecsAsync(db, env, default));
+        Assert.Equal(["jinja2==1.0.0"], await PythonEnvironmentService.IncludedSpecsAsync(db, other, default));
     }
 
     // ── which environments go back to pending ───────────────────────────────
@@ -324,7 +325,7 @@ public class PythonModuleInstallTargetTests
             modules.Post(Pip("python-dateutil", inSystem: false, envs: a), default));
         Assert.Equal("module_import_name_required", ex.Code);
 
-        var ok = Value(await modules.Post(Pip("dateutil", "python-dateutil", inSystem: false, envs: a), default));
+        var ok = Value(await modules.Post(Pip("dateutil", "python-dateutil==2.9.0.post0", inSystem: false, envs: a), default));
         Assert.False(ok.InstallInSystem);
     }
 

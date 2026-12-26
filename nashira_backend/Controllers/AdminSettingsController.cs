@@ -8,6 +8,7 @@ using nashira_backend.Data.Db;
 using nashira_backend.Services.Settings;
 using Microsoft.AspNetCore.RateLimiting;
 using nashira_backend.Services.Security;
+using nashira_backend.Services.Worker.Python;
 
 namespace nashira_backend.Controllers;
 
@@ -73,9 +74,7 @@ public class AdminSettingsController : ControllerBase
                     // Where the effective value came from. Without it, a screen showing
                     // "true" cannot tell an admin whether they set it or an environment
                     // variable did — and only one of those is theirs to change here.
-                    Source = row?.SettingValue is not null ? "stored"
-                        : _config[d.Key] is not null ? "configuration"
-                        : "default",
+                    Source = Source(d, row?.SettingValue),
                     DefaultValue = d.Default,
                 };
             })
@@ -140,7 +139,33 @@ public class AdminSettingsController : ControllerBase
         return Ok(new { key, effective = Effective(definition) });
     }
 
-    private string Effective(AppSettingDefinition d) => d.InputType switch
+    // Where the effective value came from. Runtime Python provisioning has the deployment as
+    // its ceiling: when the deployment forbids it, the value comes from configuration whatever
+    // is stored here, and an Admin must not see "set here" next to a value that is not theirs.
+    private string Source(AppSettingDefinition d, string? stored)
+    {
+        if (d.Key == PythonProvisioningPolicy.Key)
+        {
+            // From the decision, not the raw row: a stored value that does not parse as a boolean
+            // counts as an Admin "off" (it fails closed), and until the stored values are read the
+            // value is the fail-closed default, whatever is stored or configured.
+            var decision = PythonProvisioningPolicy.Decide(_config, _settings);
+            return decision.Reason switch
+            {
+                PythonProvisioningDecision.ReasonDeploymentOff => _config[d.Key] is not null ? "configuration" : "default",
+                PythonProvisioningDecision.ReasonSettingsNotLoaded => "default",
+                PythonProvisioningDecision.ReasonAdminOff => "stored",
+                _ => _settings.GetStoredBool(d.Key) is not null ? "stored" : "configuration",
+            };
+        }
+        return stored is not null ? "stored"
+            : _config[d.Key] is not null ? "configuration"
+            : "default";
+    }
+
+    private string Effective(AppSettingDefinition d) => d.Key == PythonProvisioningPolicy.Key
+        ? PythonProvisioningPolicy.Decide(_config, _settings).Enabled.ToString().ToLowerInvariant()
+        : d.InputType switch
     {
         AppSettingDefinition.TypeBool =>
             _settings.GetBool(d.Key, bool.TryParse(d.Default, out var b) && b)

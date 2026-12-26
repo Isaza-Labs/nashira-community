@@ -31,10 +31,17 @@ public class PythonEnvironmentTests
             .UseInMemoryDatabase(name ?? $"python-env-{Guid.NewGuid()}")
             .Options);
 
-    private static PythonEnvironmentService Service(AppDbContext db) => new(db, new HardeningTestUser("admin"));
+    // The index hosts these tests' requirements name are the deployment's allowed ones.
+    private static PythonEnvironmentService Service(AppDbContext db) => new(db, new HardeningTestUser("admin"),
+        new Microsoft.Extensions.Configuration.ConfigurationBuilder()
+            .AddInMemoryCollection(new Dictionary<string, string?>
+            {
+                [PythonEnvironmentRules.AllowedIndexHostsKey] = "idx.example,other.example",
+            })
+            .Build());
 
     private static PythonEnvironmentDraft Draft(
-        string name = "ssh-legacy", string requirements = "paramiko>=3.5,<5", bool? fallback = null,
+        string name = "ssh-legacy", string requirements = "paramiko==4.0.0", bool? fallback = null,
         string? version = null) =>
         new(Name: name, Requirements: requirements, IsSshFallback: fallback, PythonVersion: version);
 
@@ -112,15 +119,15 @@ public class PythonEnvironmentTests
     public void Requirements_cannot_pull_in_another_file_on_the_server(string line)
     {
         var ex = Assert.Throws<ValidationException>(() =>
-            PythonEnvironmentRules.NormalizeRequirements($"netmiko>=4,<5\n{line}"));
+            PythonEnvironmentRules.NormalizeRequirements($"netmiko==4.8.0\n{line}"));
         Assert.Equal("python_env_requirements_invalid", ex.Code);
     }
 
     [Fact]
-    public void Index_urls_are_allowed_in_requirements()
+    public void Index_urls_on_allowed_hosts_are_allowed_in_requirements()
     {
-        var text = "--index-url https://pypi.example/simple\n--extra-index-url https://u:p@other/simple\nparamiko<5";
-        Assert.Equal(text, PythonEnvironmentRules.NormalizeRequirements(text));
+        var text = "--index-url https://pypi.example/simple\n--extra-index-url https://u:p@other/simple\nparamiko==4.0.0";
+        Assert.Equal(text, PythonEnvironmentRules.NormalizeRequirements(text, ["pypi.example", "other"]));
     }
 
     [Theory]
@@ -225,7 +232,7 @@ public class PythonEnvironmentTests
     {
         using var db = NewDb();
         var service = Service(db);
-        var row = await service.CreateAsync(Draft(requirements: "--index-url https://u:pw@idx.example/simple\nfoo"), default);
+        var row = await service.CreateAsync(Draft(requirements: "--index-url https://u:pw@idx.example/simple\nfoo==1.0"), default);
         row.Status = PythonEnvironment.StatusReady;
         await db.SaveChangesAsync();
 
@@ -271,7 +278,7 @@ public class PythonEnvironmentTests
         var row = await ReadyRowAsync(db, service);
 
         var updated = await service.UpdateAsync(row.PythonEnvironmentId,
-            new PythonEnvironmentDraft(Requirements: "paramiko==4.0.0"), default);
+            new PythonEnvironmentDraft(Requirements: "paramiko==3.5.1"), default);
 
         Assert.Equal(PythonEnvironment.StatusPending, updated.Status);
         Assert.Null(updated.LastError);
@@ -367,8 +374,8 @@ public class PythonEnvironmentTests
         Assert.Equal("ssh-legacy", row.Name);
         Assert.True(row.IsSshFallback);
         Assert.Equal(PythonEnvironment.StatusPending, row.Status);
-        Assert.Contains("paramiko>=3.5,<5", row.Requirements);
-        Assert.Contains("netmiko>=4,<5", row.Requirements);
+        Assert.Contains("paramiko==4.0.0", row.Requirements);
+        Assert.Contains("netmiko==4.8.0", row.Requirements);
         Assert.Contains("ssh-rsa", row.Description);
         // The seeded definition passes the same rules an admin's would.
         Assert.Equal(row.Requirements, PythonEnvironmentRules.NormalizeRequirements(row.Requirements));

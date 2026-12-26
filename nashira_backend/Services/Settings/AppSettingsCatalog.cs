@@ -55,10 +55,12 @@ public sealed record AppSettingDefinition(
 
         new("Python:PackageProvisioningEnabled", "Python",
             "Install approved pip packages",
-            "Whether the provisioner installs packages an admin has allowed. Turning it "
-            + "off leaves approved packages pending rather than failing them, so they "
-            + "install when it is turned back on.",
-            TypeBool, "true", 20, ModuleId.Automation),
+            "Whether the provisioner installs packages an admin has allowed, and whether "
+            + "Python environments are built. Off unless the deployment allows it "
+            + "(PYTHON_PACKAGE_PROVISIONING=true): this setting can turn it off, never on "
+            + "past the deployment. Turning it off leaves approved packages pending rather "
+            + "than failing them, so they install when it is turned back on.",
+            TypeBool, "false", 20, ModuleId.Automation),
 
         new("Python:PipInstallTimeoutSeconds", "Python",
             "pip install timeout (seconds)",

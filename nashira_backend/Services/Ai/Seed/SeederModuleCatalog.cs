@@ -96,13 +96,17 @@ public static class SeederModuleCatalog
             // `ssh-rsa`), flagged as the SSH fallback. It exists for devices, so it is
             // fleet's: a deployment without devices has no SSH session to rescue. Only
             // on a database with no environment rows at all, so an admin who deleted it
-            // is not overruled.
+            // is not overruled. Then points it at the image's pre-built copy when that
+            // matches the row and the row has no usable build.
             new(
                 typeof(PythonEnvironmentSeeder),
                 [ModuleId.Fleet],
                 DevelopmentOnly: false,
                 (services, logger, ct) => PythonEnvironmentSeeder.SeedAsync(
-                    services.GetRequiredService<IServiceScopeFactory>(), logger, ct)),
+                    services.GetRequiredService<IServiceScopeFactory>(),
+                    services.GetRequiredService<IConfiguration>(),
+                    logger,
+                    ct)),
             // Vendor command catalogues (Skills/vendors/*.yaml) -> vendor_commands, so
             // /api/vendor-commands/resolve answers on a fresh install instead of 404ing
             // every intent. Idempotent per (intent, platform), soft-deleted rows

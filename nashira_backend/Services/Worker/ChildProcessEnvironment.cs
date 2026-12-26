@@ -87,8 +87,15 @@ internal static class ChildProcessEnvironment
     private static readonly ChildEnvironmentPolicy PackageProvisionerPolicy = new(
         Inherited: [.. Base, "TMPDIR"],
         Defaults: new Dictionary<string, string> { ["PATH"] = UnixDefaultPath },
-        // pip never waits on a prompt nobody can answer.
-        Fixed: new Dictionary<string, string> { ["PIP_NO_INPUT"] = "1" },
+        // pip never waits on a prompt nobody can answer. PIP_CONFIG_FILE set to the null device makes pip skip every
+        // configuration file, the global and site pip.conf included, which --isolated alone still reads (pip reads
+        // this variable even in isolated mode). So no pip.conf on the host can add an index, find-links or a
+        // trusted host to an install.
+        Fixed: new Dictionary<string, string>
+        {
+            ["PIP_NO_INPUT"] = "1",
+            ["PIP_CONFIG_FILE"] = OperatingSystem.IsWindows() ? "nul" : "/dev/null",
+        },
         // The import probes' target directory.
         SiteSet: ["PYTHONPATH"],
         AllowsNetworkPassThrough: true);
@@ -96,8 +103,12 @@ internal static class ChildProcessEnvironment
     private static readonly ChildEnvironmentPolicy EnvironmentBuilderPolicy = new(
         Inherited: [.. Base, "TMPDIR"],
         Defaults: new Dictionary<string, string> { ["PATH"] = UnixDefaultPath },
-        // Every uv command also passes --no-config; NO_COLOR keeps stored errors free of escape codes.
-        Fixed: new Dictionary<string, string> { ["NO_COLOR"] = "1", ["UV_NO_CONFIG"] = "1" },
+        // Every uv command also passes --no-config and --no-python-downloads; NO_COLOR keeps stored errors free of
+        // escape codes.
+        Fixed: new Dictionary<string, string>
+        {
+            ["NO_COLOR"] = "1", ["UV_NO_CONFIG"] = "1", ["UV_PYTHON_DOWNLOADS"] = "never",
+        },
         SiteSet: ["UV_CACHE_DIR", "UV_PYTHON_INSTALL_DIR"],
         AllowsNetworkPassThrough: true);
 

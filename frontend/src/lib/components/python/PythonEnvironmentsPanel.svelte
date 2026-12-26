@@ -160,7 +160,9 @@
 			const queued = saved.status === 'pending';
 			toast.success(
 				editing ? 'Environment updated' : 'Environment created',
-				queued ? { description: 'Building in the background…' } : undefined
+				queued
+					? { description: 'Queued. Builds run only while runtime provisioning is enabled.' }
+					: undefined
 			);
 			await load();
 		} catch (e) {
@@ -354,7 +356,7 @@
 			label="Python version"
 			bind:value={fPythonVersion}
 			placeholder="image python3"
-			hint="Blank uses the image's python3. A version such as 3.12 is downloaded by uv if the image does not have it."
+			hint="Blank uses the image's python3. A version such as 3.12 must already be installed in the image: interpreters are never downloaded, and a missing one fails the build."
 		/>
 
 		<Textarea
@@ -362,8 +364,8 @@
 			bind:value={fRequirements}
 			rows={8}
 			required
-			placeholder={'netmiko>=4,<5\nparamiko>=3.5,<5\ntextfsm>=1.1\nntc-templates>=4'}
-			hint="requirements.txt format, one package per line. Index URLs are allowed; credentials in them are stored and shown masked (***). Changing this or the Python version rebuilds the environment."
+			placeholder={'netmiko==4.8.0\nparamiko==4.0.0\ntextfsm==2.1.2\nntc-templates==9.4.1'}
+			hint="requirements.txt format: one exact pin per line (name==version, optionally followed by --hash=sha256:...), comments and blank lines. Ranges, URLs, paths and other pip options are refused. --index-url / --extra-index-url are allowed only for an https host the deployment lists in PYTHON_ALLOWED_INDEX_HOSTS; credentials in them are stored and shown masked (***). Changing this or the Python version rebuilds the environment, when the deployment enables runtime provisioning."
 		/>
 
 		{#if editing}

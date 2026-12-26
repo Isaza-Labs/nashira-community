@@ -138,6 +138,8 @@ public class ChildProcessEnvironmentPolicyTests
             ["TZ"] = "UTC",
             ["TMPDIR"] = "/host/tmp",
             ["PIP_NO_INPUT"] = "1",
+            // pip skips every configuration file, the global and site pip.conf included.
+            ["PIP_CONFIG_FILE"] = OperatingSystem.IsWindows() ? "nul" : "/dev/null",
         };
 
         // pip install: no PYTHONPATH at all (the image's one does not leak in).
@@ -162,6 +164,7 @@ public class ChildProcessEnvironmentPolicyTests
             ["TMPDIR"] = "/host/tmp",
             ["NO_COLOR"] = "1",
             ["UV_NO_CONFIG"] = "1",
+            ["UV_PYTHON_DOWNLOADS"] = "never",
             ["UV_CACHE_DIR"] = "/host/uv-cache",
             ["UV_PYTHON_INSTALL_DIR"] = "/host/uv-python",
         }, PythonEnvironmentBuilderHostedService.ChildEnvironment(host, "/pkgs", passThrough: null));

@@ -34,11 +34,15 @@ public sealed class PythonEnvironmentService
 {
     private readonly AppDbContext _db;
     private readonly ICurrentUser _user;
+    // Index hosts a requirements file may name (Python:AllowedIndexHosts). Empty without a
+    // configuration: only the default index, which is the fail-closed answer.
+    private readonly IReadOnlyCollection<string> _allowedIndexHosts;
 
-    public PythonEnvironmentService(AppDbContext db, ICurrentUser user)
+    public PythonEnvironmentService(AppDbContext db, ICurrentUser user, IConfiguration? config = null)
     {
         _db = db;
         _user = user;
+        _allowedIndexHosts = PythonEnvironmentRules.AllowedIndexHosts(config);
     }
 
     public async Task<List<PythonEnvironment>> ListAsync(CancellationToken ct) =>
@@ -58,7 +62,7 @@ public sealed class PythonEnvironmentService
     {
         var name = PythonEnvironmentRules.RequireName(draft.Name);
         var version = PythonEnvironmentRules.NormalizePythonVersion(draft.PythonVersion);
-        var requirements = PythonEnvironmentRules.NormalizeRequirements(draft.Requirements);
+        var requirements = PythonEnvironmentRules.NormalizeRequirements(draft.Requirements, _allowedIndexHosts);
 
         if (await _db.PythonEnvironments.AnyAsync(e => e.IsActive && e.Name == name, ct))
             throw new ConflictException($"a Python environment named '{name}' already exists", "python_env_name_taken");
@@ -116,7 +120,7 @@ public sealed class PythonEnvironmentService
             // credentials back before comparing, or an unchanged save would look like a
             // change and wipe the index password.
             var restored = PythonEnvironmentRules.RestoreMaskedCredentials(draft.Requirements, row.Requirements);
-            var requirements = PythonEnvironmentRules.NormalizeRequirements(restored);
+            var requirements = PythonEnvironmentRules.NormalizeRequirements(restored, _allowedIndexHosts);
             if (!string.Equals(requirements, row.Requirements, StringComparison.Ordinal))
             {
                 row.Requirements = requirements;
@@ -135,7 +139,7 @@ public sealed class PythonEnvironmentService
 
         // A different definition is a different environment. Leaving the row `ready`
         // would let an execution run against packages nobody asked for any more.
-        if (rebuild) MarkPending(row);
+        if (rebuild) MarkPending(_db, row);
 
         row.UpdatedAt = DateTime.UtcNow;
         await _db.SaveChangesAsync(ct);
@@ -151,7 +155,7 @@ public sealed class PythonEnvironmentService
     public async Task<PythonEnvironment> RebuildAsync(Guid id, CancellationToken ct)
     {
         var row = await GetAsync(id, ct);
-        MarkPending(row);
+        MarkPending(_db, row);
         row.UpdatedAt = DateTime.UtcNow;
         await _db.SaveChangesAsync(ct);
         return row;
@@ -255,7 +259,7 @@ public sealed class PythonEnvironmentService
         var now = DateTime.UtcNow;
         foreach (var row in rows)
         {
-            MarkPending(row);
+            MarkPending(db, row);
             row.UpdatedAt = now;
         }
         return rows.Count;
@@ -319,7 +323,7 @@ public sealed class PythonEnvironmentService
             throw new ValidationException("python_environment_id does not exist", "python_env_not_found");
     }
 
-    internal static void MarkPending(PythonEnvironment row)
+    internal static void MarkPending(AppDbContext db, PythonEnvironment row)
     {
         row.Status = PythonEnvironment.StatusPending;
         row.LastError = null;
@@ -328,6 +332,18 @@ public sealed class PythonEnvironmentService
         // (it checks the claim) and the new definition is built next.
         row.ClaimedBy = null;
         row.ClaimedAt = null;
+        // Written even when the tracked values did not change. A row loaded while pending and
+        // unclaimed looks unchanged in these columns, so EF would leave them out of the UPDATE,
+        // and a claim taken between the load and the save (a builder, or the pre-built
+        // adoption) would survive the edit and could publish over it.
+        var entry = db.Entry(row);
+        if (entry.State is EntityState.Unchanged or EntityState.Modified)
+        {
+            entry.Property(e => e.Status).IsModified = true;
+            entry.Property(e => e.LastError).IsModified = true;
+            entry.Property(e => e.ClaimedBy).IsModified = true;
+            entry.Property(e => e.ClaimedAt).IsModified = true;
+        }
     }
 
     // At most one active fallback. Refused rather than silently moved: the flag decides
