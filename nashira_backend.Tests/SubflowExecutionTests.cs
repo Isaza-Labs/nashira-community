@@ -139,6 +139,23 @@ public class SubflowExecutionTests
         }
     }
 
+    // Fails after it changed something: a commit that landed and whose push then failed.
+    private sealed class PartialHandler : ISnippetHandler
+    {
+        public string Type => "partial";
+        public IdempotencyKind DefaultIdempotency => IdempotencyKind.RequiresCompensation;
+
+        public Task<SnippetResult> ExecuteAsync(SnippetRequest request, CancellationToken ct) =>
+            Task.FromResult(new SnippetResult
+            {
+                Success = false,
+                Change = StepChange.Changed,
+                Error = "committed, but the push failed",
+                ErrorCode = "git_remote_refused",
+                Output = JsonSerializer.SerializeToElement(new { error = "committed, but the push failed" }),
+            });
+    }
+
     private sealed class StubRegistry(IReadOnlyList<ISnippetHandler> handlers) : ISnippetHandlerRegistry
     {
         private readonly Dictionary<string, ISnippetHandler> _byType =
@@ -626,6 +643,154 @@ public class SubflowExecutionTests
         // The child run exists and is linked, so the operator can open it.
         var childRun = await h.ReadAsync(db => db.WorkflowRuns.SingleAsync(r => r.WorkflowId == child));
         Assert.Equal(childRun.WorkflowRunId, step.ChildRunId);
+    }
+
+    // A child that changed something and then failed left that change in place. The
+    // parent's step is failed, and the parent records the change: it audits it, counts it,
+    // keeps it out of its rollback plan and ends `failed`, not `rolled_back`.
+    [Fact]
+    public async Task A_failed_child_that_changed_something_leaves_the_parent_failed_not_rolled_back()
+    {
+        using var h = new Harness();
+        var tweak = Snippet("tweak", "tweak");
+        var boom = Snippet("boom", "boom");
+        var child = Guid.NewGuid();
+        var parent = Guid.NewGuid();
+        await h.SeedAsync(db =>
+        {
+            db.Snippets.AddRange(tweak, boom);
+            db.Workflows.Add(Workflow(
+                child, "child",
+                Nodes(TaskNode("act", tweak.SnippetId), TaskNode("blow-up", boom.SnippetId)),
+                Chain("act", "blow-up")));
+            db.Workflows.Add(Workflow(
+                parent, "parent",
+                Nodes(TaskNode("pre", tweak.SnippetId), SubflowNode("sub", child)),
+                Chain("pre", "sub")));
+        });
+
+        var (parentRun, result) = await h.RunAsync(parent);
+
+        var step = Step(result, "sub");
+        Assert.Equal(NodeResult.Failed, step.Result);
+        Assert.Equal("subflow_failed", step.ErrorCode);
+        Assert.True(step.ChangedBeforeFailure);
+        Assert.Equal("failed", parentRun.Status);
+        Assert.Equal("failed", parentRun.FinalState);
+        Assert.Equal(2, parentRun.ChangedCount);
+        Assert.Equal(1, parentRun.FailedCount);
+        // The parent's own reversible step stays in its plan; the subflow does not join it.
+        Assert.Equal(["pre"], result.RollbackPlan);
+        Assert.Equal("[\"pre\"]", parentRun.RollbackPlanJson);
+        Assert.Equal(["pre", "sub"], result.AuditEvents.Select(e => e.NodeId));
+        Assert.Equal(NodeResult.Failed, result.AuditEvents.Single(e => e.NodeId == "sub").Result);
+    }
+
+    // The child's own step failed after changing something. That flag crosses to the parent.
+    [Fact]
+    public async Task A_child_step_that_failed_after_changing_something_carries_the_change_to_the_parent()
+    {
+        using var h = new Harness(new PartialHandler());
+        var partial = Snippet("partial", "partial");
+        var child = Guid.NewGuid();
+        var parent = Guid.NewGuid();
+        await h.SeedAsync(db =>
+        {
+            db.Snippets.Add(partial);
+            db.Workflows.Add(Workflow(child, "child", Nodes(TaskNode("commit", partial.SnippetId)), NoEdges));
+            db.Workflows.Add(Workflow(parent, "parent", Nodes(SubflowNode("sub", child)), NoEdges));
+        });
+
+        var (parentRun, result) = await h.RunAsync(parent);
+
+        var step = Step(result, "sub");
+        Assert.Equal(NodeResult.Failed, step.Result);
+        Assert.True(step.ChangedBeforeFailure);
+        Assert.Equal("failed", parentRun.Status);
+        Assert.Equal("failed", parentRun.FinalState);
+        Assert.Equal(1, parentRun.ChangedCount);
+        Assert.Empty(result.RollbackPlan);
+        Assert.Equal("sub", Assert.Single(result.AuditEvents).NodeId);
+        var childRun = await h.ReadAsync(db => db.WorkflowRuns.SingleAsync(r => r.WorkflowId == child));
+        Assert.Equal("failed", childRun.FinalState);
+        Assert.Equal(1, childRun.ChangedCount);
+    }
+
+    // Fail closed: a child that failed and changed nothing gives the parent nothing to record.
+    [Fact]
+    public async Task A_failed_child_that_changed_nothing_leaves_the_parent_rolled_back_with_no_change()
+    {
+        using var h = new Harness();
+        var probe = Snippet("probe", "probe");
+        var boom = Snippet("boom", "boom");
+        var child = Guid.NewGuid();
+        var parent = Guid.NewGuid();
+        await h.SeedAsync(db =>
+        {
+            db.Snippets.AddRange(probe, boom);
+            db.Workflows.Add(Workflow(
+                child, "child",
+                Nodes(TaskNode("look", probe.SnippetId), TaskNode("blow-up", boom.SnippetId)),
+                Chain("look", "blow-up")));
+            db.Workflows.Add(Workflow(parent, "parent", Nodes(SubflowNode("sub", child)), NoEdges));
+        });
+
+        var (parentRun, result) = await h.RunAsync(parent);
+
+        var step = Step(result, "sub");
+        Assert.Equal(NodeResult.Failed, step.Result);
+        Assert.False(step.ChangedBeforeFailure);
+        Assert.Equal("failed", parentRun.Status);
+        Assert.Equal("rolled_back", parentRun.FinalState);
+        Assert.Equal(0, parentRun.ChangedCount);
+        Assert.Empty(result.RollbackPlan);
+        Assert.Empty(result.AuditEvents);
+    }
+
+    // Two levels down: the grandchild's change reaches the root through the middle run.
+    [Theory]
+    [InlineData("partial", true)]
+    [InlineData("boom", false)]
+    public async Task A_change_left_by_a_nested_failed_subflow_reaches_the_root(string leafType, bool changed)
+    {
+        using var h = new Harness(new PartialHandler());
+        var leafSnippet = Snippet(leafType, leafType);
+        var leaf = Guid.NewGuid();
+        var middle = Guid.NewGuid();
+        var root = Guid.NewGuid();
+        await h.SeedAsync(db =>
+        {
+            db.Snippets.Add(leafSnippet);
+            db.Workflows.Add(Workflow(leaf, "leaf", Nodes(TaskNode("work", leafSnippet.SnippetId)), NoEdges));
+            db.Workflows.Add(Workflow(middle, "middle", Nodes(SubflowNode("inner", leaf)), NoEdges));
+            db.Workflows.Add(Workflow(root, "root", Nodes(SubflowNode("outer", middle)), NoEdges));
+        });
+
+        var (rootRun, result) = await h.RunAsync(root);
+
+        var step = Step(result, "outer");
+        Assert.Equal(NodeResult.Failed, step.Result);
+        Assert.Equal(changed, step.ChangedBeforeFailure);
+        Assert.Equal("failed", rootRun.Status);
+        Assert.Equal(changed ? "failed" : "rolled_back", rootRun.FinalState);
+        Assert.Equal(changed ? 1 : 0, rootRun.ChangedCount);
+        Assert.Empty(result.RollbackPlan);
+        Assert.Equal(changed ? 1 : 0, result.AuditEvents.Count);
+        var middleRun = await h.ReadAsync(db => db.WorkflowRuns.SingleAsync(r => r.WorkflowId == middle));
+        Assert.Equal(changed ? "failed" : "rolled_back", middleRun.FinalState);
+        Assert.Equal(changed ? 1 : 0, middleRun.ChangedCount);
+    }
+
+    [Fact]
+    public void A_child_step_that_failed_after_changing_something_counts_as_a_child_change()
+    {
+        var failedAfterChange = new SubflowOutcome(Guid.NewGuid(), "failed", "failed", "boom",
+            [new NodeExecution("commit", NodeResult.Failed, "git_remote_refused", false, null) { ChangedBeforeFailure = true }]);
+        var failedClean = new SubflowOutcome(Guid.NewGuid(), "failed", "rolled_back", "boom",
+            [new NodeExecution("commit", NodeResult.Failed, "git_rejected", false, null)]);
+
+        Assert.True(failedAfterChange.AnyChanged);
+        Assert.False(failedClean.AnyChanged);
     }
 
     [Fact]

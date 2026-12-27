@@ -74,7 +74,7 @@ public sealed class PostgresTests(PostgresDatabase pg) : IClassFixture<PostgresD
     private const string Phase24 = "20261206203849_Phase24_HybridP1Enforcement";
     private const string Phase25 = "20261206230903_Phase25_HybridP1AdminBaseline";
     private const string Phase26 = "20261209090000_Phase26_HybridP1ConnectionUniqueness";
-    private const string Latest = "20261226120000_Phase27_BuiltinSkillOverrides";
+    private const string Latest = "20261226150000_Phase28_GitRepositoryPrivateNetwork";
 
     [PostgresFact]
     public async Task Every_migration_runs_and_the_p1_migrations_go_down_and_up_again()

@@ -1,7 +1,10 @@
 using System.Security.Claims;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
+using Microsoft.AspNetCore.Mvc.ModelBinding;
 using Microsoft.AspNetCore.RateLimiting;
+using Microsoft.Extensions.Options;
+using nashira_backend.Configuration;
 using nashira_backend.Services.Observability;
 using nashira_backend.Services.Security;
 using nashira_backend.Data.DTos.Auth;
@@ -28,31 +31,101 @@ public class AuthController : ControllerBase
     private readonly IAuthService _auth;
     private readonly IWebHostEnvironment _env;
     private readonly AppDbContext _db;
+    private readonly JwtOptions _jwt;
 
-    public AuthController(IAuthService auth, IWebHostEnvironment env, AppDbContext db)
+    public AuthController(IAuthService auth, IWebHostEnvironment env, AppDbContext db, IOptions<JwtOptions> jwt)
     {
         _auth = auth;
         _env = env;
         _db = db;
+        _jwt = jwt.Value;
     }
 
+    // Browser sessions (X-Nashira-Session: cookie) keep the refresh token in an HttpOnly cookie and out of
+    // the JSON body; every other caller keeps the body contract. See RefreshCookie for the cookie and the
+    // CSRF layers.
     [HttpPost("login")]
     [AllowAnonymous]
     [EnableRateLimiting(RateLimitingConfiguration.AuthLogin)]
-    public Task<ActionResult<LoginResponse>> Login([FromBody] LoginRequest request, CancellationToken ct)
-        => _auth.LoginAsync(request, Ip(), UserAgent(), ct);
+    public async Task<ActionResult<LoginResponse>> Login([FromBody] LoginRequest request, CancellationToken ct)
+    {
+        var browser = RefreshCookie.Requested(Request);
+        if (browser && RefreshCookie.IsCrossSite(Request)) return CrossSite();
+        var result = await _auth.LoginAsync(request, Ip(), UserAgent(), ct);
+        if (browser) MoveRefreshTokenToCookie(result);
+        return result;
+    }
 
     [HttpPost("refresh")]
     [AllowAnonymous]
     [EnableRateLimiting(RateLimitingConfiguration.AuthRefresh)]
-    public Task<ActionResult<LoginResponse>> Refresh([FromBody] RefreshRequest request, CancellationToken ct)
-        => _auth.RefreshAsync(request, Ip(), UserAgent(), ct);
+    public async Task<ActionResult<LoginResponse>> Refresh(
+        [FromBody(EmptyBodyBehavior = EmptyBodyBehavior.Allow)] RefreshRequest? request, CancellationToken ct)
+    {
+        // A token in the body is the API contract, whatever else the request carries: rotated in the body,
+        // no cookie read or written. Both paths rotate the same way (atomic claim, strict replay).
+        if (!string.IsNullOrWhiteSpace(request?.RefreshToken) || !RefreshCookie.Requested(Request))
+            return await _auth.RefreshAsync(request ?? new RefreshRequest(), Ip(), UserAgent(), ct);
 
+        if (RefreshCookie.IsCrossSite(Request)) return CrossSite();
+        var cookie = RefreshCookie.Read(Request);
+        if (cookie is null) return new UnauthorizedObjectResult(new { error = "invalid_credentials" });
+
+        var result = await _auth.RefreshAsync(new RefreshRequest { RefreshToken = cookie }, Ip(), UserAgent(), ct);
+        if (IsOk(result))
+        {
+            MoveRefreshTokenToCookie(result);
+        }
+        else if (result.Result is not AuthService.RefreshSupersededResult)
+        {
+            // The cookie's token is dead (unknown, expired, revoked as replay): drop it so the browser stops
+            // presenting it. A superseded answer keeps it: the jar already holds, or is about to hold, the
+            // token the winning request was given.
+            RefreshCookie.Clear(Response, Request);
+        }
+        return result;
+    }
+
+    // Signed in (bearer): the body's token (API clients) and, for the browser session, the cookie's are
+    // revoked, each with every successor a concurrent refresh made from it. Not signed in: only the browser
+    // session may log out, by its cookie alone (same CSRF layers as refresh). That is what lets the console
+    // finish a sign-out whose first attempt failed, after a reload, when it holds no access token.
     [HttpPost("logout")]
-    [Authorize(Policy = "Viewer")]
+    [AllowAnonymous]
     [EnableRateLimiting(RateLimitingConfiguration.AuthGeneric)]
-    public Task<ActionResult> Logout([FromBody] RefreshRequest request, CancellationToken ct)
-        => _auth.LogoutAsync(request, CurrentUserId(), Ip(), UserAgent(), ct);
+    public async Task<ActionResult> Logout(
+        [FromBody(EmptyBodyBehavior = EmptyBodyBehavior.Allow)] RefreshRequest? request, CancellationToken ct)
+    {
+        var signedIn = User.Identity?.IsAuthenticated == true && User.FindFirstValue(ClaimTypes.NameIdentifier) is not null;
+        var browser = RefreshCookie.Requested(Request);
+        if (!signedIn && !browser) return new UnauthorizedResult();
+
+        var tokens = new List<string?>();
+        if (signedIn) tokens.Add(request?.RefreshToken);
+        if (browser)
+        {
+            if (RefreshCookie.IsCrossSite(Request)) return CrossSite();
+            tokens.Add(RefreshCookie.Read(Request));
+            RefreshCookie.Clear(Response, Request);
+        }
+        return await _auth.LogoutAsync(tokens, signedIn ? CurrentUserId() : null, Ip(), UserAgent(), ct);
+    }
+
+    // Moves the refresh token of a successful login/refresh from the JSON body into the cookie.
+    private void MoveRefreshTokenToCookie(ActionResult<LoginResponse> result)
+    {
+        if (result.Result is not OkObjectResult { Value: LoginResponse body } || string.IsNullOrEmpty(body.RefreshToken))
+            return;
+        RefreshCookie.Set(Response, Request, body.RefreshToken,
+            DateTimeOffset.UtcNow.AddDays(Math.Max(1, _jwt.RefreshTokenDays)));
+        body.RefreshToken = null;
+    }
+
+    private static bool IsOk(ActionResult<LoginResponse> result) =>
+        result.Result is OkObjectResult { Value: LoginResponse };
+
+    private static ObjectResult CrossSite() =>
+        new(new { error = RefreshCookie.CrossSiteError }) { StatusCode = StatusCodes.Status403Forbidden };
 
     [HttpPost("change-password")]
     [Authorize(Policy = "Viewer")]

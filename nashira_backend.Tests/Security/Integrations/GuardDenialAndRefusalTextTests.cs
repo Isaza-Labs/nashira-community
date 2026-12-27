@@ -497,7 +497,7 @@ public class GuardDenialAndRefusalTextTests
         await db.SaveChangesAsync();
         using var clients = new RefusingClients();
 
-        var result = await Flow(db, clients).StartAsync(server.McpServerId, "https://app.example.test/callback", default);
+        var result = await Flow(db, clients).StartAsync(server.McpServerId, OAuthInitiator.AdminId, "https://app.example.test/callback", default);
 
         Assert.Null(result.AuthorizationUrl);
         Assert.Equal(EgressRefusedException.FinalMessage, result.Error);
@@ -545,7 +545,7 @@ public class GuardDenialAndRefusalTextTests
         await db.SaveChangesAsync();
         var transport = new RegistrationRefusedTransport();
 
-        var result = await Flow(db, new HandlerClients(transport)).StartAsync(server.McpServerId, "https://app.example.test/callback", default);
+        var result = await Flow(db, new HandlerClients(transport)).StartAsync(server.McpServerId, OAuthInitiator.AdminId, "https://app.example.test/callback", default);
 
         Assert.Equal(EgressRefusedException.FinalMessage, result.Error);
         Assert.Equal(EgressRefusedException.Code, result.ErrorCode);
@@ -561,7 +561,10 @@ public class GuardDenialAndRefusalTextTests
         {
             ClientId = "cid", TokenUrl = "https://as.example.test/token", AuthorizationEndpoint = "https://as.example.test/authorize",
             CodeVerifier = "verifier", StateNonce = "nonce", RedirectUri = "https://app.example.test/callback",
+                PendingInitiatedBy = OAuthInitiator.AdminId,
         });
+        OAuthInitiator.Bind(server, new PlainProtector());
+        OAuthInitiator.AddAdmin(db);
         db.McpServers.Add(server);
         await db.SaveChangesAsync();
         using var clients = new RefusingClients();
@@ -569,7 +572,7 @@ public class GuardDenialAndRefusalTextTests
         var state = dp.CreateProtector("nashira.mcp.oauth-state").ToTimeLimitedDataProtector()
             .Protect(JsonSerializer.Serialize(new { s = server.McpServerId.ToString(), n = "nonce" }), TimeSpan.FromMinutes(5));
 
-        var redirect = await Flow(db, clients, dp).HandleCallbackAsync("code", state, null, "https://app.example.test/callback", default);
+        var redirect = await Flow(db, clients, dp).HandleCallbackAsync(server.McpServerId, "code", state, null, "https://app.example.test/callback", default);
 
         Assert.EndsWith("mcp_error=" + EgressRefusedException.Code, redirect);
         Assert.Equal(1, clients.Attempts);

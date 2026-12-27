@@ -216,8 +216,11 @@ public class ExceptionGraphAgreementTests
             {
                 ClientId = "cid", TokenUrl = "https://as.example.test/token", AuthorizationEndpoint = "https://as.example.test/authorize",
                 CodeVerifier = "verifier", StateNonce = "nonce", RedirectUri = "https://app.example.test/callback",
+                PendingInitiatedBy = OAuthInitiator.AdminId,
             }, protector),
         };
+        OAuthInitiator.Bind(server, protector);
+        OAuthInitiator.AddAdmin(db);
         db.McpServers.Add(server);
         await db.SaveChangesAsync();
         var dp = new EphemeralDataProtectionProvider();
@@ -226,7 +229,7 @@ public class ExceptionGraphAgreementTests
         var flow = new McpOAuthFlowService(db, new FailingExchange(Graph(shape)), protector, dp,
             new ConfigurationBuilder().Build(), NullLogger<McpOAuthFlowService>.Instance);
 
-        var url = await flow.HandleCallbackAsync("code", state, null, "https://app.example.test/callback", CancellationToken.None);
+        var url = await flow.HandleCallbackAsync(server.McpServerId, "code", state, null, "https://app.example.test/callback", CancellationToken.None);
 
         Assert.Contains($"mcp_error={EgressRefusedException.Code}", url);
         Assert.DoesNotContain("exchange_failed", url);

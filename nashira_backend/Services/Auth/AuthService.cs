@@ -141,6 +141,15 @@ public class AuthService : IAuthService
         var rotate = await _refreshTokens.RotateAsync(request.RefreshToken, ip, ct);
         switch (rotate.Status)
         {
+            case RotateStatus.Superseded:
+                // A concurrent request claimed this token between this request's read and its claim (see
+                // RotateStatus.Superseded). Nothing is issued and nothing is revoked.
+                await _authAudit.LogAsync(
+                    AuthEventKind.LoginFailure, null, ip, userAgent,
+                    new { reason = "refresh_superseded" }, ct);
+                _logger.LogInformation("auth.refresh.superseded ip={Ip}", ip);
+                return new RefreshSupersededResult();
+
             case RotateStatus.ReplayDetected:
                 // A token presented twice means the first use was not by its owner, so
                 // the family is revoked. This is the single highest-signal row in the
@@ -180,12 +189,30 @@ public class AuthService : IAuthService
         }
     }
 
-    public async Task<ActionResult> LogoutAsync(
+    // The error a superseded refresh answers with.
+    public const string SupersededError = "refresh_superseded";
+
+    // 401 for a refresh that lost a concurrent claim. A type of its own, so the controller can tell it from a
+    // dead token without reading the body.
+    public sealed class RefreshSupersededResult() : UnauthorizedObjectResult(new { error = SupersededError });
+
+    public Task<ActionResult> LogoutAsync(
         RefreshRequest request, Guid userId,
+        string ip, string userAgent, CancellationToken ct) =>
+        LogoutAsync([request.RefreshToken], userId, ip, userAgent, ct);
+
+    public async Task<ActionResult> LogoutAsync(
+        IReadOnlyCollection<string?> refreshTokens, Guid? userId,
         string ip, string userAgent, CancellationToken ct)
     {
-        if (!string.IsNullOrWhiteSpace(request.RefreshToken))
-            await _refreshTokens.RevokeAsync(request.RefreshToken, ct);
+        Guid? tokenUser = null;
+        foreach (var token in refreshTokens.Where(t => !string.IsNullOrWhiteSpace(t)).Distinct(StringComparer.Ordinal))
+        {
+            // Every token is revoked; the first one that names a user decides whom a cookie-only logout records.
+            var owner = await _refreshTokens.RevokeSessionAsync(token!, ct);
+            tokenUser ??= owner;
+        }
+        userId ??= tokenUser;
 
         await _authAudit.LogAsync(AuthEventKind.Logout, userId, ip, userAgent, null, ct);
         _logger.LogInformation("auth.logout.ok user_id={UserId} ip={Ip}",

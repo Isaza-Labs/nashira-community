@@ -1,4 +1,5 @@
 import { expect, test, type Page, type Route } from '@playwright/test';
+import { mockBrowserSession } from './session';
 
 import { mockManifest } from './deployment';
 import {
@@ -117,10 +118,9 @@ async function mockMcpPage(page: Page, authorizationUrl: string) {
 		role: 'admin',
 		expiresAt: 4102444800000
 	};
-	await page.addInitScript(
-		`try { localStorage.setItem('nashira:auth', ${JSON.stringify(JSON.stringify(session))}); } catch {}`
-	);
 	await page.route('**/api/**', (route) => route.abort());
+	// After the catch-all: Playwright tries the most recently registered route first.
+	await mockBrowserSession(page, session);
 	await mockManifest(page);
 	await page.route('**/api/navigation-permissions/me', (route) => json(route, []));
 	await page.route('**/api/mcp/servers?**', (route) =>

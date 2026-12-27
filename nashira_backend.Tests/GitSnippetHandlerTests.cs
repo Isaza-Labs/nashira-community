@@ -193,6 +193,66 @@ public class GitSnippetHandlerTests
         Assert.Contains("non-fast-forward", result.Error);
     }
 
+    // A Git policy refusal keeps its own code through the workflow step, whether it arrives as an exception or as
+    // an unsuccessful result, so a withheld output (StepOutputPrivacy) still says what was refused.
+    [Theory]
+    [InlineData(GitService.PathRefusedCode)]
+    [InlineData(GitService.SymlinkRefusedCode)]
+    [InlineData(GitService.RemoteRefusedCode)]
+    [InlineData(GitService.CredentialUnavailableCode)]
+    public async Task A_git_refusal_keeps_its_code_through_the_step(string code)
+    {
+        var (handler, git) = New();
+        git.Throw = new ValidationException("refused", code);
+        var thrown = await handler.ExecuteAsync(Request(Config("write_file", ",\"path\":\"a.txt\",\"commit_message\":\"m\"")), default);
+
+        git.Throw = null;
+        git.NextOp = new GitOpResult { Ok = false, Message = "refused", Code = code };
+        var returned = await handler.ExecuteAsync(Request(Config("commit", ",\"commit_message\":\"m\"")), default);
+
+        foreach (var result in new[] { thrown, returned })
+        {
+            Assert.False(result.Success);
+            Assert.Equal(code, result.ErrorCode);
+            Assert.Equal(code, StepOutputPrivacy.Withhold(result).ErrorCode);
+        }
+    }
+
+    [Fact]
+    public async Task A_code_that_is_not_final_still_maps_to_the_generic_step_codes()
+    {
+        var (handler, git) = New();
+        git.Throw = new ValidationException("path is not valid");
+        var thrown = await handler.ExecuteAsync(Request(Config("diff")), default);
+        Assert.Equal("bad_input", thrown.ErrorCode);
+
+        git.Throw = null;
+        git.NextOp = new GitOpResult { Ok = false, Message = "Conflicts", Code = "something_else" };
+        var returned = await handler.ExecuteAsync(Request(Config("pull")), default);
+        Assert.Equal("git_rejected", returned.ErrorCode);
+    }
+
+    // A commit that was made and whose requested push was then refused: the step fails with the refusal's code,
+    // and still records that it changed the repository (the rollback plan reads this) and which commit it made.
+    [Fact]
+    public async Task A_commit_whose_push_was_refused_fails_the_step_and_records_the_change()
+    {
+        var (handler, git) = New();
+        git.NextOp = new GitOpResult
+        {
+            Ok = false, Message = "committed, but the push failed: refused", CommitSha = "def5678abc",
+            Branch = "main", Code = GitService.RemoteRefusedCode,
+        };
+
+        var result = await handler.ExecuteAsync(Request(Config("commit", ",\"commit_message\":\"m\",\"push\":true")), default);
+
+        Assert.False(result.Success);
+        Assert.Equal(GitService.RemoteRefusedCode, result.ErrorCode);
+        Assert.Equal(StepChange.Changed, result.Change);
+        Assert.Equal("def5678abc", result.Output.GetProperty("commit_sha").GetString());
+        Assert.False(result.Retryable);
+    }
+
     // Nothing to commit is not a failure, but it is not a change either.
     [Fact]
     public async Task A_commit_that_produced_no_sha_reports_no_change()

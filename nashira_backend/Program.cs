@@ -519,6 +519,10 @@ try
         "forwarded-headers trusted_proxies={TrustedProxies}",
         ForwardedHeadersConfiguration.Describe(builder.Configuration));
 
+    // Right after the forwarded headers, so Strict-Transport-Security sees the browser-facing scheme from
+    // a trusted proxy. Set when each response starts; see SecurityHeaders.
+    app.UseNashiraSecurityHeaders(builder.Configuration);
+
     app.UseExceptionHandler();
     // Serilog's own request logging - one structured line per HTTP request with
     // method, path, status and elapsed_ms. Health and OpenAPI polling drop to

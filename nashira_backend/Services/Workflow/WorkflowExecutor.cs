@@ -42,6 +42,15 @@ public sealed record NodeOutcome(string Result, string? ErrorCode = null, bool R
     // node executor knows it, and the row that has to record it is written by the
     // run service two layers up.
     public Guid? ChildRunId { get; init; }
+
+    // Set only on a Failed outcome whose step had already changed something when it
+    // failed: a commit that landed and whose requested push was then refused or failed.
+    // The step stays failed. The run still counts and audits the change, and cannot
+    // report `rolled_back` while that change is still in place. On a snippet step only a
+    // change the handler measured sets it, on any attempt and on any device of a fan-out.
+    // On a subflow step it is set when the child run recorded a change. A failure that
+    // changed nothing leaves it false.
+    public bool ChangedBeforeFailure { get; init; }
 }
 
 public sealed record NodeExecution(string NodeId, string Result, string? ErrorCode, bool Retryable, string? Output)
@@ -61,6 +70,10 @@ public sealed record NodeExecution(string NodeId, string Result, string? ErrorCo
     public IdempotencyKind Tier { get; init; } = IdempotencyKind.RequiresCompensation;
 
     public Guid? ChildRunId { get; init; }
+
+    // Carried through from the outcome: a failed step that had already changed
+    // something, which the run row counts as a change.
+    public bool ChangedBeforeFailure { get; init; }
 }
 
 // audit.v1 event emitted per state-changing node (the executed artifact, not the plan).
@@ -156,6 +169,7 @@ public sealed class WorkflowExecutor
                 FinishedAt = outcome.FinishedAt,
                 Tier = outcome.Tier,
                 ChildRunId = outcome.ChildRunId,
+                ChangedBeforeFailure = outcome.Result == NodeResult.Failed && outcome.ChangedBeforeFailure,
             });
 
             if (outcome.Result == NodeResult.Changed)
@@ -170,6 +184,19 @@ public sealed class WorkflowExecutor
             else if (outcome.Result == NodeResult.Failed)
             {
                 failed = true;
+
+                // A step that changed something and then failed (a commit whose push
+                // failed) is audited like any other change. It never joins the rollback
+                // plan: its compensation is written for a step that completed, not one
+                // that stopped part-way. So it counts as a change nothing will undo, and
+                // the run ends `failed`, not `rolled_back`.
+                if (outcome.ChangedBeforeFailure)
+                {
+                    audits.Add(new AuditV1Event(
+                        "audit.v1", Guid.NewGuid(), ctx.WorkflowId, ctx.SchemaHash, nodeId, node.SnippetId,
+                        Idempotency.ToWire(outcome.Tier), ctx.Actor, Guid.Empty, ctx.Now, outcome.Result));
+                    hasNonReversibleChange = true;
+                }
 
                 // execution/SPEC.md §1: with stop_on_failure the walk stops at the
                 // first failed node *whose failure is not consumed by a `failure`

@@ -335,4 +335,47 @@ public class WorkflowRunServiceTests
         var steps = await db.StepRuns.OrderBy(s => s.Sequence).ToListAsync();
         Assert.Equal("BOOM", steps.Single(s => s.NodeId == "b").ErrorCode);
     }
+
+    // A step that changed something and then failed (a commit whose push failed) is counted
+    // as a change on the run row, the run is failed, and it is not reported as rolled back.
+    [Fact]
+    public async Task A_failed_step_that_changed_something_counts_as_a_change_on_the_run()
+    {
+        var tenant = new FakeTenant();
+        await using var db = NewDb();
+        var svc = Service(db, tenant, new FakeNodes(new()
+        {
+            ["a"] = new NodeOutcome(NodeResult.NoChange),
+            ["b"] = new NodeOutcome(NodeResult.Failed, "git_remote_refused") { ChangedBeforeFailure = true },
+        }));
+
+        var run = await svc.RunAsync(Workflow(tenant.CompanyId), null, [], CancellationToken.None);
+
+        Assert.Equal("failed", run.Status);
+        Assert.Equal("failed", run.FinalState);
+        Assert.Equal(1, run.ChangedCount);
+        Assert.Equal(1, run.FailedCount);
+        var b = await db.StepRuns.SingleAsync(s => s.NodeId == "b");
+        Assert.Equal(NodeResult.Failed, b.Result);
+        Assert.Equal("git_remote_refused", b.ErrorCode);
+    }
+
+    [Fact]
+    public async Task A_failed_step_that_changed_nothing_is_not_counted_as_a_change()
+    {
+        var tenant = new FakeTenant();
+        await using var db = NewDb();
+        var svc = Service(db, tenant, new FakeNodes(new()
+        {
+            ["a"] = new NodeOutcome(NodeResult.NoChange),
+            ["b"] = new NodeOutcome(NodeResult.Failed, "git_rejected"),
+        }));
+
+        var run = await svc.RunAsync(Workflow(tenant.CompanyId), null, [], CancellationToken.None);
+
+        Assert.Equal("failed", run.Status);
+        Assert.Equal("rolled_back", run.FinalState);
+        Assert.Equal(0, run.ChangedCount);
+        Assert.Equal(1, run.FailedCount);
+    }
 }

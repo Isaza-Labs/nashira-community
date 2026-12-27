@@ -233,7 +233,10 @@ public class RefusalCodeBoundaryTests
         {
             ClientId = "cid", TokenUrl = "https://as.example.test/token", AuthorizationEndpoint = "https://as.example.test/authorize",
             CodeVerifier = "verifier", StateNonce = "nonce", RedirectUri = "https://app.example.test/callback",
+                PendingInitiatedBy = OAuthInitiator.AdminId,
         });
+        OAuthInitiator.Bind(server, new PlainProtector());
+        OAuthInitiator.AddAdmin(db);
         db.McpServers.Add(server);
         await db.SaveChangesAsync();
         var redirects = new Mapping.RedirectingFactory();
@@ -242,7 +245,7 @@ public class RefusalCodeBoundaryTests
             .Protect(JsonSerializer.Serialize(new { s = server.McpServerId.ToString(), n = "nonce" }), TimeSpan.FromMinutes(5));
         var oauth = new McpOAuthService(redirects, new PermissiveGuard(), NullLogger<McpOAuthService>.Instance);
 
-        var url = await Flow(db, oauth, dp).HandleCallbackAsync("code", state, null, "https://app.example.test/callback", default);
+        var url = await Flow(db, oauth, dp).HandleCallbackAsync(server.McpServerId, "code", state, null, "https://app.example.test/callback", default);
 
         Assert.EndsWith("mcp_error=" + RedirectRefusedException.Code, url);
         Assert.Equal(1, redirects.Requests);
@@ -279,7 +282,7 @@ public class RefusalCodeBoundaryTests
         var leak = new HttpRequestException(LeakyText);
         var oauth = stage == "discovery" ? new FailingOAuth(discovery: leak) : new FailingOAuth(registration: leak);
 
-        var result = await Flow(db, oauth).StartAsync(server.McpServerId, "https://app.example.test/callback", default);
+        var result = await Flow(db, oauth).StartAsync(server.McpServerId, OAuthInitiator.AdminId, "https://app.example.test/callback", default);
 
         Assert.NotNull(result.Error);
         Assert.DoesNotContain("secret-as", result.Error);
@@ -297,7 +300,7 @@ public class RefusalCodeBoundaryTests
         await db.SaveChangesAsync();
         var oauth = new FailingOAuth(registration: new McpOAuthFailedException("dynamic client registration failed (HTTP 400, error=invalid_client_metadata)"));
 
-        var result = await Flow(db, oauth).StartAsync(server.McpServerId, "https://app.example.test/callback", default);
+        var result = await Flow(db, oauth).StartAsync(server.McpServerId, OAuthInitiator.AdminId, "https://app.example.test/callback", default);
 
         Assert.Equal("dynamic client registration failed (HTTP 400, error=invalid_client_metadata)", result.Error);
     }
@@ -311,7 +314,7 @@ public class RefusalCodeBoundaryTests
         await db.SaveChangesAsync();
         var oauth = new FailingOAuth(registration: new McpOAuthFailedException("registration response had no client_id."));
 
-        var result = await Flow(db, oauth).StartAsync(server.McpServerId, "https://app.example.test/callback", default);
+        var result = await Flow(db, oauth).StartAsync(server.McpServerId, OAuthInitiator.AdminId, "https://app.example.test/callback", default);
 
         Assert.Equal("dynamic client registration failed: registration response had no client_id.", result.Error);
     }
@@ -325,7 +328,7 @@ public class RefusalCodeBoundaryTests
         await db.SaveChangesAsync();
         var oauth = new McpOAuthService(new Mapping.RedirectingFactory(), new PermissiveGuard(), NullLogger<McpOAuthService>.Instance);
 
-        var result = await Flow(db, oauth).StartAsync(server.McpServerId, "https://app.example.test/callback", default);
+        var result = await Flow(db, oauth).StartAsync(server.McpServerId, OAuthInitiator.AdminId, "https://app.example.test/callback", default);
 
         Assert.Equal(RedirectRefusedException.Code, result.ErrorCode);
         Assert.DoesNotContain(Mapping.LocationToken, result.Error);

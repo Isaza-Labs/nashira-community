@@ -10,6 +10,7 @@ using nashira_backend.Data.Models;
 using nashira_backend.Services.Mcp;
 using nashira_backend.Services.Net;
 using nashira_backend.Services.Security;
+using nashira_backend.Tests.Security.Integrations;
 
 namespace nashira_backend.Tests;
 
@@ -45,6 +46,8 @@ public class McpOAuthFlowTests
     {
         var db = NewDb();
         var id = AddServer(db, authType, auth);
+        OAuthInitiator.AddAdmin(db);
+        db.SaveChanges();
         var oauth = new StubMcpOAuthService();
         var svc = new McpOAuthFlowService(
             db, oauth, Crypto, new EphemeralDataProtectionProvider(),
@@ -61,7 +64,7 @@ public class McpOAuthFlowTests
     public async Task Start_rejects_non_authorization_code_servers()
     {
         var (svc, _, _, id) = FlowSetup(McpServer.AuthOAuthClientCredentials, new McpAuthConfig());
-        var res = await svc.StartAsync(id, "https://backend/cb");
+        var res = await svc.StartAsync(id, OAuthInitiator.AdminId, "https://backend/cb");
         Assert.NotNull(res.Error);
         Assert.Null(res.AuthorizationUrl);
     }
@@ -72,7 +75,7 @@ public class McpOAuthFlowTests
         var (svc, oauth, db, id) = FlowSetup(
             McpServer.AuthOAuthAuthorizationCode, new McpAuthConfig { ClientId = "cid" });
 
-        var res = await svc.StartAsync(id, "https://backend/cb");
+        var res = await svc.StartAsync(id, OAuthInitiator.AdminId, "https://backend/cb");
 
         Assert.Null(res.Error);
         Assert.NotNull(res.AuthorizationUrl);
@@ -93,11 +96,11 @@ public class McpOAuthFlowTests
     {
         var (svc, oauth, db, id) = FlowSetup(
             McpServer.AuthOAuthAuthorizationCode, new McpAuthConfig { ClientId = "cid" });
-        var start = await svc.StartAsync(id, "https://backend/cb");
+        var start = await svc.StartAsync(id, OAuthInitiator.AdminId, "https://backend/cb");
         var state = Extract(start.AuthorizationUrl!, "state");
         oauth.Tokens = new McpOAuthTokens("ACCESS", "REFRESH", DateTime.UtcNow.AddHours(1));
 
-        var redirect = await svc.HandleCallbackAsync("the-code", state, null, "https://backend/cb");
+        var redirect = await svc.HandleCallbackAsync(id, "the-code", state, null, "https://backend/cb");
 
         Assert.Contains($"mcp_authorized={id}", redirect);
         Assert.Contains("/admin/mcp", redirect);
@@ -113,10 +116,10 @@ public class McpOAuthFlowTests
     [Fact]
     public async Task Callback_rejects_tampered_state()
     {
-        var (svc, oauth, _, _) = FlowSetup(
+        var (svc, oauth, _, id) = FlowSetup(
             McpServer.AuthOAuthAuthorizationCode, new McpAuthConfig { ClientId = "cid" });
 
-        var redirect = await svc.HandleCallbackAsync("code", "not-a-valid-state", null, "https://backend/cb");
+        var redirect = await svc.HandleCallbackAsync(id, "code", "not-a-valid-state", null, "https://backend/cb");
 
         Assert.Contains("mcp_error=invalid_state", redirect);
         Assert.Equal(0, oauth.ExchangeCalls);
@@ -127,10 +130,10 @@ public class McpOAuthFlowTests
     {
         var (svc, oauth, db, id) = FlowSetup(
             McpServer.AuthOAuthAuthorizationCode, new McpAuthConfig { ClientId = "cid" });
-        var start = await svc.StartAsync(id, "https://backend/cb");
+        var start = await svc.StartAsync(id, OAuthInitiator.AdminId, "https://backend/cb");
         var state = Extract(start.AuthorizationUrl!, "state");
 
-        var redirect = await svc.HandleCallbackAsync(null, state, "access_denied", "https://backend/cb");
+        var redirect = await svc.HandleCallbackAsync(id, null, state, "access_denied", "https://backend/cb");
 
         Assert.Contains("mcp_error=access_denied", redirect);
         Assert.Equal(0, oauth.ExchangeCalls);
@@ -144,12 +147,12 @@ public class McpOAuthFlowTests
     {
         var (svc, oauth, db, id) = FlowSetup(
             McpServer.AuthOAuthAuthorizationCode, new McpAuthConfig { ClientId = "cid" });
-        var start = await svc.StartAsync(id, "https://backend/cb");
+        var start = await svc.StartAsync(id, OAuthInitiator.AdminId, "https://backend/cb");
         var state = Extract(start.AuthorizationUrl!, "state");
         oauth.Tokens = new McpOAuthTokens("ACCESS", "REFRESH", DateTime.UtcNow.AddHours(1));
-        await svc.HandleCallbackAsync("the-code", state, null, "https://backend/cb");
+        await svc.HandleCallbackAsync(id, "the-code", state, null, "https://backend/cb");
 
-        var replay = await svc.HandleCallbackAsync("the-code", state, null, "https://backend/cb");
+        var replay = await svc.HandleCallbackAsync(id, "the-code", state, null, "https://backend/cb");
 
         Assert.Contains("mcp_error=invalid_callback", replay);
         Assert.Equal(Integration.StatusHealthy, db.McpServers.Single().Status);

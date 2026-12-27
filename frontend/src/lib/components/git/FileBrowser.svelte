@@ -95,6 +95,13 @@
 				});
 				editing = false;
 				file = await readFile(repoId, file.path, gitRef);
+			} else if (res.commitSha) {
+				// Committed, but the requested push failed: the file is saved, so editing ends.
+				toast.error(res.message || 'Committed, but the push failed', {
+					description: res.commitSha.slice(0, 7)
+				});
+				editing = false;
+				file = await readFile(repoId, file.path, gitRef);
 			} else {
 				toast.error(res.message || 'Save failed');
 			}

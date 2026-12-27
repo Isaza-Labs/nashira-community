@@ -196,6 +196,10 @@ public sealed class SnippetNodeExecutor : INodeExecutor
         var results = new List<DeviceStep>(Targets.Count);
         var failures = 0;
         var anyChanged = false;
+        // Only what a handler measured. A failed fan-out reads this, never anyChanged, which
+        // also holds author declarations: a declaration is not evidence that a device got far
+        // enough to change anything.
+        var anyMeasuredChanged = false;
         var anyUnspecified = false;
         var maxAttempts = 1;
         var logLines = new List<string>();
@@ -233,8 +237,12 @@ public sealed class SnippetNodeExecutor : INodeExecutor
             var result = attempted.Result;
 
             if (!result.Success) failures++;
-            if (ResolveChange(result.Change, snippet, node) is not { } deviceChanged)
-                return Failed(node, "change_undeclared", UndeclaredMessage(snippet, node));
+            if (attempted.MeasuredChange) anyMeasuredChanged = true;
+            if ((attempted.ChangedOnEarlierAttempt ? true : ResolveChange(result.Change, snippet, node))
+                is not { } deviceChanged)
+                // Devices before this one may already have changed something, and that stays.
+                return Failed(node, "change_undeclared", UndeclaredMessage(snippet, node))
+                    with { Tier = tier, ChangedBeforeFailure = anyMeasuredChanged };
             if (deviceChanged) anyChanged = true;
             if (attempted.Attempts > maxAttempts) maxAttempts = attempted.Attempts;
             if (!string.IsNullOrWhiteSpace(result.Logs))
@@ -296,6 +304,10 @@ public sealed class SnippetNodeExecutor : INodeExecutor
                 NodeResult.Failed, "device_failures", false, aggregate.GetRawText())
             {
                 Tier = tier,
+                // Any device slice the handler measured as changed, whether that device
+                // failed after changing something or succeeded: the change stays in place
+                // whatever the other devices did.
+                ChangedBeforeFailure = anyMeasuredChanged,
                 Error = error,
                 Logs = logLines.Count > 0 ? string.Join(Environment.NewLine, logLines) : null,
                 Input = InputSnapshot(inputSnapshot),
@@ -326,8 +338,16 @@ public sealed class SnippetNodeExecutor : INodeExecutor
         int Attempts, int DurationMs, JsonElement Output);
 
     // The result of running a step to completion, with what it took to get there.
+    // ChangedOnEarlierAttempt: an attempt before the last one failed after the handler
+    // measured a change. A retry does not undo it, so the last attempt's answer alone
+    // would lose it.
     private sealed record Attempted(
-        SnippetResult Result, int Attempts, DateTime StartedAt, DateTime FinishedAt);
+        SnippetResult Result, int Attempts, DateTime StartedAt, DateTime FinishedAt,
+        bool ChangedOnEarlierAttempt = false)
+    {
+        // Whether any attempt of this step measured a change.
+        public bool MeasuredChange => ChangedOnEarlierAttempt || Result.Change == StepChange.Changed;
+    }
 
     // Runs the step, re-attempting while the snippet's retry policy allows it.
     // Both gates live in RetryPolicy.ShouldRetry: the failure must be retryable and
@@ -341,6 +361,7 @@ public sealed class SnippetNodeExecutor : INodeExecutor
 
         SnippetResult result;
         var attempt = 0;
+        var changedOnEarlierAttempt = false;
         while (true)
         {
             attempt++;
@@ -351,6 +372,7 @@ public sealed class SnippetNodeExecutor : INodeExecutor
             if (result.Success) break;
 
             if (!policy.ShouldRetry(attempt, result.Retryable, tier)) break;
+            if (result.Change == StepChange.Changed) changedOnEarlierAttempt = true;
 
             _logger.LogInformation(
                 "workflow.node.retry node={Node} attempt={Attempt}/{Max} code={Code}",
@@ -361,7 +383,7 @@ public sealed class SnippetNodeExecutor : INodeExecutor
         // in the middle of the data a downstream node addresses — and only when the
         // count was interesting, so `output.attempts` existed on some steps and not
         // others. It has its own column on the step row now, always present.
-        return new Attempted(result, attempt, startedAt, DateTime.UtcNow);
+        return new Attempted(result, attempt, startedAt, DateTime.UtcNow, changedOnEarlierAttempt);
     }
 
     private async Task<SnippetResult> AttemptAsync(
@@ -465,6 +487,11 @@ public sealed class SnippetNodeExecutor : INodeExecutor
                 NodeResult.Failed, result.ErrorCode ?? "step_failed", result.Retryable, result.Output.GetRawText())
             {
                 Tier = tier,
+                // A failed step that still changed something (a commit that landed, then
+                // its push failed, on this attempt or an earlier one) keeps that change.
+                // Only the handler's measured answer counts here; a declaration is not
+                // evidence that a failed step got far enough to change anything.
+                ChangedBeforeFailure = attempted.MeasuredChange,
                 Error = result.Error,
                 Logs = diagnostics.Logs,
                 Input = diagnostics.Input,
@@ -476,8 +503,11 @@ public sealed class SnippetNodeExecutor : INodeExecutor
 
         // Whether the step changed anything drives both the audit event and the rollback
         // plan. The handler answers, or names the author as the one who can — there is no
-        // third path, and the tier is not consulted.
-        if (ResolveChange(result.Change, snippet, node) is not { } changed)
+        // third path, and the tier is not consulted. A change an earlier, failed attempt
+        // measured already happened, so a later attempt that found nothing left to do does
+        // not make the step unchanged.
+        if ((attempted.ChangedOnEarlierAttempt ? true : ResolveChange(result.Change, snippet, node))
+            is not { } changed)
             return Failed(node, "change_undeclared", UndeclaredMessage(snippet, node));
 
         return new NodeOutcome(
@@ -660,6 +690,11 @@ public sealed class SnippetNodeExecutor : INodeExecutor
             return new NodeOutcome(NodeResult.Failed, code, false, payload.GetRawText())
             {
                 Tier = tier,
+                // A child step that changed something, or failed after changing something,
+                // left that change in place. The parent's rollback plan cannot undo work
+                // done inside another run, so the parent records it as a change that stays.
+                // A nested child that failed this way reaches here through the same flag.
+                ChangedBeforeFailure = outcome.AnyChanged,
                 ChildRunId = outcome.RunId,
                 Error = error,
                 Input = InputSnapshot(input),

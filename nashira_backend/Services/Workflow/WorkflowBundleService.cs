@@ -236,10 +236,14 @@ public sealed class WorkflowBundleService : IWorkflowBundleService
             })
             .ToListAsync(ct);
 
-        var repositories = await _db.GitRepositories.AsNoTracking()
+        var repositoryRows = await _db.GitRepositories.AsNoTracking()
             .Where(r => r.IsActive && (repositoryIds.Contains(r.GitRepositoryId) || repositoryNames.Contains(r.Name)))
-            .Select(r => new BundleRepository { Id = r.GitRepositoryId, Name = r.Name, RemoteUrl = r.Url })
+            .Select(r => new { r.GitRepositoryId, r.Name, r.Url })
             .ToListAsync(ct);
+        // Never export user information a repository URL stored before URLs were canonicalized.
+        var repositories = repositoryRows
+            .Select(r => new BundleRepository { Id = r.GitRepositoryId, Name = r.Name, RemoteUrl = Git.GitUrl.WithoutUserInfo(r.Url) })
+            .ToList();
 
         // §4: the canonical key is the name, and it travels ALONE — the local id is
         // dropped on the way out. Node objects are hashed, and a GUID that means

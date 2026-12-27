@@ -1,4 +1,5 @@
 import { expect, test } from '@playwright/test';
+import { mockBrowserSession } from './session';
 
 import { mockManifest } from './deployment';
 
@@ -20,7 +21,6 @@ function seed(mode: 'light' | 'dark') {
 	const s = JSON.stringify(session);
 	const p = JSON.stringify({ mode });
 	return `try {
-		localStorage.setItem('nashira:auth', ${JSON.stringify(s)});
 		localStorage.setItem('nashira:prefs', ${JSON.stringify(p)});
 	} catch {}`;
 }
@@ -34,6 +34,7 @@ test.beforeEach(({ page }) => mockManifest(page));
 for (const mode of ['light', 'dark'] as const) {
 	test(`admin hub — ${mode}`, async ({ page }) => {
 		await page.addInitScript(seed(mode));
+		await mockBrowserSession(page, session);
 		await page.goto('/admin');
 		await page.getByRole('heading', { name: 'Admin', level: 1 }).waitFor();
 		await page.waitForTimeout(400);
@@ -43,6 +44,7 @@ for (const mode of ['light', 'dark'] as const) {
 
 test('kitchen sink — light', async ({ page }) => {
 	await page.addInitScript(seed('light'));
+	await mockBrowserSession(page, session);
 	await page.goto('/kitchen-sink');
 	await page.getByRole('heading', { name: 'Kitchen sink', level: 1 }).waitFor();
 	await page.waitForTimeout(400);
@@ -51,6 +53,7 @@ test('kitchen sink — light', async ({ page }) => {
 
 test('account — light', async ({ page }) => {
 	await page.addInitScript(seed('light'));
+	await mockBrowserSession(page, session);
 	await page.goto('/account');
 	await page.getByRole('heading', { name: 'Account', level: 1 }).waitFor();
 	await page.waitForTimeout(400);
@@ -59,6 +62,7 @@ test('account — light', async ({ page }) => {
 
 test('chat — light', async ({ page }) => {
 	await page.addInitScript(seed('light'));
+	await mockBrowserSession(page, session);
 	await page.goto('/chat');
 	await page.getByRole('heading', { name: 'How can I help?' }).waitFor();
 	await page.waitForTimeout(400);
@@ -75,6 +79,7 @@ test('login — dark', async ({ page }) => {
 
 test('prompt skills — built-in + tenant rows', async ({ page }) => {
 	await page.addInitScript(seed('light'));
+	await mockBrowserSession(page, session);
 	await page.route('**/api/skills/builtin', (route) =>
 		route.fulfill({
 			contentType: 'application/json',
@@ -139,6 +144,7 @@ test('prompt skills — built-in + tenant rows', async ({ page }) => {
 
 test('credentials — auth methods + oauth2 form', async ({ page }) => {
 	await page.addInitScript(seed('light'));
+	await mockBrowserSession(page, session);
 	await page.route('**/api/credential?**', (route) =>
 		route.fulfill({
 			contentType: 'application/json',
@@ -181,6 +187,7 @@ test('credentials — auth methods + oauth2 form', async ({ page }) => {
 
 test('devices table — dark', async ({ page }) => {
 	await page.addInitScript(seed('dark'));
+	await mockBrowserSession(page, session);
 	await page.route('**/api/device?**', (route) =>
 		route.fulfill({
 			contentType: 'application/json',
@@ -208,6 +215,7 @@ test('permissions — selecting a user renders the matrix without crashing', asy
 	page.on('pageerror', (e) => errors.push(String(e)));
 
 	await page.addInitScript(seed('light'));
+	await mockBrowserSession(page, session);
 	// Mock the three endpoints the page hits (browser-level, so no backend needed).
 	await page.route('**/api/users**', (route) =>
 		route.fulfill({
@@ -260,6 +268,7 @@ test('permissions — selecting a user renders the matrix without crashing', asy
 
 test('overview dashboard', async ({ page }) => {
 	await page.addInitScript(seed('dark'));
+	await mockBrowserSession(page, session);
 	await page.route('**/api/device?**', (route) =>
 		route.fulfill({
 			contentType: 'application/json',
@@ -311,6 +320,7 @@ test('overview dashboard', async ({ page }) => {
 
 test('command palette opens with Cmd+K', async ({ page }) => {
 	await page.addInitScript(seed('dark'));
+	await mockBrowserSession(page, session);
 	await page.goto('/account');
 	await page.getByRole('heading', { name: 'Account', level: 1 }).waitFor();
 	await page.keyboard.press('ControlOrMeta+k');

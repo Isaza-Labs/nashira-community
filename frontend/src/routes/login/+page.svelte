@@ -2,6 +2,7 @@
 	import { goto } from '$app/navigation';
 	import { page } from '$app/state';
 	import { login } from '$lib/api/auth.api';
+	import { authStore } from '$lib/stores/auth.svelte';
 	import { errorMessage } from '$lib/api/client';
 	import { Card, Input, Button, Alert, Logo, ModeToggle } from '$lib/components/ui';
 
@@ -40,6 +41,12 @@
 	<Card>
 		<form class="space-y-4" onsubmit={onSubmit} aria-label="Sign in">
 			{#if error}<Alert tone="error">{error}</Alert>{/if}
+			{#if authStore.signOutPending}
+				<Alert tone="warning">
+					Your last sign-out could not be confirmed with the server. It will be retried; until
+					then this browser stays signed out.
+				</Alert>
+			{/if}
 			<Input id="username" label="Username" bind:value={username} autocomplete="username" required />
 			<Input
 				id="password"

@@ -11,6 +11,7 @@ export type GitRepo = {
 	defaultBranch: string;
 	authCredentialId: string | null;
 	description: string | null;
+	allowPrivateNetwork: boolean;
 	localPath: string | null;
 	lastFetchedAt: string | null;
 	createdAt: string;
@@ -23,6 +24,7 @@ export interface RepoPayload {
 	defaultBranch: string;
 	description: string;
 	authCredentialId: string;
+	allowPrivateNetwork: boolean;
 }
 
 export interface WriteFilePayload {
@@ -86,6 +88,7 @@ interface RepoShape {
 	default_branch: string;
 	auth_credential_id: string | null;
 	description: string | null;
+	allow_private_network?: boolean;
 	local_path: string | null;
 	last_fetched_at: string | null;
 	created_at: string;
@@ -107,6 +110,7 @@ function toRepo(r: RepoShape): GitRepo {
 		defaultBranch: r.default_branch,
 		authCredentialId: r.auth_credential_id,
 		description: r.description,
+		allowPrivateNetwork: r.allow_private_network ?? false,
 		localPath: r.local_path,
 		lastFetchedAt: r.last_fetched_at,
 		createdAt: r.created_at,
@@ -124,7 +128,8 @@ function repoBody(p: RepoPayload) {
 		url: p.url,
 		default_branch: p.defaultBranch || 'main',
 		description: p.description,
-		auth_credential_id: p.authCredentialId || null
+		auth_credential_id: p.authCredentialId || null,
+		allow_private_network: p.allowPrivateNetwork
 	};
 }
 

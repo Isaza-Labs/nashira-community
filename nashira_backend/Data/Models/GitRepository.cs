@@ -14,4 +14,9 @@ public class GitRepository : BaseModel
     public string? LocalPath { get; set; }
     public DateTime? LastFetchedAt { get; set; }
     public string? Description { get; set; }
+
+    // Same semantics as Integration.AllowPrivateNetwork: relaxes RFC 1918 and carrier-grade NAT
+    // destinations for clone, fetch and push. Loopback, link-local and the metadata address stay
+    // refused whatever it says. Admin-only to set (repository registration is Admin-only).
+    public bool AllowPrivateNetwork { get; set; }
 }

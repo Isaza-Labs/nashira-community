@@ -9,6 +9,8 @@ public class CreateGitRepository
     [JsonPropertyName("default_branch")] public string DefaultBranch { get; set; } = "main";
     [JsonPropertyName("auth_credential_id")] public Guid? AuthCredentialId { get; set; }
     [JsonPropertyName("description")] public string? Description { get; set; }
+    // Admin-only (the endpoint is): lets clone/fetch/push reach RFC 1918 and carrier-grade NAT hosts.
+    [JsonPropertyName("allow_private_network")] public bool? AllowPrivateNetwork { get; set; }
 }
 
 public class UpdateGitRepository
@@ -16,8 +18,11 @@ public class UpdateGitRepository
     [JsonPropertyName("name")] public string? Name { get; set; }
     [JsonPropertyName("url")] public string? Url { get; set; }
     [JsonPropertyName("default_branch")] public string? DefaultBranch { get; set; }
-    [JsonPropertyName("auth_credential_id")] public Guid? AuthCredentialId { get; set; }
+    // Tri-state: absent leaves the link alone, null detaches it (the repository becomes public), a GUID
+    // relinks it. A nullable Guid cannot tell absent from null.
+    [JsonPropertyName("auth_credential_id")] public System.Text.Json.JsonElement AuthCredentialId { get; set; }
     [JsonPropertyName("description")] public string? Description { get; set; }
+    [JsonPropertyName("allow_private_network")] public bool? AllowPrivateNetwork { get; set; }
 }
 
 public class GitRepositoryResponse
@@ -28,6 +33,7 @@ public class GitRepositoryResponse
     [JsonPropertyName("default_branch")] public string DefaultBranch { get; set; } = "main";
     [JsonPropertyName("auth_credential_id")] public Guid? AuthCredentialId { get; set; }
     [JsonPropertyName("description")] public string? Description { get; set; }
+    [JsonPropertyName("allow_private_network")] public bool AllowPrivateNetwork { get; set; }
     [JsonPropertyName("local_path")] public string? LocalPath { get; set; }
     [JsonPropertyName("last_fetched_at")] public DateTime? LastFetchedAt { get; set; }
     [JsonPropertyName("created_at")] public DateTime CreatedAt { get; set; }
@@ -83,6 +89,11 @@ public class GitOpResult
     [JsonPropertyName("message")] public string Message { get; set; } = string.Empty;
     [JsonPropertyName("commit_sha")] public string? CommitSha { get; set; }
     [JsonPropertyName("branch")] public string? Branch { get; set; }
+
+    // The refusal's code, when an operation was refused by a Git policy (a path, a link in the working tree).
+    [JsonPropertyName("code")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? Code { get; set; }
 }
 
 public class GitBranchesResponse

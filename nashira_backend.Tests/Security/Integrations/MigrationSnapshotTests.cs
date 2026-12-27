@@ -18,6 +18,7 @@ public class MigrationSnapshotTests
     private const string Phase25 = "20261206230903_Phase25_HybridP1AdminBaseline";
     private const string Phase26 = "20261209090000_Phase26_HybridP1ConnectionUniqueness";
     private const string Phase27 = "20261226120000_Phase27_BuiltinSkillOverrides";
+    private const string Phase28 = "20261226150000_Phase28_GitRepositoryPrivateNetwork";
 
     [Fact]
     public void The_model_has_no_changes_pending_against_the_snapshot()
@@ -27,15 +28,33 @@ public class MigrationSnapshotTests
     }
 
     [Fact]
-    public void Phase27_is_the_latest_migration_and_follows_Phase26_Phase25_Phase24_and_Phase23()
+    public void Phase28_is_the_latest_migration_and_follows_Phase27_Phase26_Phase25_Phase24_and_Phase23()
     {
         using var db = NpgsqlContext();
         var migrations = db.GetService<IMigrationsAssembly>().Migrations.Keys.Order(StringComparer.Ordinal).ToList();
-        Assert.Equal(Phase27, migrations[^1]);
-        Assert.Equal(Phase26, migrations[^2]);
-        Assert.Equal(Phase25, migrations[^3]);
-        Assert.Equal(Phase24, migrations[^4]);
-        Assert.Equal(Phase23, migrations[^5]);
+        Assert.Equal(Phase28, migrations[^1]);
+        Assert.Equal(Phase27, migrations[^2]);
+        Assert.Equal(Phase26, migrations[^3]);
+        Assert.Equal(Phase25, migrations[^4]);
+        Assert.Equal(Phase24, migrations[^5]);
+        Assert.Equal(Phase23, migrations[^6]);
+    }
+
+    // Git repositories get the private-network opt-in: one column, false for existing rows, nothing else
+    // touched, and going down drops only that column.
+    [Fact]
+    public void Phase28_adds_and_drops_only_the_git_repository_private_network_column()
+    {
+        using var db = NpgsqlContext();
+        var migrator = db.GetService<IMigrator>();
+        var up = migrator.GenerateScript(fromMigration: Phase27, toMigration: Phase28);
+        Assert.Contains("ALTER TABLE git_repositories ADD \"AllowPrivateNetwork\" boolean NOT NULL DEFAULT FALSE;", up);
+        Assert.Equal(1, up.Split("ALTER TABLE").Length - 1);
+        Assert.DoesNotContain("CREATE ", up);
+        Assert.DoesNotContain("DROP ", up);
+        var down = migrator.GenerateScript(fromMigration: Phase28, toMigration: Phase27);
+        Assert.Contains("ALTER TABLE git_repositories DROP COLUMN \"AllowPrivateNetwork\";", down);
+        Assert.Equal(1, down.Split("ALTER TABLE").Length - 1);
     }
 
     // Built-in skill edits move into the database: one new table with a unique name, nothing

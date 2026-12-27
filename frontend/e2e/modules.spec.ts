@@ -1,4 +1,5 @@
 import { expect, test, type Page } from '@playwright/test';
+import { mockBrowserSession } from './session';
 
 import { mockManifest } from './deployment';
 
@@ -20,16 +21,10 @@ const session = {
 	expiresAt: 4102444800000
 };
 
-function seed() {
-	return `try {
-		localStorage.setItem('nashira:auth', ${JSON.stringify(JSON.stringify(session))});
-	} catch {}`;
-}
-
 // Everything the shell itself asks for on load, so the only unmocked calls left are
 // the ones a page would make — which is what the watcher below is looking for.
 async function mockShell(page: Page, enabled: string[]) {
-	await page.addInitScript(seed());
+	await mockBrowserSession(page, session);
 
 	await mockManifest(page, enabled);
 	await page.route('**/api/navigation-permissions/me', (route) =>
@@ -43,7 +38,7 @@ async function mockShell(page: Page, enabled: string[]) {
 	);
 }
 
-// Every API call the app makes, minus the three the shell needs to boot.
+// Every API call the app makes, minus the ones the shell needs to boot (the session restore included).
 function watchPageRequests(page: Page): string[] {
 	const seen: string[] = [];
 	page.on('request', (request) => {
@@ -52,7 +47,8 @@ function watchPageRequests(page: Page): string[] {
 		if (
 			url.pathname === '/api/modules' ||
 			url.pathname === '/api/navigation-permissions/me' ||
-			url.pathname === '/api/auth/me'
+			url.pathname === '/api/auth/me' ||
+			url.pathname === '/api/auth/refresh'
 		)
 			return;
 		seen.push(url.pathname);
@@ -151,7 +147,7 @@ test('the command palette offers only what the deployment runs', async ({ page }
 // rather than assuming every capability is present and filling the menu with pages
 // that answer 503.
 test('an unreadable manifest falls back to core and offers a retry', async ({ page }) => {
-	await page.addInitScript(seed());
+	await mockBrowserSession(page, session);
 	await page.route('**/api/modules', (route) => route.fulfill({ status: 500, body: '{}' }));
 	await page.route('**/api/navigation-permissions/me', (route) =>
 		route.fulfill({ contentType: 'application/json', body: '[]' })

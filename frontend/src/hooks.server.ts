@@ -1,4 +1,5 @@
 import type { Handle } from '@sveltejs/kit';
+import { BASELINE_HEADERS, hstsMaxAge } from '../security-headers.js';
 
 // The frontend runs as its own Node service (deploy/Dockerfile.frontend). Behind
 // the Node adapter the Vite dev proxy is gone, but the browser still fetches
@@ -9,6 +10,32 @@ import type { Handle } from '@sveltejs/kit';
 
 const BACKEND_URL = process.env.BACKEND_URL ?? 'http://localhost:5280';
 const PROXY_PREFIXES = ['/api/', '/health/', '/openapi/', '/scalar'];
+
+// Security headers. Pages rendered here get them all; their Content-Security-Policy
+// comes from kit.csp (svelte.config.js), with a per-response nonce. Responses proxied
+// from the backend already carry the backend's own headers (including its stricter
+// API policy), so for those only a header that is missing is filled in: nothing is
+// sent twice and nothing contradicts the backend. Strict-Transport-Security only when
+// the browser-facing URL is https (adapter-node derives it from ORIGIN, or from
+// PROTOCOL_HEADER for a trusted proxy in front).
+// The baseline values and the one HSTS setting are shared with server.js (security-headers.js), which
+// also covers static assets and SvelteKit's own redirects and refusals that never reach this hook.
+const PROXIED_FALLBACK_CSP = "default-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'";
+
+function withSecurityHeaders(response: Response, https: boolean, proxied: boolean): Response {
+	for (const [name, value] of Object.entries(BASELINE_HEADERS)) {
+		if (!response.headers.has(name)) response.headers.set(name, value);
+	}
+	if (proxied && !response.headers.has('content-security-policy')) {
+		response.headers.set('content-security-policy', PROXIED_FALLBACK_CSP);
+	}
+	// One policy for every response this origin serves: with HSTS_MAX_AGE_SECONDS=0 none is sent, and a
+	// backend value (the same setting) is replaced by this one, so the two can never disagree.
+	const maxAge = hstsMaxAge();
+	response.headers.delete('strict-transport-security');
+	if (https && maxAge > 0) response.headers.set('strict-transport-security', `max-age=${maxAge}`);
+	return response;
+}
 
 // Environment ribbon: a fixed strip across the top that tells QA from production at
 // a glance. Off unless LINE_TEST=true (production leaves it false). Read per request
@@ -40,14 +67,15 @@ function ribbonHtml(): { style: string; bar: string } | null {
 
 export const handle: Handle = async ({ event, resolve }) => {
 	const { pathname, search } = event.url;
+	const https = event.url.protocol === 'https:';
 
 	const proxied = PROXY_PREFIXES.some(
 		(p) => pathname === p.replace(/\/$/, '') || pathname.startsWith(p)
 	);
 	if (!proxied) {
 		const ribbon = ribbonHtml();
-		if (!ribbon) return resolve(event);
-		return resolve(event, {
+		if (!ribbon) return withSecurityHeaders(await resolve(event), https, false);
+		const page = await resolve(event, {
 			// Function replacers: a string replacement would expand `$&`, `$'`, `$1`
 			// or `$$` in LINE_TEST_TEXT, which the HTML escape leaves alone.
 			transformPageChunk: ({ html }) =>
@@ -55,6 +83,7 @@ export const handle: Handle = async ({ event, resolve }) => {
 					.replace('</head>', () => `${ribbon.style}</head>`)
 					.replace(/<body([^>]*)>/, (_match, attrs: string) => `<body${attrs}>${ribbon.bar}`)
 		});
+		return withSecurityHeaders(page, https, false);
 	}
 
 	const target = `${BACKEND_URL}${pathname}${search}`;
@@ -94,16 +123,18 @@ export const handle: Handle = async ({ event, resolve }) => {
 	try {
 		const upstream = await fetch(target, init);
 		// Copy the upstream response 1:1 (streams the SSE body; keeps Set-Cookie etc.).
-		return new Response(upstream.body, {
+		const response = new Response(upstream.body, {
 			status: upstream.status,
 			statusText: upstream.statusText,
 			headers: new Headers(upstream.headers)
 		});
+		return withSecurityHeaders(response, https, true);
 	} catch (err) {
 		const message = err instanceof Error ? err.message : String(err);
-		return new Response(JSON.stringify({ error: `backend_unreachable: ${message}` }), {
+		const response = new Response(JSON.stringify({ error: `backend_unreachable: ${message}` }), {
 			status: 502,
 			headers: { 'content-type': 'application/json' }
 		});
+		return withSecurityHeaders(response, https, true);
 	}
 };

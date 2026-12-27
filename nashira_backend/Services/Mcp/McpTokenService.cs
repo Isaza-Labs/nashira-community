@@ -93,27 +93,20 @@ public sealed class McpTokenService : IMcpTokenService
             var row = await McpCallScope.Live(db.McpServers, server.McpServerId, scope).FirstOrDefaultAsync(ct);
             if (row is null) throw new Ai.Enforcement.ConnectionGoneException();
 
+            // The stored config is never copied onto the caller's instance. That instance may be tracked by the
+            // caller's own context (a health check, a sync), and a later SaveChanges there would write this copy
+            // back unconditionally, over whatever a callback or another refresh stored meanwhile. Only the token is
+            // returned; a later call on the same instance re-reads the row here instead.
             auth = McpAuthConfigCodec.Decrypt(row.AuthConfigEncrypted, _protector);
-            if (IsUsable(auth, server.AuthType))
-            {
-                server.AuthConfigEncrypted = row.AuthConfigEncrypted;
-                return auth.AccessToken;
-            }
+            if (IsUsable(auth, server.AuthType)) return auth.AccessToken;
 
             if (string.Equals(server.AuthType, McpServer.AuthOAuthAuthorizationCode,
                     StringComparison.OrdinalIgnoreCase))
                 return await RefreshAuthorizationCodeAsync(server, row, auth, db, ct);
 
+            var startedFrom = row.AuthConfigEncrypted;
             var (token, expiresAt) = await GrantAsync(server, auth, ct);
-            auth.AccessToken = token;
-            auth.ExpiresAt = expiresAt;
-
-            row.AuthConfigEncrypted = McpAuthConfigCodec.Encrypt(auth, _protector);
-            row.UpdatedAt = DateTime.UtcNow;
-            await db.SaveChangesAsync(ct);
-
-            // Keep the caller's instance in step so it does not re-grant immediately.
-            server.AuthConfigEncrypted = row.AuthConfigEncrypted;
+            await StoreTokensAsync(db, server, row, startedFrom, token, null, expiresAt, null, ct, discoveredTokenUrl: auth.TokenUrl);
             return token;
         }
         finally
@@ -135,22 +128,17 @@ public sealed class McpTokenService : IMcpTokenService
             throw new McpAuthUnavailableException();
         }
 
+        var startedFrom = row.AuthConfigEncrypted;
         try
         {
             var meta = await _oauth.ResolveMetadataAsync(server, auth, ct);
             var tokens = await _oauth.RefreshAsync(server, meta, auth, auth.RefreshToken!, ct);
 
-            auth.AccessToken = tokens.AccessToken;
             // Keep the existing refresh token when the AS didn't rotate it.
-            if (!string.IsNullOrEmpty(tokens.RefreshToken)) auth.RefreshToken = tokens.RefreshToken;
-            auth.ExpiresAt = tokens.ExpiresAt;
+            await StoreTokensAsync(db, server, row, startedFrom, tokens.AccessToken,
+                string.IsNullOrEmpty(tokens.RefreshToken) ? null : tokens.RefreshToken, tokens.ExpiresAt,
+                Data.Models.Integration.StatusHealthy, ct);
 
-            row.AuthConfigEncrypted = McpAuthConfigCodec.Encrypt(auth, _protector);
-            row.Status = Data.Models.Integration.StatusHealthy;
-            row.UpdatedAt = DateTime.UtcNow;
-            await db.SaveChangesAsync(ct);
-
-            server.AuthConfigEncrypted = row.AuthConfigEncrypted;
             server.Status = row.Status;
             return tokens.AccessToken;
         }
@@ -197,6 +185,73 @@ public sealed class McpTokenService : IMcpTokenService
             throw new McpAuthUnavailableException();
         }
     }
+
+    /// <summary>
+    /// Stores freshly obtained tokens without writing back a stale copy of the config. The tokens are set on
+    /// the config as it is NOW (not the copy read before the grant) and swapped in only over exactly those
+    /// bytes (McpAuthConfigWriter). If another writer stored different tokens meanwhile (an OAuth callback
+    /// that just completed), those stand and these are not stored; the caller still uses the access token it
+    /// obtained for its own call. A pending authorization in the current config is kept as it is, never
+    /// restored from the old copy.
+    ///
+    /// The write is also bound to the server settings the grant was made with (<paramref name="grantedWith"/>:
+    /// endpoint, linked credential, network settings, auth type), checked in the same statement: tokens or a
+    /// discovered token endpoint from the old configuration are never stored on a reconfigured server. When the
+    /// config changed meanwhile, the tokens are merged into the newer config only while it still describes the
+    /// same grant: same tokens and generation, and the same client, secret, token endpoint and scope. A config
+    /// replaced with another client (an admin edit) stands, and these tokens are dropped.
+    /// </summary>
+    private async Task StoreTokensAsync(AppDbContext db, McpServer grantedWith, McpServer row, byte[]? startedFrom,
+        string accessToken, string? rotatedRefreshToken, DateTime? expiresAt, string? status, CancellationToken ct,
+        string? discoveredTokenUrl = null)
+    {
+        var binding = McpAuthConfigWriter.ServerBinding.Of(grantedWith);
+        var authType = grantedWith.AuthType;
+        var started = McpAuthConfigCodec.Decrypt(startedFrom, _protector);
+        var current = startedFrom;
+        for (var attempt = 0; attempt < 3; attempt++)
+        {
+            var latest = McpAuthConfigCodec.Decrypt(current, _protector);
+            // Another writer stored other tokens, a newer authorization replaced the grant, or the config now
+            // describes another grant: those stand.
+            if (attempt > 0 && !SameGrant(started, latest))
+            {
+                _logger.LogInformation("mcp.oauth.token_store_superseded server={Server}", row.McpServerId);
+                return;
+            }
+            latest.AccessToken = accessToken;
+            if (rotatedRefreshToken is not null) latest.RefreshToken = rotatedRefreshToken;
+            latest.ExpiresAt = expiresAt;
+            // A token endpoint found by discovery is kept, as before, unless one is configured by then.
+            if (string.IsNullOrWhiteSpace(latest.TokenUrl) && !string.IsNullOrWhiteSpace(discoveredTokenUrl))
+                latest.TokenUrl = discoveredTokenUrl;
+            if (await McpAuthConfigWriter.ReplaceAsync(db, row, current, McpAuthConfigCodec.Encrypt(latest, _protector),
+                    new McpAuthConfigWriter.Options { Status = status, RequireBinding = binding, RequireAuthType = authType }, ct))
+                return;
+            var fresh = await db.McpServers.AsNoTracking()
+                .Where(s => s.McpServerId == row.McpServerId && s.IsActive)
+                .Select(s => new { s.AuthConfigEncrypted, s.AuthType, s.Url, s.AuthCredentialId, s.AllowPrivateNetwork, s.TlsSkipVerify })
+                .FirstOrDefaultAsync(ct);
+            if (fresh is null) return;
+            // Reconfigured since the grant: nothing of it is stored.
+            if (fresh.AuthType != authType
+                || new McpAuthConfigWriter.ServerBinding(fresh.Url, fresh.AuthCredentialId, fresh.AllowPrivateNetwork, fresh.TlsSkipVerify) != binding)
+            {
+                _logger.LogInformation("mcp.oauth.token_store_reconfigured server={Server}", row.McpServerId);
+                return;
+            }
+            current = fresh.AuthConfigEncrypted;
+        }
+        _logger.LogWarning("mcp.oauth.token_store_contended server={Server}", row.McpServerId);
+    }
+
+    // Whether two configs describe the same grant: the same stored tokens and authorization generation, and the
+    // same client identity it was obtained with. A pending authorization or its claim may differ.
+    internal static bool SameGrant(McpAuthConfig a, McpAuthConfig b) =>
+        a.AccessToken == b.AccessToken && a.RefreshToken == b.RefreshToken
+        && a.AuthorizationGeneration == b.AuthorizationGeneration
+        && a.ClientId == b.ClientId && a.ClientSecret == b.ClientSecret
+        && a.TokenUrl == b.TokenUrl && a.Scope == b.Scope;
 
     private static async Task MarkNeedsAuthorizationAsync(
         McpServer server, McpServer row, AppDbContext db, CancellationToken ct)

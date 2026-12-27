@@ -141,6 +141,8 @@ public class McpServerController : ControllerBase
     {
         var row = await Find(id, ct);
         var before = Snapshot(row);
+        var loadedConfig = row.AuthConfigEncrypted;
+        var sensitiveBefore = (row.Url, row.AuthType, row.AuthCredentialId, row.AllowPrivateNetwork, row.TlsSkipVerify);
 
         if (dto.Name is not null && dto.Name.Trim().Length > 0)
         {
@@ -173,8 +175,14 @@ public class McpServerController : ControllerBase
         // Absent auth_config keeps the stored credentials: the API never returns them,
         // so the client cannot resubmit what it has, and treating "absent" as "clear"
         // would silently unauthenticate a server on every unrelated edit.
-        if (dto.ClearAuthConfig == true) row.AuthConfigEncrypted = null;
-        else if (dto.AuthConfig is not null) row.AuthConfigEncrypted = EncryptAuth(dto.AuthConfig);
+        var replaceConfig = false;
+        byte[]? newConfig = null;
+        if (dto.ClearAuthConfig == true) replaceConfig = true;
+        else if (dto.AuthConfig is not null)
+        {
+            replaceConfig = true;
+            newConfig = EncryptAuth(dto.AuthConfig);
+        }
 
         // Tri-state: Undefined (absent) leaves the link alone, null detaches, a guid relinks.
         switch (dto.AuthCredentialId.ValueKind)
@@ -203,7 +211,36 @@ public class McpServerController : ControllerBase
         if (dto.Enabled is not null) row.Enabled = dto.Enabled.Value;
         row.UpdatedAt = DateTime.UtcNow;
 
-        await SaveTranslatingNameCollisionAsync(row.Name, ct);
+        // A pending OAuth authorization belongs to the configuration it was started for. A change to where
+        // the server is, how it authenticates, which credential it uses or its network settings ends it: a
+        // new attempt needs a fresh Authorize. (The callback also checks a binding hash of exactly these.)
+        var sensitiveAfter = (row.Url, row.AuthType, row.AuthCredentialId, row.AllowPrivateNetwork, row.TlsSkipVerify);
+        if (!replaceConfig && sensitiveAfter != sensitiveBefore && loadedConfig is not null)
+        {
+            var current = McpAuthConfigCodec.Decrypt(loadedConfig, _protector);
+            if (current.HasPendingAuthorization)
+            {
+                current.ClearPendingAuthorization();
+                replaceConfig = true;
+                newConfig = McpAuthConfigCodec.Encrypt(current, _protector);
+            }
+        }
+
+        // The encrypted config is replaced only over what this request read (McpAuthConfigWriter): a token
+        // refresh or an OAuth callback that wrote it meanwhile is not silently undone. A conflict refuses
+        // the whole update before anything else is saved. On a relational database that conditional swap is
+        // its own statement, so it and the save of every other field run in one transaction: a save that
+        // fails afterwards (a name taken meanwhile, 409) rolls the new credentials back too, instead of
+        // leaving them stored against the previous URL.
+        await using (var tx = _db.Database.IsRelational() ? await _db.Database.BeginTransactionAsync(ct) : null)
+        {
+            if (replaceConfig && !await McpAuthConfigWriter.ReplaceAsync(_db, row, loadedConfig, newConfig, null, ct))
+                throw new ConflictException("the MCP server's authentication changed while this update was made; reload and try again",
+                    "mcp_server_auth_changed");
+
+            await SaveTranslatingNameCollisionAsync(row.Name, ct);
+            if (tx is not null) await tx.CommitAsync(ct);
+        }
 
         // trust_tool_hints is the one to be able to point at afterwards: it decides
         // whether a remote server gets to tell us its tools are read-only, which in
@@ -260,7 +297,9 @@ public class McpServerController : ControllerBase
         // Someone else's owner-only hub server is a missing one, before any flow starts.
         await Find(id, ct);
         var redirectUri = McpOAuthRedirect.CallbackUri(Request, id);
-        var result = await oauth.StartAsync(id, redirectUri, ct);
+        // The pending authorization is bound to this admin: the callback completes it only while they
+        // still exist, are active and are still an admin.
+        var result = await oauth.StartAsync(id, _user.UserId, redirectUri, ct);
         if (result.Error is not null)
             throw new ValidationException(result.Error, result.ErrorCode ?? "validation_error");
         return new McpOAuthStartResponse { AuthorizationUrl = result.AuthorizationUrl! };
@@ -460,6 +499,14 @@ public class McpServerController : ControllerBase
         catch (JsonException)
         {
             throw new ValidationException("auth_config does not match the expected shape");
+        }
+        // The pending-authorization fields, the authorization generation and the claim are written only by the
+        // authorize flow; a client cannot plant a verifier, a nonce, an initiator, a generation or a claim.
+        parsed?.ClearPendingAuthorization();
+        if (parsed is not null)
+        {
+            parsed.AuthorizationGeneration = null;
+            parsed.AuthorizationClaim = null;
         }
         return McpAuthConfigCodec.Encrypt(parsed, _protector);
     }

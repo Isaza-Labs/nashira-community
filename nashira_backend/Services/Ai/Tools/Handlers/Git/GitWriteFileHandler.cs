@@ -35,7 +35,7 @@ public sealed class GitWriteFileHandler : IToolHandler
         {
             var repoId = GitToolSupport.RepoId(args);
             var req = args.Deserialize<GitWriteFileRequest>() ?? new GitWriteFileRequest();
-            return GitToolSupport.Ok(await _git.WriteFileAsync(repoId, req, ct));
+            return GitToolSupport.Op(await _git.WriteFileAsync(repoId, req, ct));
         }
         catch (DomainException ex)
         {

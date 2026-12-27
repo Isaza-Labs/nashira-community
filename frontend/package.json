@@ -14,7 +14,9 @@
     "check:modules": "node --experimental-strip-types scripts/check-modules.mjs",
     "check:nav": "node scripts/check-nav.mjs",
     "check:password": "node scripts/check-password-policy.mjs",
-    "test:e2e": "playwright test"
+    "check:auth": "node --experimental-strip-types scripts/check-auth-storage.mjs && node --import ./scripts/auth-harness/register.mjs scripts/check-auth-flow.mjs",
+    "test:e2e": "playwright test",
+    "check:headers": "node scripts/check-headers.mjs"
   },
   "devDependencies": {
     "@playwright/test": "^1.58.2",

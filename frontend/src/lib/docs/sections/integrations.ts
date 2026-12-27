@@ -163,7 +163,7 @@ export const integrations: DocSection[] = [
 					{ method: 'PUT', path: '/api/mcp/servers/{id}/tools/{toolId}', role: 'Admin', desc: 'Enable or disable one tool.' },
 					{ method: 'POST', path: '/api/mcp/servers/{id}/call', role: 'Operator', desc: 'Invoke a tool directly — useful for testing before wiring it into a workflow. Body `{ tool, arguments }`; returns `{ content, structured, is_error }`.' },
 					{ method: 'POST', path: '/api/mcp/servers/{id}/oauth/start', role: 'Admin', desc: 'Begin `oauth_authorization_code` consent. Returns the `authorization_url` to open in the browser.' },
-					{ method: 'GET', path: '/api/mcp/servers/{id}/oauth/callback', role: 'Public', desc: 'Where the OAuth provider sends the browser back. Anonymous — it is identified by a signed, time-limited `state` — and always ends in a redirect to the console.' }
+					{ method: 'GET', path: '/api/mcp/servers/{id}/oauth/callback', role: 'Public', desc: 'Where the OAuth provider sends the browser back. Anonymous (identified by a signed, time-limited `state` that must name this same server) and always ends in a redirect to the console. The pending authorization is used once, whatever the outcome, and completes only while the admin who started it is still an active admin; otherwise start again.' }
 				]
 			},
 			{

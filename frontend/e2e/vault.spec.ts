@@ -1,4 +1,5 @@
 import { expect, test, type Page, type Route } from '@playwright/test';
+import { mockBrowserSession } from './session';
 
 import { mockManifest } from './deployment';
 
@@ -138,11 +139,10 @@ async function mockVault(page: Page, opts: Options = {}): Promise<Calls> {
 		role: opts.role ?? 'admin',
 		expiresAt: 4102444800000
 	};
-	await page.addInitScript(
-		`try { localStorage.setItem('nashira:auth', ${JSON.stringify(JSON.stringify(session))}); } catch {}`
-	);
 	// Anything not answered below fails the way an unreachable backend would.
 	await page.route('**/api/**', (route) => route.abort());
+	// After the catch-all: Playwright tries the most recently registered route first.
+	await mockBrowserSession(page, session);
 	await mockManifest(page, opts.modules);
 	await page.route('**/api/navigation-permissions/me', (route) => json(route, opts.visibility ?? []));
 	await page.route('**/api/navigation-permissions/roles/*', (route) => {

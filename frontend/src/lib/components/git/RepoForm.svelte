@@ -1,6 +1,6 @@
 <script lang="ts">
 	import { untrack } from 'svelte';
-	import { Input, Alert } from '$lib/components/ui';
+	import { Input, Alert, Checkbox } from '$lib/components/ui';
 	import CredentialPicker from '$lib/components/credential/CredentialPicker.svelte';
 	import type { GitRepo, RepoPayload } from '$lib/api/git.api';
 
@@ -22,6 +22,7 @@
 	let defaultBranch = $state(seed?.defaultBranch ?? 'main');
 	let description = $state(seed?.description ?? '');
 	let authCredentialId = $state(seed?.authCredentialId ?? '');
+	let allowPrivateNetwork = $state(seed?.allowPrivateNetwork ?? false);
 	let error = $state('');
 
 	// Only these can authenticate an HTTPS remote: 'token' carries the PAT, 'password'
@@ -56,7 +57,8 @@
 			url: trimmedUrl,
 			defaultBranch: defaultBranch.trim() || 'main',
 			description,
-			authCredentialId
+			authCredentialId,
+			allowPrivateNetwork
 		});
 	}
 </script>
@@ -78,8 +80,15 @@
 			bind:value={authCredentialId}
 			allowedMethods={GIT_AUTH_METHODS}
 			showMethod
-			hint="A credential holding a personal access token. Leave empty for a public repository."
+			hint="A credential holding a personal access token, scoped to this repository's host. Leave empty for a public repository."
 		/>
 	</div>
 	<Input label="Description" bind:value={description} />
+	<Checkbox bind:checked={allowPrivateNetwork} label="Allow private network" />
+	{#if allowPrivateNetwork}
+		<Alert tone="warning">
+			Clone, fetch and push may reach a private (RFC 1918) address. Loopback, link-local and the
+			cloud metadata address stay blocked regardless.
+		</Alert>
+	{/if}
 </form>
