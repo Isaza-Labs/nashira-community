@@ -168,8 +168,8 @@ public sealed class GitService : IGitService
         _db.GitRepositories.Add(row);
         await _db.SaveChangesAsync(ct);
 
-        _logger.LogInformation("git.repo.created repo_id={RepoId} name={Name} allow_private={AllowPrivate}",
-            row.GitRepositoryId, row.Name, row.AllowPrivateNetwork);
+        _logger.LogInformation("git.repo.created repo_id={RepoId} allow_private={AllowPrivate}",
+            row.GitRepositoryId, row.AllowPrivateNetwork);
         return ToResponse(row);
     }
 

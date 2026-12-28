@@ -175,14 +175,12 @@ public class McpServerController : ControllerBase
         // Absent auth_config keeps the stored credentials: the API never returns them,
         // so the client cannot resubmit what it has, and treating "absent" as "clear"
         // would silently unauthenticate a server on every unrelated edit.
-        var replaceConfig = false;
-        byte[]? newConfig = null;
-        if (dto.ClearAuthConfig == true) replaceConfig = true;
-        else if (dto.AuthConfig is not null)
-        {
-            replaceConfig = true;
-            newConfig = EncryptAuth(dto.AuthConfig);
-        }
+        // clear_auth_config wins over an auth_config sent with it: that auth_config is ignored, never
+        // validated. EncryptAuth returns null for an absent value without validating anything.
+        var clearConfig = dto.ClearAuthConfig == true;
+        var submittedConfig = clearConfig ? null : dto.AuthConfig;
+        var replaceConfig = clearConfig || submittedConfig is not null;
+        var newConfig = EncryptAuth(submittedConfig);
 
         // Tri-state: Undefined (absent) leaves the link alone, null detaches, a guid relinks.
         switch (dto.AuthCredentialId.ValueKind)
