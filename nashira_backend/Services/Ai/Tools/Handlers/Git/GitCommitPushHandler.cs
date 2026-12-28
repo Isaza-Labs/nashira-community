@@ -33,7 +33,7 @@ public sealed class GitCommitPushHandler : IToolHandler
         {
             var repoId = GitToolSupport.RepoId(args);
             var req = args.Deserialize<GitCommitRequest>() ?? new GitCommitRequest();
-            return GitToolSupport.Ok(await _git.CommitAsync(repoId, req, ct));
+            return GitToolSupport.Op(await _git.CommitAsync(repoId, req, ct));
         }
         catch (DomainException ex)
         {

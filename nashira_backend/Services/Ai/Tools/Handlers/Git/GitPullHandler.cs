@@ -25,7 +25,7 @@ public sealed class GitPullHandler : IToolHandler
         try
         {
             var repoId = GitToolSupport.RepoId(args);
-            return GitToolSupport.Ok(await _git.PullAsync(repoId, GitToolSupport.Str(args, "branch"), ct));
+            return GitToolSupport.Op(await _git.PullAsync(repoId, GitToolSupport.Str(args, "branch"), ct));
         }
         catch (DomainException ex)
         {

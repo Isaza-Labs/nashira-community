@@ -33,8 +33,11 @@ public class LoginResponse
     [JsonPropertyName("access_token")]
     public string AccessToken { get; set; } = string.Empty;
 
+    // Omitted for a browser session (the refresh token travels only in the HttpOnly cookie, so page
+    // script never sees it); present for API clients, which keep using the body contract.
     [JsonPropertyName("refresh_token")]
-    public string RefreshToken { get; set; } = string.Empty;
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? RefreshToken { get; set; } = string.Empty;
 
     [JsonPropertyName("user_id")]
     public Guid UserId { get; set; }

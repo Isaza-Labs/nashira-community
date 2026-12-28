@@ -1,4 +1,5 @@
 import { test } from '@playwright/test';
+import { mockBrowserSession } from './session';
 
 import { mockManifest } from './deployment';
 
@@ -17,7 +18,6 @@ const session = {
 
 function seed(mode: 'light' | 'dark') {
 	return `try {
-		localStorage.setItem('nashira:auth', ${JSON.stringify(JSON.stringify(session))});
 		localStorage.setItem('nashira:prefs', ${JSON.stringify(JSON.stringify({ mode }))});
 	} catch {}`;
 }
@@ -67,6 +67,7 @@ test.beforeEach(({ page }) => mockManifest(page));
 for (const mode of ['light', 'dark'] as const) {
 	test(`chat conversation — ${mode}`, async ({ page }) => {
 		await page.addInitScript(seed(mode));
+		await mockBrowserSession(page, session);
 
 		await page.route('**/api/ai/conversations?**', (route) =>
 			route.fulfill({

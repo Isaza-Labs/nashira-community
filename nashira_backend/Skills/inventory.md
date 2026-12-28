@@ -47,9 +47,12 @@ something to work around by clearing the field.
 
 ## Reaching a device
 
-- `device_ping` — TCP reachability on port 22. Accepts a device name (resolved through
-  inventory) or a bare IP, so you can probe something not yet registered. Returns
-  `reachable` + `latency_ms`.
+- `device_ping`: TCP reachability on port 22, for **inventory devices only**. Pass the
+  device name, or the IP address of an active device in inventory. Any other address
+  (not registered, inactive, loopback, link-local or metadata) is refused with one fixed
+  message before anything connects, so register a device first to check it. Inside a
+  workflow run the device must allow the run's environment. Returns `reachable` +
+  `latency_ms`.
 - `device_connect` — runs CLI commands over SSH via netmiko. The device must exist in
   inventory **with a credential assigned**. Prefer `show` / `display`; commands are
   classified read / mutation / destructive and destructive ones are blocked unless an

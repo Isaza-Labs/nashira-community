@@ -170,7 +170,7 @@ public sealed class WorkflowRunService
             Status = result.Status,
             FinalState = result.FinalState,
             NodeCount = result.Steps.Count,
-            ChangedCount = result.Steps.Count(s => s.Result == NodeResult.Changed),
+            ChangedCount = result.Steps.Count(s => s.Result == NodeResult.Changed || s.ChangedBeforeFailure),
             FailedCount = result.Steps.Count(s => s.Result == NodeResult.Failed),
             RollbackPlanJson = JsonSerializer.Serialize(result.RollbackPlan),
             InputJson = input?.GetRawText(),

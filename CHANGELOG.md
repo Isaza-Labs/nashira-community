@@ -4,6 +4,149 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 
+## Unreleased: defense in depth for Git, device_ping, browser sessions, headers and MCP OAuth
+
+Five controls that close gaps between existing protections. Each fails closed. The details and the
+known limits are in `docs/security/defense-in-depth.md`. **Read the upgrade notes before upgrading.**
+
+- **Git repositories go through the egress policy.** Repository URLs are stored and used in one
+  canonical `https://` form: no user name or password, IDN host, normalized IP literals (`git_url_invalid`
+  otherwise). The URL is checked by the URL guard on create and update and again before every clone,
+  fetch, pull and push. Loopback, link-local, IPv6 unique-local and metadata destinations are always
+  refused, also when the guard's development bypass is on. Private destinations (RFC 1918, carrier-grade
+  NAT) need the new per-repository `allow_private_network` (Admin only, default false; migration
+  `Phase28_GitRepositoryPrivateNetwork`); withdrawing it is always allowed, also from the console form
+  (which resends the unchanged URL: the same canonical URL is not treated as a new one). The URL, the
+  opt-in and the linked credential are read from the database again right before each network call, so
+  an operation that was queued behind another one goes out with the current settings.
+- **Git connects only through an egress proxy.** LibGit2Sharp forces libgit2 to follow redirects, so every
+  Git network operation runs through a short-lived loopback CONNECT proxy. The proxy opens a tunnel only to
+  the repository's own host and port, to an address it resolved and judged itself. A redirect to another
+  host is refused before any connection to it, and DNS rebinding between the check and the connection no
+  longer applies to Git.
+- **Git uses only origin.** Pull fetches origin and merges `origin/<branch>`; push always goes to origin by
+  refspec. A branch that tracks another remote, a rewritten origin URL or a `url.*.insteadOf` rule refuses
+  the operation (`git_remote_refused`), the first fetch of a new clone included.
+- **Git credentials respect their scope and never fall back to anonymous.** A linked credential is
+  checked against its allowed hosts before it is decrypted. A credential that is missing, inactive,
+  unreadable, not a token or password credential, or out of scope fails the operation
+  (`git_credential_unavailable` or `credential_out_of_scope`). It no longer falls back to anonymous
+  or default credentials. `auth_credential_id: null` on update now detaches a credential.
+- **Git working-tree writes are race-resistant and refuse links and `.git`.** Files are written with
+  no-follow, root-relative opens, so a link swapped in after the check is refused rather than followed.
+  Staging and working-tree diffs check every entry they would read. Paths naming `.git` (or an alias such
+  as `GIT~1`) or using pathspec syntax are refused. New clones apply `core.symlinks=false`,
+  `core.hooksPath=/dev/null` and `http.followRedirects=false` before their first fetch. A clone is made in
+  a new staging directory and moved into place when complete; a failed clone removes only that staging
+  directory, and a working copy directory that already holds files without Git metadata is never cloned
+  over or deleted (the clone is refused).
+- **Unsuccessful Git tool calls are failures.** A Git write, commit, pull or checkout the agent runs that did
+  not succeed (a refused path or link, conflicts, a missing branch) is reported and audited as a failed tool
+  call instead of a success with `ok: false`. A write or commit whose requested push was refused or failed
+  is a failure too (`ok: false` with the commit's SHA and the push refusal's code). Any other failure
+  once the commit exists, while the push is prepared (a database or listener failure) or sent (an error
+  libgit2 reports, such as a refused proxy tunnel), gives the same result with fixed text and the code
+  `git_error` instead of losing the commit or returning the error's own message, which is only logged;
+  only the caller's own cancellation still propagates. The console then shows the error and keeps the
+  commit. The Git policy refusals (`git_remote_refused`,
+  `git_credential_unavailable`, `git_path_refused`, `git_path_symlink`) are final: no self-correction. A
+  path naming `.git` or using pathspec syntax carries `git_path_refused` on every path (write, commit and
+  working-tree diff), and a path through a link carries `git_path_symlink`. Workflow `git` steps keep
+  these codes (as the step's error code, also when its output is withheld) instead of `bad_input` or
+  `git_rejected`. `git_error` is not one of them, so a step whose push failed that way stores
+  `git_rejected`, is not retried, and carries the same fixed text in its error, output and logs. A commit
+  whose push was refused or failed fails the step and is still recorded as a
+  change: the run counts and audits it, leaves it out of the rollback plan, and ends `failed`, never
+  `rolled_back`, because the commit is still in the repository. This holds on every path a failed step
+  takes: a single step, a step retried after an earlier attempt measured the change, and a `per_device`
+  step where any device measured a change (one that failed after changing something, or one that
+  succeeded while another device failed). A failed `subflow` step carries the change to the parent run
+  when any step of its child run changed something or failed after changing something, at any nesting
+  depth. A retried step whose last attempt found nothing left to do is still recorded as changed when an
+  earlier attempt measured a change. For a snippet step only the handler's measured answer counts, never
+  the author's declaration. A failed step that changed nothing is recorded with no change, as before.
+- **`device_ping` checks inventory devices only.** A literal IP is accepted only when it matches an
+  active inventory device (normalized, checked again on the row that is used). The device's address is
+  judged by the egress address policy. Inside a workflow run the device must allow the run's environment.
+  Every refusal returns fixed text, before any socket is opened.
+- **Browser refresh tokens move to an HttpOnly cookie.** The console keeps the access token in memory
+  only. The refresh token is the `nashira_refresh` cookie (`HttpOnly`, `SameSite=Strict`, `Secure`
+  over HTTPS directly or via a trusted proxy, `Path=/api/auth`). A request opts in with
+  `X-Nashira-Session: cookie`. Login sets the cookie, refresh rotates it, logout revokes and clears it,
+  and for these requests the JSON body no longer carries `refresh_token`. Cookie requests are refused
+  with 403 `cross_site_request_refused` when `Sec-Fetch-Site` is not `same-origin`, and the cookie is
+  never read without the custom header. API and CLI clients that send `refresh_token` in the body are
+  unchanged.
+- **Refresh rotation is atomic, and replay detection stays strict.** A refresh token is claimed with one
+  conditional update; of two concurrent refreshes exactly one gets a successor and the other is answered
+  401 `refresh_superseded` (nothing issued, nothing revoked); a token that a logout or password change
+  revoked meanwhile is answered as a dead session and its cookie is cleared. A token that was already
+  rotated is replay and revokes every session, with no grace by time, address or delivery. The console
+  serializes sign-in, refresh and sign-out across tabs (Web Locks, or a localStorage lease without session
+  data that its holder renews for as long as the operation runs; a tab that cannot get the lease fails the
+  operation as transient instead of running it unlocked), so a slow refresh cannot put the previous
+  account's cookie back after another tab signs in. A sign-in's timeout covers reading its answer, so a
+  stalled response cannot hold that lock. It adopts the session another tab obtained (and ignores an
+  announcement older than the newest one it accepted, or uses one that already arrived), never sends or
+  replays a request or chat message under another account, does not present the cookie again after
+  `refresh_superseded` without the winner's session, and keeps the session on transient failures, including
+  a refresh 401 whose body could not be read in full. A chat turn whose proactive refresh failed transiently
+  is not sent (`session_unavailable`) rather than refreshing a second time after a 401; when the server
+  refuses the session, the turn is not sent, and the session is cleared and the user sent to sign in, as for
+  any other request.
+- **Logout ends the session.** Logout revokes the presented token and every successor a concurrent refresh
+  made from it. The browser session can log out by its cookie alone; until the server confirms, a reload
+  retries the sign-out instead of signing back in. A retry checks again, once it holds the cross-tab lock,
+  that the sign-out is still pending, so it cannot revoke a sign-in another tab completed meanwhile. A
+  sign-in that finishes an older pending sign-out clears only that one, and a sign-out asked for after the
+  sign-in started (while it finishes that older sign-out, or while its request is in flight) wins: the
+  sign-in is cancelled, its new session is ended and not shown, and that sign-out still reaches the server.
+- **Security headers.** Every backend response now carries `X-Content-Type-Options: nosniff`,
+  `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer`,
+  `Permissions-Policy: camera=(), microphone=(), geolocation=()` and a `Content-Security-Policy`
+  (`default-src 'none'` for the API; a scoped policy without `unsafe-eval` for the Development API docs).
+  The console sends the same headers on every response, static assets and SvelteKit's own redirects and
+  refusals included (the container now runs `node server.js`), and a nonce-based CSP from `kit.csp` on
+  pages. One HSTS setting (`HSTS_MAX_AGE_SECONDS`, also `Security__HstsMaxAgeSeconds`; plain decimal digits
+  up to 2147483647, 0 turns it off, anything else (a sign, a decimal point, hex, an exponent, out of range)
+  is the default on both) governs both services; HSTS is sent only over HTTPS.
+- **MCP OAuth callbacks are bound.** The callback route id must match the server id in the signed state.
+  Every writer of the encrypted auth config (callback, authorize start, token refresh, admin edit) replaces
+  it by compare-and-swap. Exactly one of several concurrent callbacks exchanges the code, and any outcome
+  consumes the pending authorization. It completes only while the admin who started it still exists, is
+  active and is still an admin; that is checked again in the final write, together with the server's URL,
+  linked credential and network settings, so a change made during the code exchange stores no tokens. The
+  authorize start and token renewal are bound the same way (server URL, linked credential, network settings
+  and auth type, in the same statement), and renewal merges its tokens into a config changed meanwhile only
+  while it still describes the same grant (tokens, generation, client, secret, token endpoint, scope). A new
+  authorization generation is installed only when a callback stores its tokens, and the claim is recorded
+  separately: an older exchange finishing after a newer claim or a newer completed authorization stores
+  nothing, while a token renewal that overlaps a callback that is then denied or fails still stores its
+  rotated refresh token. A failed callback cannot downgrade a newer authorization.
+  A change to the server's endpoint, auth type, credential or network settings invalidates a pending
+  authorization, and a client cannot plant one (or a generation) through `auth_config`. A health check or
+  sync no longer writes an older auth config back after a token refresh, and an admin update that fails
+  (for example on a name taken meanwhile) no longer leaves its new credentials stored.
+
+Upgrade notes:
+
+- **Sign in once after upgrading.** The console removes the old `nashira:auth` entry (with its tokens)
+  from browser storage and does not reuse it. Each browser signs in once. For the `Secure` cookie
+  flag behind a proxy, the proxy must be listed in `Network:TrustedProxies` (the shipped compose file
+  already trusts the frontend's network).
+- **Git repositories on private addresses** stop cloning, fetching and pushing until an Admin sets
+  `allow_private_network` on them. Repositories with a linked credential need that credential's
+  allowed hosts to include the repository host (for example `github.com`). An unscoped credential is
+  no longer sent. A repository URL that carries a user name or password must be re-entered without it
+  (the token belongs in a credential).
+- **`device_ping` no longer probes arbitrary addresses.** Register a device in inventory to check it.
+- **Pending MCP OAuth authorizations** started before the upgrade are refused at the callback; click
+  Authorize again to start a fresh flow.
+- A Git host that redirects to another host (for example after a repository was renamed or moved)
+  must be updated to the new URL.
+- The frontend image now starts with `node server.js` instead of `node build`; a custom deployment that
+  overrides the command should do the same to keep the headers on every response.
+
 ## Unreleased: hardened containers and built-in skill edits in the database
 
 The shipped deployment now runs every container with no Linux capabilities, no privilege

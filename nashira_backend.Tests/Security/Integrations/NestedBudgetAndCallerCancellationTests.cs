@@ -343,8 +343,11 @@ public class NestedBudgetAndCallerCancellationTests
             {
                 ClientId = "cid", TokenUrl = "https://as.example.test/token", AuthorizationEndpoint = "https://as.example.test/authorize",
                 CodeVerifier = "verifier", StateNonce = "nonce", RedirectUri = "https://app.example.test/callback",
+                PendingInitiatedBy = OAuthInitiator.AdminId,
             }, protector),
         };
+        OAuthInitiator.Bind(server, protector);
+        OAuthInitiator.AddAdmin(db);
         db.McpServers.Add(server);
         await db.SaveChangesAsync();
         var guard = new HangingTargetCheck();
@@ -354,7 +357,7 @@ public class NestedBudgetAndCallerCancellationTests
             .Protect(JsonSerializer.Serialize(new { s = server.McpServerId.ToString(), n = "nonce" }), TimeSpan.FromMinutes(5));
         var flow = new McpOAuthFlowService(db, oauth, protector, dp, new ConfigurationBuilder().Build(), NullLogger<McpOAuthFlowService>.Instance);
 
-        await AssertCancellation(ct => flow.HandleCallbackAsync("code", state, null, "https://app.example.test/callback", ct));
+        await AssertCancellation(ct => flow.HandleCallbackAsync(server.McpServerId, "code", state, null, "https://app.example.test/callback", ct));
 
         Assert.False(db.ChangeTracker.HasChanges()); // needs_authorization was not even set on the tracked row
         Assert.Equal(IntegrationEntity.StatusHealthy, (await db.McpServers.AsNoTracking().SingleAsync()).Status);

@@ -83,8 +83,12 @@ public sealed record SubflowOutcome(
 
     public bool Failed => Status == WorkflowRun.StatusFailed;
 
-    /// <summary>Whether any child step changed something (execution/SPEC.md §5).</summary>
-    public bool AnyChanged => Steps.Any(s => s.Result == NodeResult.Changed);
+    /// <summary>
+    /// Whether any child step changed something (execution/SPEC.md §5), including a child
+    /// step that failed after changing something. A completed child has no failed step, so
+    /// the second half only ever answers for a child that failed.
+    /// </summary>
+    public bool AnyChanged => Steps.Any(s => s.Result == NodeResult.Changed || s.ChangedBeforeFailure);
 
     /// <summary>
     /// The strictest tier among the child's EXECUTED nodes, which becomes the parent

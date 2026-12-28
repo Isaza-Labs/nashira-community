@@ -312,14 +312,20 @@ export const platform: DocSection[] = [
 				kind: 'endpoints',
 				title: 'Session',
 				rows: [
-					{ method: 'POST', path: '/api/auth/login', role: 'Public', desc: 'Exchange credentials for an access + refresh token pair.' },
-					{ method: 'POST', path: '/api/auth/refresh', role: 'Public', desc: 'Rotate the refresh token. Reusing a rotated token revokes the whole chain.' },
-					{ method: 'POST', path: '/api/auth/logout', role: 'Viewer', desc: 'Revoke the refresh token in the body (`refresh_token`).' },
+					{ method: 'POST', path: '/api/auth/login', role: 'Public', desc: 'Exchange credentials for an access + refresh token pair. With `X-Nashira-Session: cookie` (the console) the refresh token is set as an HttpOnly cookie and left out of the body.' },
+					{ method: 'POST', path: '/api/auth/refresh', role: 'Public', desc: 'Rotate the refresh token: from the body (`refresh_token`, API clients) or, with `X-Nashira-Session: cookie`, from the HttpOnly cookie (same-origin requests only). Rotation is atomic: of two concurrent refreshes one wins and the other is answered `refresh_superseded` (nothing revoked). A token a logout or password change revoked meanwhile is answered as a dead session instead. Reusing a rotated token revokes the whole chain.' },
+					{ method: 'POST', path: '/api/auth/logout', role: 'Viewer', desc: 'End the session of the refresh token in the body (`refresh_token`) and, with `X-Nashira-Session: cookie`, of the one in the cookie (which is cleared), including any successor a concurrent refresh made. The browser session may also log out by its cookie alone, without an access token.' },
 					{ method: 'POST', path: '/api/auth/change-password', role: 'Viewer', desc: 'Body `{ current_password, new_password }`. The **Account** page (`/account`) uses it.' },
 					{ method: 'GET', path: '/api/auth/me', role: 'Viewer', desc: 'The current session: `user_id`, `username`, `email`, `role` and `password_changed_at`.' },
 					{ method: 'GET', path: '/api/auth/events', role: 'Admin', desc: 'The sign-in log — sign-ins, failures, lockouts, revocations. Filters `userId`, `event`, `from`, `to`, `includeUnattributed`.' },
 					{ method: 'POST', path: '/api/auth/bootstrap', role: 'Public', desc: '**Development only**: creates an `admin` account with a generated password and returns it with a token pair, so the API can be exercised. Answers 404 in every other environment.' },
 				]
+			},
+			{
+				kind: 'note',
+				tone: 'neutral',
+				title: 'Browser sessions',
+				text: 'The console keeps the access token in memory only and the refresh token in an HttpOnly cookie (`SameSite=Strict`, `Secure` over HTTPS, scoped to `/api/auth`), so page script never sees it and nothing is kept in browser storage. A reload restores the session with one silent refresh. Tabs share the cookie and take turns signing in, refreshing and signing out; a tab adopts the session another tab just obtained, and a request or chat message is never sent or repeated under another account. A sign-out the server did not confirm is retried on the next load instead of signing back in. API clients keep sending `refresh_token` in the body and get the new one in the body.'
 			},
 			{ kind: 'heading', text: 'Lockout and password policy' },
 			{

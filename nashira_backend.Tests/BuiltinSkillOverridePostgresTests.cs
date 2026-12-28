@@ -66,7 +66,8 @@ public sealed class BuiltinSkillOverridePostgresTests(PostgresDatabase pg) : ICl
     {
         await using var db = pg.NewContext();
         var applied = (await db.Database.GetAppliedMigrationsAsync()).ToList();
-        Assert.Equal(Phase27, applied.Last());
+        // Later migrations (Phase28 and on) may follow it.
+        Assert.Contains(Phase27, applied);
         Assert.Contains(Phase26, applied);
         Assert.Empty(await db.Database.GetPendingMigrationsAsync());
         Assert.Equal("CREATE UNIQUE INDEX \"IX_builtin_skill_overrides_Name\" ON public.builtin_skill_overrides USING btree (\"Name\")",
@@ -78,7 +79,7 @@ public sealed class BuiltinSkillOverridePostgresTests(PostgresDatabase pg) : ICl
         Assert.False(await TableExistsAsync());
 
         await migrator.MigrateAsync();
-        Assert.Equal(Phase27, (await db.Database.GetAppliedMigrationsAsync()).Last());
+        Assert.Contains(Phase27, await db.Database.GetAppliedMigrationsAsync());
         Assert.True(await TableExistsAsync());
         Assert.NotNull(await IndexDefAsync("IX_builtin_skill_overrides_Name"));
     }

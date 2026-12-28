@@ -8,6 +8,7 @@
 	import { moduleStore } from '$lib/stores/modules.svelte';
 	import { blockedReasonForPath } from '$lib/nav/registry';
 	import { me } from '$lib/api/auth.api';
+	import { restoreSession } from '$lib/api/client';
 	// Imported for its side effect: the engine's constructor re-applies the
 	// browser's saved theme before first paint settles, same pattern as prefs.
 	import '$lib/stores/theme.svelte';
@@ -70,8 +71,14 @@
 		});
 	});
 
+	// The access token lives in memory only, so every page load restores the session
+	// with one silent refresh against the HttpOnly refresh cookie. Nothing routes
+	// until it has answered.
+	void restoreSession();
+
 	// Client-side route guard (defense in depth; the API enforces auth too).
 	$effect(() => {
+		if (authStore.restoring) return;
 		if (!authStore.isAuthenticated && !isPublic) {
 			const target = page.url.pathname + page.url.search;
 			goto(`/login?redirect=${encodeURIComponent(target)}`);
@@ -81,9 +88,8 @@
 		}
 	});
 
-	// The session hydrates from localStorage, which anyone can edit — so the role
-	// the whole UI gates on (sidebar, palette, RoleGate) is only trusted after
-	// /auth/me confirms it. Once per signed-in user; a failed check just leaves
+	// The role the whole UI gates on (sidebar, palette, RoleGate) is only trusted
+	// after /auth/me confirms it. Once per signed-in user; a failed check just leaves
 	// the local value, since the API refuses forbidden calls regardless.
 	let identityCheckedFor: string | null = null;
 	$effect(() => {
@@ -129,7 +135,11 @@
 	const canViewCurrentPath = $derived(blockedReason === null);
 </script>
 
-{#if isLogin || (page.url.pathname === '/link' && !authStore.isAuthenticated)}
+{#if authStore.restoring}
+	<div class="ui-app grid min-h-app-screen place-items-center text-surface-950-50">
+		<span class="text-sm text-surface-600-400">Loading workspace…</span>
+	</div>
+{:else if isLogin || (page.url.pathname === '/link' && !authStore.isAuthenticated)}
 	<div class="ui-app grid min-h-app-screen place-items-center px-4 text-surface-950-50">
 		{@render children?.()}
 	</div>

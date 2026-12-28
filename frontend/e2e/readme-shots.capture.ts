@@ -1,4 +1,5 @@
 import { expect, test, type Page, type Route } from '@playwright/test';
+import { mockBrowserSession } from './session';
 
 import { mockManifest } from './deployment';
 
@@ -45,7 +46,6 @@ const session = {
 	expiresAt: 4102444800000
 };
 const seed = (mode: 'light' | 'dark') => `try {
-	localStorage.setItem('nashira:auth', ${JSON.stringify(JSON.stringify(session))});
 	localStorage.setItem('nashira:prefs', ${JSON.stringify(JSON.stringify({ mode }))});
 } catch {}`;
 
@@ -390,6 +390,8 @@ for (const mode of ['light', 'dark'] as const) {
 			await page.clock.setFixedTime(NOW);
 			await page.addInitScript(seed(mode));
 			await mockAll(page);
+			// After mockAll's catch-all: Playwright tries the most recently registered route first.
+			await mockBrowserSession(page, session);
 
 			await page.goto(shot.path);
 			await shot.loaded(page);

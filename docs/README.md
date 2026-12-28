@@ -8,6 +8,7 @@
 
 - [Security reporting](../SECURITY.md)
 - [Incident response](security/INCIDENT_RESPONSE.md)
+- [Defense in depth: Git egress, device_ping, browser sessions, headers, MCP OAuth](security/defense-in-depth.md)
 - [Governance](../GOVERNANCE.md)
 - [Release checklist](governance/RELEASE_CHECKLIST.md)
 - [Support](../SUPPORT.md)

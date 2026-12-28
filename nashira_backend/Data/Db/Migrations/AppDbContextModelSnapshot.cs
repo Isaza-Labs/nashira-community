@@ -1074,6 +1074,9 @@ namespace nashira_backend.Data.Db.Migrations
                         .ValueGeneratedOnAdd()
                         .HasColumnType("uuid");
 
+                    b.Property<bool>("AllowPrivateNetwork")
+                        .HasColumnType("boolean");
+
                     b.Property<Guid?>("AuthCredentialId")
                         .HasColumnType("uuid");
 

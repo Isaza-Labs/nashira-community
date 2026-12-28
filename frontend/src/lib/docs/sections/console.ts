@@ -34,7 +34,7 @@ export const consoleScreens: DocSection[] = [
 				kind: 'endpoints',
 				rows: [
 					{ method: 'POST', path: '/api/auth/change-password', role: 'Viewer', desc: 'Body `{ current_password, new_password }`. Answers 204.' },
-					{ method: 'POST', path: '/api/auth/logout', role: 'Viewer', desc: 'Body `{ refresh_token }`. Revokes that token; the console clears its session either way.' },
+					{ method: 'POST', path: '/api/auth/logout', role: 'Viewer', desc: 'Revokes the refresh token (the console sends none in the body: the backend reads its HttpOnly cookie and clears it; API clients send `{ refresh_token }`). The console clears its session either way.' },
 					{ method: 'GET', path: '/api/profiles/users/me/profile', role: 'Viewer', desc: 'Your profile and free text.' },
 					{ method: 'PUT', path: '/api/profiles/users/me/profile', role: 'Viewer', desc: 'Set them. The free text is capped at 500 characters. See **Profiles**.' }
 				]

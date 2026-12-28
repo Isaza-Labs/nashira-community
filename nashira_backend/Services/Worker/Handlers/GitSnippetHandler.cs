@@ -131,7 +131,9 @@ public sealed class GitSnippetHandler : ISnippetHandler
         }
         catch (DomainException ex)
         {
-            return SnippetResult.Fail(ex.Message, "bad_input");
+            // A refusal no other input can fix (a Git policy refusal, an egress refusal) keeps its own code, so the
+            // step's outcome, a withheld output included (StepOutputPrivacy), still says what was refused.
+            return SnippetResult.Fail(ex.Message, FinalOr(ex.Code, "bad_input"));
         }
         catch (Exception ex)
         {
@@ -259,8 +261,23 @@ public sealed class GitSnippetHandler : ISnippetHandler
     // was rejected must not carry on as though it landed.
     private static SnippetResult Op(string operation, GitOpResult result)
     {
+        if (!result.Ok && result.CommitSha is { Length: > 0 } committed)
+        {
+            // Failed after it changed the repository: a commit that was made, then its requested push was refused
+            // or failed. The step fails (the workflow asked for both), and still records the change and the commit.
+            var error = $"git {operation}: {result.Message}";
+            return new SnippetResult
+            {
+                Success = false,
+                Change = StepChange.Changed,
+                Error = error,
+                ErrorCode = FinalOr(result.Code, "git_rejected"),
+                Output = JsonSerializer.SerializeToElement(new { error, commit_sha = committed, branch = result.Branch }),
+                Logs = $"{operation} on {result.Branch ?? "the checked-out branch"}: {result.Message} ({committed[..Math.Min(7, committed.Length)]})",
+            };
+        }
         if (!result.Ok)
-            return SnippetResult.Fail($"git {operation}: {result.Message}", "git_rejected");
+            return SnippetResult.Fail($"git {operation}: {result.Message}", FinalOr(result.Code, "git_rejected"));
 
         return new SnippetResult
         {
@@ -281,6 +298,10 @@ public sealed class GitSnippetHandler : ISnippetHandler
                    + (result.CommitSha is { Length: > 0 } sha ? $" ({sha[..Math.Min(7, sha.Length)]})" : ""),
         };
     }
+
+    // The failure's own code when it is final (Ai.Tools.ToolFailure, the one list), otherwise the fallback.
+    private static string FinalOr(string? code, string fallback) =>
+        Ai.Tools.ToolFailure.IsFinalCode(code) ? code! : fallback;
 
     private static string? Str(JsonElement o, string key) =>
         o.TryGetProperty(key, out var v) && v.ValueKind == JsonValueKind.String ? v.GetString() : null;

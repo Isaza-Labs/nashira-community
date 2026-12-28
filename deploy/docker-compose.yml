@@ -146,6 +146,8 @@ services:
       # another one in front (cloudflared, nginx, an ALB) — it counts hops
       # from the backend outwards.
       Network__TrustedProxies: ${TRUSTED_PROXIES:-172.27.0.0/16}
+      # One HSTS policy for the deployment: the frontend reads the same variable. 0 turns it off.
+      Security__HstsMaxAgeSeconds: ${HSTS_MAX_AGE_SECONDS:-31536000}
       Network__ForwardLimit: ${FORWARD_LIMIT:-1}
       # pretty = colored text for `docker logs`; json = CLEF for aggregators.
       # Unset => auto (pretty on Development, json otherwise).
@@ -231,6 +233,8 @@ services:
       ORIGIN: ${FRONTEND_ORIGIN:-http://localhost:3006}
       # Internal backend URL the hooks.server proxy forwards /api, /health, … to.
       BACKEND_URL: http://backend:8080
+      # Same HSTS policy as the backend (Security__HstsMaxAgeSeconds). 0 turns it off.
+      HSTS_MAX_AGE_SECONDS: ${HSTS_MAX_AGE_SECONDS:-31536000}
     ports:
       # Host:container. Host defaults to 3006 (container always listens on 3000).
       - "${FRONTEND_PORT:-3006}:3000"

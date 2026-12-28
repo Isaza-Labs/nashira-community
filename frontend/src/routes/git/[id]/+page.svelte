@@ -126,6 +126,15 @@
 				commitMsg = '';
 				commitPush = false;
 				await loadDiff();
+			} else if (res.commitSha) {
+				// Committed, but the requested push failed: the commit stands, so the dialog closes.
+				toast.error(res.message || 'Committed, but the push failed', {
+					description: res.commitSha.slice(0, 7)
+				});
+				commitOpen = false;
+				commitMsg = '';
+				commitPush = false;
+				await loadDiff();
 			} else {
 				toast.error(res.message || 'Commit failed');
 			}

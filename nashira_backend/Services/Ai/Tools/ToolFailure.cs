@@ -44,6 +44,14 @@ public static class ToolFailure
         // The stored edits of the built-in skills could not be read (load_skill): a database failure, which no
         // other arguments fix, answered with a fixed message.
         Skills.SkillPromptLoader.UnavailableCode,
+        // Git policy refusals. A repository whose remote configuration does not match its registered URL, or whose
+        // linked credential is unusable, is fixed only by an administrator. A path refused for naming .git or
+        // using pathspec syntax, or for passing through a link in the working tree, is not retried with other
+        // arguments: a corrected call would write or stage a different file than the one asked for.
+        nashira_backend.Services.Git.GitService.RemoteRefusedCode,
+        nashira_backend.Services.Git.GitService.CredentialUnavailableCode,
+        nashira_backend.Services.Git.GitService.SymlinkRefusedCode,
+        nashira_backend.Services.Git.GitService.PathRefusedCode,
     };
 
     public static bool IsFinalCode(string? code) => code is not null && FinalCodes.Contains(code);

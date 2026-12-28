@@ -41,6 +41,44 @@ public sealed class McpAuthConfig
     [JsonPropertyName("code_verifier")] public string? CodeVerifier { get; set; }
     [JsonPropertyName("state_nonce")] public string? StateNonce { get; set; }
 
+    // The admin who started the pending authorization (oauth/start), stored server-side with the
+    // verifier and nonce. The callback completes it only while that user still exists, is active and is
+    // still an admin. Cleared together with the verifier and nonce. A pending authorization without it
+    // (started before this field existed) is refused and must be started again.
+    [JsonPropertyName("pending_initiated_by")] public Guid? PendingInitiatedBy { get; set; }
+
+    // Hash of the configuration the pending authorization was started for (McpOAuthFlowService.PendingBinding).
+    // A callback for a server whose endpoint, auth type, client or network settings changed since is refused.
+    [JsonPropertyName("pending_binding")] public string? PendingBinding { get; set; }
+
+    // Which authorization the stored grant belongs to: a fresh value installed only when a callback stores its
+    // tokens, and kept by token refreshes of that grant. Claiming a pending authorization does not change it, so
+    // a refresh of the installed grant that runs while a callback is in flight still stores its rotated refresh
+    // token, even when that callback is then denied or fails. A callback stores its tokens only while the
+    // generation is still the one it saw at its claim: an older exchange overtaken by a newer completed
+    // authorization stores nothing. Written only by the authorize flow, never accepted from a client-supplied
+    // auth_config; not part of the pending authorization, so the claim does not clear it.
+    [JsonPropertyName("authorization_generation")] public string? AuthorizationGeneration { get; set; }
+
+    // The callback that claimed the most recent pending authorization (a fresh value per claim), until it stores
+    // its tokens. A callback merges its tokens into a config changed meanwhile only while its own claim is still
+    // the one recorded, so a newer start and claim wins over an older exchange. Token refreshes keep it as it is
+    // and do not compare it. Written only by the authorize flow, never accepted from a client.
+    [JsonPropertyName("authorization_claim")] public string? AuthorizationClaim { get; set; }
+
+    // The fields only the authorize flow may write. Never accepted from a client-supplied auth_config.
+    public void ClearPendingAuthorization()
+    {
+        CodeVerifier = null;
+        StateNonce = null;
+        PendingInitiatedBy = null;
+        PendingBinding = null;
+    }
+
+    public bool HasPendingAuthorization =>
+        !string.IsNullOrEmpty(CodeVerifier) || !string.IsNullOrEmpty(StateNonce) || PendingInitiatedBy is not null
+        || !string.IsNullOrEmpty(PendingBinding);
+
     public bool HasSecret =>
         !string.IsNullOrEmpty(ApiKey) || !string.IsNullOrEmpty(Token)
         || !string.IsNullOrEmpty(Password) || !string.IsNullOrEmpty(ClientSecret)

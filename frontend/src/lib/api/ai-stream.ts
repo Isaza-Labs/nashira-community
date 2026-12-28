@@ -13,7 +13,7 @@
 //   { type: 'error',        message: string, code: string | null }
 
 import { authStore } from '$lib/stores/auth.svelte';
-import { tryRefresh } from '$lib/api/client';
+import { endRefusedSession, refreshSession } from '$lib/api/client';
 
 export type ChatStreamEvent =
 	| { type: 'conversation'; conversation_id: string; is_new: boolean }
@@ -51,6 +51,21 @@ export type ChatStreamEvent =
 	// "Configure an AI provider" hint when code === 'no_provider') while still
 	// defaulting to the raw message for anything unrecognized.
 	| { type: 'error'; message: string; code?: string | null };
+
+// The signed-in account changed (sign-out, or sign-in as someone else in another tab) while
+// the turn was about to be sent: nothing was sent.
+export const ACCOUNT_CHANGED_CODE = 'account_changed';
+export const ACCOUNT_CHANGED_MESSAGE = 'The signed-in account changed before this message was sent. Nothing was sent.';
+
+// The session could not be renewed before the turn was sent (the server was unreachable, or a
+// refresh racing another tab's could not be settled in time): nothing was sent, and the
+// session is kept. Sending the expired token would only trigger a second refresh.
+export const SESSION_UNAVAILABLE_CODE = 'session_unavailable';
+export const SESSION_UNAVAILABLE_MESSAGE = 'Your session could not be renewed just now. Nothing was sent; try again in a moment.';
+// The server refused the session during the renewal before the turn: nothing was sent, the
+// session is cleared and the user is sent to sign in (as the API client does).
+export const SESSION_EXPIRED_CODE = 'session_expired';
+export const SESSION_EXPIRED_MESSAGE = 'Your session has expired. Please sign in again.';
 
 export interface ChatStreamAttachment {
 	filename: string;
@@ -97,10 +112,44 @@ export async function* streamChat(
 		});
 	};
 
-	if (authStore.isExpiringSoon) await tryRefresh();
+	// Who asked for this turn: recorded before anything is awaited. The proactive refresh below
+	// can end with another account's session in the store (another tab signed in, and its
+	// session or cookie was adopted), and the turn must never go out under that account.
+	const sentUser = authStore.session?.userId ?? null;
+	const sentGeneration = authStore.generation;
+	// The proactive refresh's outcome is kept: the turn is sent (and may refresh again on a
+	// 401) only after an 'ok', never after a transient or dead outcome.
+	if (authStore.isExpiringSoon) {
+		const outcome = await refreshSession();
+		if (authStore.generation !== sentGeneration || (authStore.session?.userId ?? null) !== sentUser) {
+			yield { type: 'error', message: ACCOUNT_CHANGED_MESSAGE, code: ACCOUNT_CHANGED_CODE };
+			return;
+		}
+		if (outcome === 'transient') {
+			yield { type: 'error', message: SESSION_UNAVAILABLE_MESSAGE, code: SESSION_UNAVAILABLE_CODE };
+			return;
+		}
+		if (outcome === 'dead') {
+			// Still the account and generation that asked (checked just above, nothing awaited
+			// since), so the refusal is about this session: end it, as the API client does.
+			endRefusedSession(sentGeneration);
+			yield { type: 'error', message: SESSION_EXPIRED_MESSAGE, code: SESSION_EXPIRED_CODE };
+			return;
+		}
+	}
+	// Replayed after a refresh only for the same user in the same generation (see client.ts).
+	const sent = authStore.accessToken;
 	let resp = await open();
-	if (resp.status === 401 && (await tryRefresh())) {
-		resp = await open();
+	if (resp.status === 401 && sentUser !== null && sentGeneration === authStore.generation) {
+		const outcome = await refreshSession(sent);
+		const sameIdentity = authStore.generation === sentGeneration && authStore.session?.userId === sentUser;
+		if (outcome === 'ok' && sameIdentity) {
+			resp = await open();
+		} else if (outcome === 'dead' && sameIdentity) {
+			endRefusedSession(sentGeneration);
+			yield { type: 'error', message: SESSION_EXPIRED_MESSAGE, code: SESSION_EXPIRED_CODE };
+			return;
+		}
 	}
 
 	if (!resp.ok || !resp.body) {

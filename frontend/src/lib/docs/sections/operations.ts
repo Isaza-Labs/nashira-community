@@ -336,10 +336,17 @@ export const operations: DocSection[] = [
 					{ name: 'url', type: 'string', required: true, desc: 'Clone URL. https only — the SSH transport is not implemented, and an ssh:// URL is rejected on save.' },
 					{ name: 'description', type: 'string | null', desc: 'What the repository holds.' },
 					{ name: 'default_branch', type: 'string', default: 'main', desc: 'Branch checked out after clone.' },
-					{ name: 'auth_credential_id', type: 'uuid | null', desc: 'Stored credential holding the personal access token. Leave empty for a public repository.' },
+					{ name: 'auth_credential_id', type: 'uuid | null', desc: 'Stored credential holding the personal access token (`token`, or a legacy `password` credential). It is sent only to a host its allowed hosts cover (for example `github.com`); a credential that is missing, inactive, unreadable or out of scope fails the operation and is never replaced by anonymous access. Leave empty for a public repository, which runs anonymously. On update, `null` detaches it and an absent field leaves it alone.' },
+					{ name: 'allow_private_network', type: 'boolean', default: 'false', desc: 'Admin only. Lets clone, fetch and push reach a host on a private (RFC 1918, carrier-grade NAT) address. Loopback, link-local, IPv6 unique-local and cloud metadata addresses are refused whatever it says. Turning it off is always allowed, also when the unchanged URL is sent with it.' },
 					{ name: 'local_path', type: 'string | null', desc: 'Read-only. Where the working copy lives on the server.' },
 					{ name: 'last_fetched_at', type: 'timestamp | null', desc: 'Read-only.' }
 				]
+			},
+			{
+				kind: 'note',
+				tone: 'warning',
+				title: 'Egress, redirects and the working tree',
+				text: 'The repository URL is stored in one https form (no user name or password) and checked by the egress policy on save and again before every clone, fetch, pull and push. Git connects only through a short-lived egress proxy that opens a tunnel to the repository host alone, to an address it checked itself: a redirect to another host is refused, and a DNS answer that changes after the check cannot move the connection. Only the `origin` remote is used. A path you write, commit or diff may not pass through a symbolic link, name `.git` or use wildcards; writes refuse a link even if it appears after the check, and links in a checked-out branch arrive as plain files.'
 			},
 			{
 				kind: 'endpoints',

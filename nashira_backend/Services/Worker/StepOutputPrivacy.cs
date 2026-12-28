@@ -63,6 +63,13 @@ public static class StepOutputPrivacy
         // The stored edits of the built-in skills could not be read: decided by the host before the
         // skill is served, with a fixed message that names nothing of the database.
         Ai.Skills.SkillPromptLoader.UnavailableCode,
+        // The Git policy refusals (GitService), decided by the host before anything connects, is written or is
+        // staged: a remote configuration that does not match the registered URL, an unusable linked credential, a
+        // path naming .git or using pathspec syntax, and a path through a link in the working tree. Fixed messages.
+        nashira_backend.Services.Git.GitService.RemoteRefusedCode,
+        nashira_backend.Services.Git.GitService.CredentialUnavailableCode,
+        nashira_backend.Services.Git.GitService.PathRefusedCode,
+        nashira_backend.Services.Git.GitService.SymlinkRefusedCode,
     };
 
     // Never expose the payload's shape, property names, scalar values, logs or

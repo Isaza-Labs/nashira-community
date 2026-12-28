@@ -126,7 +126,7 @@ public class AuthorizationEndpointTests
         var (flow, db, id, log) = Setup(auth, oauth);
         await using var _ = db;
 
-        var result = await flow.StartAsync(id, "https://backend.example/cb");
+        var result = await flow.StartAsync(id, OAuthInitiator.AdminId, "https://backend.example/cb");
 
         await AssertRefusedAsync(result, db, log.Text, auth);
     }
@@ -142,7 +142,7 @@ public class AuthorizationEndpointTests
         var (flow, db, id, log) = Setup(auth, oauth);
         await using var _ = db;
 
-        var result = await flow.StartAsync(id, "https://backend.example/cb");
+        var result = await flow.StartAsync(id, OAuthInitiator.AdminId, "https://backend.example/cb");
 
         await AssertRefusedAsync(result, db, log.Text, auth);
     }
@@ -158,7 +158,7 @@ public class AuthorizationEndpointTests
         var (flow, db, id, log) = Setup(auth, oauth);
         await using var _ = db;
 
-        var result = await flow.StartAsync(id, "https://backend.example/cb");
+        var result = await flow.StartAsync(id, OAuthInitiator.AdminId, "https://backend.example/cb");
 
         await AssertRefusedAsync(result, db, log.Text, auth);
     }
@@ -175,7 +175,7 @@ public class AuthorizationEndpointTests
         var (flow, db, id, log) = Setup(auth, oauth);
         await using var _ = db;
 
-        var result = await flow.StartAsync(id, "https://backend.example/cb");
+        var result = await flow.StartAsync(id, OAuthInitiator.AdminId, "https://backend.example/cb");
 
         await AssertRefusedAsync(result, db, log.Text, auth);
         Assert.Equal(0, oauth.RegisterCalls);
@@ -193,7 +193,7 @@ public class AuthorizationEndpointTests
         var (flow, db, id, _) = Setup(auth, oauth);
         await using var __ = db;
 
-        var result = await flow.StartAsync(id, "https://backend.example/cb");
+        var result = await flow.StartAsync(id, OAuthInitiator.AdminId, "https://backend.example/cb");
 
         Assert.Null(result.Error);
         Assert.StartsWith(expectedPrefix, result.AuthorizationUrl);

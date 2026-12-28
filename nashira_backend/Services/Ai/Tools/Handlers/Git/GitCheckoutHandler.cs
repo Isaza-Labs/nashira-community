@@ -32,7 +32,7 @@ public sealed class GitCheckoutHandler : IToolHandler
             var branch = GitToolSupport.Str(args, "branch")?.Trim();
             if (string.IsNullOrWhiteSpace(branch)) return GitToolSupport.Err("branch is required");
 
-            return GitToolSupport.Ok(await _git.CheckoutAsync(GitToolSupport.RepoId(args), branch, ct));
+            return GitToolSupport.Op(await _git.CheckoutAsync(GitToolSupport.RepoId(args), branch, ct));
         }
         catch (DomainException ex)
         {
