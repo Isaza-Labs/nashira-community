@@ -53,7 +53,9 @@ public class HiddenTargetSharedIdTests
     // What each case observed, for reading a failure; nothing is written anywhere.
     private static void Note(string line) => _ = line;
 
-    private static string Normalized(string sse) => Timings.Replace(Guids.Replace(sse, "<id>"), "\"$1\":<t>");
+    // Each fence has its own random marker, on either side of a comparison: the marker is the one part that differs.
+    private static readonly Regex FenceNonces = new("untrusted:[0-9a-f]{32}");
+    private static string Normalized(string sse) => FenceNonces.Replace(Timings.Replace(Guids.Replace(sse, "<id>"), "\"$1\":<t>"), "untrusted:<nonce>");
 
     private static string Yaml(string api, params string[] operationIds)
     {

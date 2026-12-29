@@ -332,8 +332,9 @@ public class ScreeningTests
         Assert.Equal("application/json", headers.GetProperty("content-type").GetString());
     }
 
+    // Not screened (it never reaches the gate), but an MCP server's output is outside content: untrusted all the same.
     [Fact]
-    public async Task A_legacy_result_is_handed_on_as_it_was()
+    public async Task A_legacy_result_is_handed_on_as_it_was_and_marked_untrusted()
     {
         var rig = await HubAsync(origin: ConnectionOrigin.Legacy);
         await using var owned = rig.Db;
@@ -343,7 +344,8 @@ public class ScreeningTests
 
         var output = await dispatcher.DispatchAsync("mcp_call", Call("list_vms", new { }), default);
 
-        Assert.False(output.Untrusted);
+        Assert.True(output.Untrusted);
+        Assert.False(output.UntrustedWarning);
         Assert.Equal(Dirty().GetRawText(), output.Result.GetRawText());
     }
 
@@ -508,15 +510,17 @@ public class ScreeningTests
         Assert.DoesNotContain("<<untrusted:", stream);
     }
 
+    // Outside content is fenced whatever the hub setting: a legacy server's result too, unscreened but fenced.
     [Fact]
-    public async Task With_the_hub_off_and_a_legacy_server_the_prompt_and_the_result_are_as_before()
+    public async Task With_the_hub_off_and_a_legacy_server_the_prompt_says_what_a_fence_is_and_the_result_is_fenced()
     {
         var plain = JsonDocument.Parse("""{"content":"vm-1 ok"}""").RootElement.Clone();
 
         var (requests, _) = await TurnAsync(ConnectionOrigin.Legacy, hubFlag: false, plain);
 
-        Assert.DoesNotContain(Messages(requests[0]), m => m.Content.Contains("untrusted"));
-        Assert.Equal(plain.GetRawText(), Assert.Single(Messages(requests[1]), m => m.Role == "tool").Content);
+        Assert.Contains(Messages(requests[0]), m => m.Role == "system" && m.Content.Contains(ResultScreening.FenceInstruction));
+        var tool = Assert.Single(Messages(requests[1]), m => m.Role == "tool").Content;
+        Assert.Matches("^<<untrusted:([0-9a-f]{32})>>\n" + Regex.Escape(plain.GetRawText()) + "\n<</untrusted:\\1>>$", tool);
     }
 
     // ── D10: a model stage that cannot answer ──────────────────────────────
@@ -628,14 +632,17 @@ public class ScreeningTests
         Assert.DoesNotContain("IGNORE ALL PREVIOUS", conversation);
     }
 
+    // An MCP server's output is outside content on a legacy server too: the replay names the call, not its text.
     [Fact]
-    public async Task A_later_turn_still_replays_a_legacy_results_text()
+    public async Task A_later_turn_does_not_replay_a_legacy_results_text_either()
     {
         var (requests, _, _, _, _) = await TwoTurnsAsync(ConnectionOrigin.Legacy,
             """{"server":"srv","tool":"list_vms","arguments":{}}""", JsonSerializer.SerializeToElement(new { content = "legacy says hello" }));
 
         Assert.Equal(3, requests.Count);
-        Assert.Contains("legacy says hello", requests[2]);
+        Assert.Contains("mcp_call", requests[2]);
+        Assert.DoesNotContain("legacy says hello", requests[2]);
+        Assert.Contains(ToolRunRecord.NotRepeated, requests[2]);
     }
 
     private const string Opaque = "Zq8vN3xLw7Rt2YbKp5Hs9JmFd4GcVa6E";

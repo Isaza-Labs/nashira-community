@@ -5,8 +5,9 @@ namespace nashira_backend.Services.Ai.Conversation;
 
 // One tool call as the conversation history keeps it: enough to say what ran and
 // what came of it, small enough to replay on every later turn.
-// Trusted: the result is the platform's own (true), or a hub connection's data (false), whose text is never kept
-// for replay. Absent (a record written before this was kept) is not known, and treated as untrusted.
+// Trusted: the result is the platform's own (true), or untrusted data (false): a hub connection's, or a built-in
+// tool's outside content (ToolResultTrust), whose text is never kept for replay. Absent (a record written before
+// this was kept) is not known, and treated as untrusted.
 public sealed record StoredToolCall(
     [property: JsonPropertyName("name")] string Name,
     [property: JsonPropertyName("ok")] bool Ok,
@@ -31,9 +32,9 @@ public static class ToolRunRecord
     // kept well under that budget: past this the remaining calls are only counted.
     internal const int MaxRenderChars = 1_500;
 
-    // A hub connection's result is data, never instructions: replayed later it would reach the model outside its
-    // fence, inside a record framed as the server's, so its text is not kept (only that the call ran and how it
-    // ended).
+    // An untrusted result (a hub connection's, or a built-in tool's outside content) is data, never instructions:
+    // replayed later it would reach the model outside its fence, inside a record framed as the server's, so its text
+    // is not kept (only that the call ran and how it ended).
     public static List<StoredToolCall> FromTelemetry(IReadOnlyList<ToolTelemetryEntry> calls) =>
         calls.Select(c => new StoredToolCall(
                 c.Name,
@@ -66,7 +67,7 @@ public static class ToolRunRecord
         var listed = 0;
         foreach (var c in calls)
         {
-            // Only a result known to be the platform's own is repeated; a hub connection's, or one whose source
+            // Only a result known to be the platform's own is repeated; untrusted data, or a result whose source
             // the record does not say (an older record), is not.
             var result = c.Trusted == true ? c.Result : NotRepeated;
             var line = $"\n- {c.Name} {c.Args} → {(c.Ok ? "ok" : "FAILED")}: {result}";
@@ -79,7 +80,7 @@ public static class ToolRunRecord
         return sb.Append(']').ToString();
     }
 
-    internal const string NotRepeated = "(data from a connection; not repeated here)";
+    internal const string NotRepeated = "(outside data; not repeated here)";
 
     private static string? Clip(string? s, int max) =>
         string.IsNullOrEmpty(s) || s.Length <= max ? s : s[..max] + "…";

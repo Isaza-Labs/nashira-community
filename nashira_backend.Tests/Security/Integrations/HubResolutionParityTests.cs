@@ -358,7 +358,9 @@ public class HubResolutionParityTests
     private static readonly Regex Guids = new(@"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}");
     private static readonly Regex Timings = new("\"(\\w*(?:_ms|_at|elapsed|duration)\\w*)\":\\s*(\"[^\"]*\"|[0-9.]+)");
 
-    private static string Normalized(string sse) => Timings.Replace(Guids.Replace(sse, "<id>"), "\"$1\":<t>");
+    // Each fence has its own random marker, on either side of a comparison: the marker is the one part that differs.
+    private static readonly Regex FenceNonces = new("untrusted:[0-9a-f]{32}");
+    private static string Normalized(string sse) => FenceNonces.Replace(Timings.Replace(Guids.Replace(sse, "<id>"), "\"$1\":<t>"), "untrusted:<nonce>");
 
     // Runs one chat turn on a database that either holds someone else's owner-only hub connection or
     // holds nothing, and returns the stream and the number of gate refusal records.

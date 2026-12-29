@@ -296,7 +296,11 @@ public sealed class ToolDispatcher
         // Audit the executed artifact — mutating tools only (reads aren't audited).
         if (counts) await AuditAsync(toolName, args, error is null, error, ct);
 
-        if (error is null) return new ToolCallOutput { Success = true, Result = result };
+        // A tool that hands on outside content (a file, an email, a repository, a device, an MCP server, an API) is
+        // read by the model as untrusted data, hub or no hub (ToolResultTrust). Its failures too: an error can quote
+        // what the outside side sent.
+        var outside = ToolResultTrust.CarriesOutsideContent(toolName);
+        if (error is null) return new ToolCallOutput { Success = true, Result = result, Untrusted = outside };
 
         // The tool FAILED. Self-correction may retry (a fresh handler call) or escalate a
         // hint, but the reported Success must reflect the ACTUAL outcome — only a clean run
@@ -304,10 +308,10 @@ public sealed class ToolDispatcher
         // way so the model (and the SSE tool_result frame) can react to it.
         // A denied lookup or a refused redirect is final: correcting the arguments cannot change
         // who is asking or where the endpoint lives.
-        if (denied || !IsCorrectable(toolName)) return new ToolCallOutput { Success = false, Result = result };
+        if (denied || !IsCorrectable(toolName)) return new ToolCallOutput { Success = false, Result = result, Untrusted = outside };
 
         var correction = await _selfCorrection.SuggestCorrectionAsync(toolName, args, error, ct);
-        if (correction is null) return new ToolCallOutput { Success = false, Result = result };
+        if (correction is null) return new ToolCallOutput { Success = false, Result = result, Untrusted = outside };
 
         if (correction.Strategy == SelfCorrectionEngine.StrategyParameterAdjust && correction.CorrectedArgs is { } corrected)
         {
@@ -315,7 +319,7 @@ public sealed class ToolDispatcher
             // goes back to the model, and through the gate if it is proposed again.
             var (correctedVisible, correctedHidden) = await HubTargetAsync(toolName, corrected, ct);
             if (correctedVisible is not null)
-                return new ToolCallOutput { Success = false, Result = result };
+                return new ToolCallOutput { Success = false, Result = result, Untrusted = outside };
             // A retry onto a hidden connection gets what a retry onto a missing one gets.
             if (correctedHidden is not null) await _gate!.EvaluateAsync(correctedHidden, ToolCallSurface.Chat, ct);
             _logger.LogInformation("ai.tool.selfcorrect.retry tool={Tool} source={Source}", toolName, correction.Source);
@@ -324,13 +328,18 @@ public sealed class ToolDispatcher
                 : await RunAsync(toolName, Known(HubNotFound(toolName, correctedHidden, corrected)), corrected, ct);
             if (counts) await AuditAsync(toolName, corrected, retryError is null, retryError, ct);
             await _selfCorrection.RecordOutcomeAsync(new CorrectionAttempt(toolName, args, error, correction, retryError is null), ct);
-            return new ToolCallOutput { Success = retryError is null, Result = retryResult };
+            return new ToolCallOutput { Success = retryError is null, Result = retryResult, Untrusted = outside };
         }
 
         if (correction.Strategy == SelfCorrectionEngine.StrategyEscalate)
-            return new ToolCallOutput { Success = false, Result = EnrichHint(result, correction.Message) };
+            return new ToolCallOutput
+            {
+                Success = false, Result = EnrichHint(result, correction.Message), Untrusted = outside,
+                // The platform's own hint, kept apart so the model can read it outside the fence of an untrusted result.
+                CorrectionHint = string.IsNullOrEmpty(correction.Message) ? null : correction.Message,
+            };
 
-        return new ToolCallOutput { Success = false, Result = result };
+        return new ToolCallOutput { Success = false, Result = result, Untrusted = outside };
     }
 
     // Null: the connection is not there for the caller any more; the caller answers as for a missing one.
@@ -591,8 +600,14 @@ public sealed class ToolCallOutput
     /// <summary>The gate refused this hub call: nothing about its target is acted on afterwards.</summary>
     public bool GateRefused { get; init; }
 
-    /// <summary>A hub call's screened result: the model reads it fenced as untrusted data.</summary>
+    /// <summary>
+    /// Untrusted data: a hub call's screened result, or a built-in tool's result that carries outside content
+    /// (ToolResultTrust). The model reads it fenced, and the replayed history does not repeat its text.
+    /// </summary>
     public bool Untrusted { get; init; }
+
+    /// <summary>The self-correction hint the platform added to a failed result, if any (its own text, never the tool's).</summary>
+    public string? CorrectionHint { get; init; }
 
     /// <summary>Delivered although its screening was incomplete (D10, Verified · Pinned): fenced with a warning.</summary>
     public bool UntrustedWarning { get; init; }

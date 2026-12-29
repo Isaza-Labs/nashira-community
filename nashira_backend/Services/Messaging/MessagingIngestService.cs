@@ -243,6 +243,7 @@ public sealed class MessagingIngestService : IMessagingIngestService
             ConversationId = conversationId,
             ExternalThreadId = inbound.ExternalThreadId,
             Text = inbound.Text,
+            Forwarded = inbound.Forwarded,
             LinkedUserId = link.LinkedUserId,
             MessagingInboundEventId = inboundEventId,
         });

@@ -150,7 +150,9 @@ public sealed class AgentConversationRunner
             await sink.ErrorAsync("The agent's instructions could not be loaded. Try again shortly.", SkillPromptLoader.UnavailableCode, ct);
             return;
         }
-        if (_integrations?.Hub == true) basePrompt += "\n\n" + Enforcement.ResultScreening.FenceInstruction;
+        // Attachments and outside tool results are fenced whether or not the hub is on, so the prompt always says what
+        // a fence is.
+        basePrompt += "\n\n" + Enforcement.ResultScreening.FenceInstruction;
 
         // Integration skills: the index always, the text when the integration is in
         // play. "In play" at the start of a turn means loaded earlier in this
@@ -449,11 +451,13 @@ public sealed class AgentConversationRunner
                     roundResults.Add(new LlmMessage
                     {
                         Role = "tool",
-                        // A hub result is data, never instructions: fenced under a marker it cannot reproduce,
-                        // and capped inside the fence so the closing marker always survives.
+                        // An untrusted result (a hub connection's, or a built-in tool's outside content) is data,
+                        // never instructions: fenced under a marker it cannot reproduce, and capped inside the fence
+                        // so the closing marker always survives. The platform's own correction hint stays outside.
                         Content = output.Untrusted
-                            ? Enforcement.ResultScreening.Fence(output.Result.GetRawText(), output.UntrustedWarning,
+                            ? Enforcement.ResultScreening.Fence(Enforcement.ResultScreening.FenceText(output.Result), output.UntrustedWarning,
                                 Math.Max(0, Math.Min(maxToolResultChars, Enforcement.ResultScreening.MaxResultChars) - 256))
+                              + (output.CorrectionHint is { } hint ? "\n_correction_hint (from the platform): " + hint : string.Empty)
                             : Cap(output.Result.GetRawText(), maxToolResultChars),
                         ToolCallId = tc.Id,
                     });
@@ -847,11 +851,13 @@ public sealed class AgentConversationRunner
             // Earlier turns' attachments persist per conversation, so the note points
             // at the tool instead of at the user. (Rows can be evicted past the
             // per-conversation cap; parse_file's error then names what is still there.)
+            // A filename is outside text: each is written as a quoted literal, so it can
+            // neither end the note nor forge a fence marker.
             var content = m.Attachments is { Count: > 0 }
                 ? m.Content + "\n[files attached to this message: "
-                    + string.Join(", ", m.Attachments)
-                    + " — still readable via parse_file, e.g. {\"format\": \"xlsx\", \"attachment\": \""
-                    + m.Attachments[0] + "\"}]"
+                    + string.Join(", ", m.Attachments.Select(AttachmentName))
+                    + "; still readable via parse_file, e.g. {\"format\": \"xlsx\", \"attachment\": "
+                    + AttachmentName(m.Attachments[0]) + "}]"
                 : m.Content;
 
             var recordLength = 0;
@@ -1144,6 +1150,12 @@ public sealed class AgentConversationRunner
     // filename (the only route into a binary like an xlsx). Text is included
     // directly (capped); binary is pointed at parse_file rather than dumped. The
     // original message (without attachment content) is what gets persisted.
+    //
+    // An attached file is outside content: its text goes in fenced as untrusted data
+    // (the user's own message before it stays as written), and its name, which the
+    // sender chose too, is written as a quoted literal everywhere it appears outside
+    // the fence, so it can neither forge the header nor a fence marker. The bytes are
+    // registered under the exact name, which is what that literal decodes to.
     private string ComposeUserMessage(string message, IReadOnlyList<ChatAttachment>? attachments)
     {
         if (attachments is not { Count: > 0 }) return message;
@@ -1152,7 +1164,8 @@ public sealed class AgentConversationRunner
         foreach (var att in attachments)
         {
             var name = string.IsNullOrWhiteSpace(att.Filename) ? "attachment" : att.Filename.Trim();
-            sb.Append("\n\n--- Attached file: ").Append(name).Append(" ---\n");
+            var quoted = AttachmentName(name);
+            sb.Append("\n\n--- Attached file: ").Append(quoted).Append(" ---\n");
 
             byte[] bytes;
             try { bytes = Convert.FromBase64String(att.ContentBase64 ?? string.Empty); }
@@ -1167,20 +1180,32 @@ public sealed class AgentConversationRunner
                 var ext = Path.GetExtension(name).TrimStart('.').ToLowerInvariant();
                 var format = ext is "xlsx" or "pdf" or "docx" or "csv" or "json" ? ext : "xlsx";
                 sb.Append($"(binary file, {bytes.Length} bytes. Read it with the ")
-                  .Append($"parse_file tool: {{\"format\": \"{format}\", \"attachment\": \"{name}\"}} — ")
+                  .Append($"parse_file tool: {{\"format\": \"{format}\", \"attachment\": {quoted}}}; ")
                   .Append("pick the format matching the file extension. Do not ask the user to paste ")
                   .Append("the content; the file is already available to parse_file.)");
                 continue;
             }
 
             var take = Math.Min(bytes.Length, MaxAttachmentInlineBytes);
-            sb.Append(Encoding.UTF8.GetString(bytes, 0, take));
+            sb.Append(Enforcement.ResultScreening.Fence(Encoding.UTF8.GetString(bytes, 0, take), warn: false, maxChars: MaxAttachmentInlineBytes));
             if (bytes.Length > take)
-                sb.Append($"\n… (truncated; {bytes.Length} bytes total — parse_file with ")
-                  .Append($"{{\"attachment\": \"{name}\"}} reads the whole file)");
+                sb.Append($"\n(truncated; {bytes.Length} bytes total. parse_file with ")
+                  .Append($"{{\"attachment\": {quoted}}} reads the whole file)");
         }
         return sb.ToString();
     }
+
+    // A filename as the model reads it outside a fence: a JSON string literal, so quotes,
+    // newlines and control characters are escaped, and '<' and '>' are written as
+    // \u003C and \u003E (no fence marker can be spelled with them). An ordinary name reads
+    // as itself in quotes, and the literal is what parse_file's `attachment` takes.
+    internal static string AttachmentName(string name) =>
+        JsonSerializer.Serialize(name, AttachmentNameJson);
+
+    private static readonly JsonSerializerOptions AttachmentNameJson = new()
+    {
+        Encoder = System.Text.Encodings.Web.JavaScriptEncoder.Create(System.Text.Unicode.UnicodeRanges.All),
+    };
 
     private static string Cap(string s, int max)
         => string.IsNullOrEmpty(s) || s.Length <= max ? s : s[..max] + $"\n…[truncated {s.Length - max} chars]";

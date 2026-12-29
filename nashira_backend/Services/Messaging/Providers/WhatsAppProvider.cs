@@ -103,6 +103,10 @@ public sealed class WhatsAppProvider : IMessagingProvider
                         ExternalUserId = from,
                         ExternalThreadId = from, // WhatsApp threads are 1:1 by wa_id
                         Text = text,
+                        // WhatsApp marks a forwarded message in its context.
+                        Forwarded = m.TryGetProperty("context", out var context) && context.ValueKind == JsonValueKind.Object
+                            && ((context.TryGetProperty("forwarded", out var fw) && fw.ValueKind == JsonValueKind.True)
+                                || (context.TryGetProperty("frequently_forwarded", out var ffw) && ffw.ValueKind == JsonValueKind.True)),
                         EventKind = "message",
                     };
                 }

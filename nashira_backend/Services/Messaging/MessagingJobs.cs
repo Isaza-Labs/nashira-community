@@ -26,6 +26,10 @@ public sealed class AgentMessagePayload
     public string ExternalThreadId { get; init; } = string.Empty;
     public string Text { get; init; } = string.Empty;
 
+    // The text was forwarded from someone else (InboundMessage.Forwarded). Absent in a payload queued
+    // before this was kept, which reads as false.
+    public bool Forwarded { get; init; }
+
     // The internal user whose CURRENT role the worker reads at process time — the
     // role is resolved fresh on every turn, never baked into the payload, so a
     // demotion takes effect on the next message rather than whenever the queue
