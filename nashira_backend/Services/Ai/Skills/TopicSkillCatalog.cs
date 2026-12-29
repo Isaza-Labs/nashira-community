@@ -143,6 +143,22 @@ public static class TopicSkillCatalog
                 ["secret", "secreto", "credential", "credencial", "password", "contraseña", "token$", "tokens$", "api key"],
                 "set_secret", "clear_secret", "list_secrets", "create_credential", "update_credential",
                 "delete_credential", "list_credentials"),
+            ["config-management.md"] = Def(
+                "config backup, diff and rollback: snapshots, normalization and rollback paths",
+                ["config", "configuración", "configuracion", "backup", "respaldo", "rollback", "revertir",
+                 "diff$", "snapshot", "running-config", "startup-config"],
+                "device_connect"),
+            ["change-management.md"] = Def(
+                "change windows, approvals, blast radius and evidence",
+                ["change", "cambio", "maintenance", "mantenimiento", "window$", "ventana", "approval", "aprobaci",
+                 "freeze", "congelaci", "blast radius", "change request"],
+                "promote_workflow"),
+            ["network-troubleshooting.md"] = Def(
+                "evidence-first network diagnosis: interfaces, routing, BGP/OSPF, system",
+                ["troubleshoot", "diagnos", "diagnóstic", "diagnostic", "bgp", "ospf", "interface error",
+                 "flap", "packet loss", "unreachable", "high cpu", "routing loop", "ha failover",
+                 "pérdida de paquetes", "bucle de enrutamiento", "no responde", "caído", "caido"],
+                "device_ping", "device_connect"),
         }.ToFrozenDictionary(StringComparer.OrdinalIgnoreCase);
 
     public static bool IsTopic(string name) => Definitions.ContainsKey(name);

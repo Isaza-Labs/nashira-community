@@ -37,3 +37,28 @@ commands:
   - intent: show_users
     command: whoami
     description: The account the SSH session is authenticated as.
+
+  - intent: show_interface_errors
+    command: ip -s link
+    description: Interface error and drop counters.
+  - intent: show_interface_counters
+    command: ip -s link
+    description: Interface packet and byte counters.
+  - intent: show_ntp
+    command: timedatectl
+    description: System time and NTP synchronization state.
+  - intent: show_logging
+    command: journalctl -n 200 --no-pager
+    description: Recent system journal entries.
+  - intent: show_filesystem
+    command: df -h
+    description: Filesystem usage.
+  - intent: show_temperature
+    command: sensors
+    description: Hardware temperature sensors.
+  - intent: show_boot
+    command: journalctl --list-boots --no-pager
+    description: Boot identifiers and time ranges retained in the journal.
+  - intent: show_tech
+    command: uname -a
+    description: Kernel and system information.

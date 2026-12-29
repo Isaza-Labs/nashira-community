@@ -49,3 +49,84 @@ commands:
   - intent: show_environment
     command: show environment
     description: Power, fan and temperature sensor readings.
+
+  - intent: show_interface_errors
+    command: show interfaces
+    description: Interface names with input, output and CRC error counters.
+  - intent: show_interface_counters
+    command: show interfaces
+    description: Per-interface packet and byte counters.
+  - intent: show_etherchannel
+    command: show bundle
+    description: Bundle/EtherChannel member status.
+  - intent: show_policy_map
+    command: show policy-map interface all
+    description: Applied service policies and class counters across all interfaces.
+  - intent: show_vrf
+    command: show vrf
+    description: VRF definitions and interfaces.
+  - intent: show_bgp_neighbors
+    command: show bgp neighbors
+    description: Detailed BGP neighbor state.
+  - intent: show_bgp_evpn
+    command: show bgp l2vpn evpn summary
+    description: EVPN address-family peer summary.
+  - intent: show_ospf_interface
+    command: show ospf interface
+    description: OSPF interface parameters and state.
+  - intent: show_ntp
+    command: show ntp associations
+    description: NTP peers and sync state.
+  - intent: show_aaa
+    command: show aaa userdb
+    description: AAA user database and configuration.
+  - intent: show_snmp
+    command: show snmp
+    description: SNMP agent configuration and counters.
+  - intent: show_ha_status
+    command: show redundancy
+    description: Redundancy role and peer state.
+  - intent: show_license
+    command: show license
+    description: License feature and usage summary.
+  - intent: show_boot
+    command: show boot
+    description: Boot image and configuration.
+  - intent: show_filesystem
+    command: show media
+    description: Storage partitions and available space on the active route processor.
+  - intent: show_power
+    command: show environment power
+    description: Power supply status and draw.
+  - intent: show_fan
+    command: show environment fan
+    description: Fan tray status and speed.
+  - intent: show_temperature
+    command: show environment temperature
+    description: Temperature sensor readings.
+  - intent: show_logging
+    command: show logging
+    description: Syslog buffer contents.
+  - intent: show_candidate_config
+    command: show configuration
+    description: Uncommitted changes in the current configuration session.
+  - intent: show_config_diff
+    command: show commit changes diff
+    description: Compare the target configuration with running state in the current global configuration session.
+  - intent: show_commit_history
+    command: show configuration commit list
+    description: Configuration commit history.
+  - intent: show_rollback
+    command: show configuration rollback changes last 1 diff
+    description: Preview the changes that rollback_config would apply to undo the latest commit.
+  - intent: show_tech
+    command: show tech-support terminal
+    description: Stream diagnostics on releases supporting terminal output. Avoid file-based collection.
+  - intent: commit_confirmed
+    command: commit confirmed 300
+    description: Apply the candidate for 300 seconds. Keep the configuration session open and confirm with commit after validation.
+    read_only: false
+  - intent: rollback_config
+    command: rollback configuration last 1
+    description: Undo the latest commit immediately from EXEC mode. Verify the commit ID and review show_rollback first.
+    read_only: false

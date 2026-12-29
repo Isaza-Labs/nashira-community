@@ -6,8 +6,8 @@ commands:
     description: Software version, chassis type, serial and uptime.
     parser_template: nokia_srl_show_version
   - intent: show_running_config
-    command: info
-    description: Active configuration currently in effect.
+    command: info from running /
+    description: Active configuration from the root, including when reviewing a candidate.
   - intent: show_interfaces
     command: show interface
     description: Full per-interface state, addresses and counters.
@@ -21,8 +21,8 @@ commands:
     command: show system lldp neighbor
     description: Directly connected neighbours discovered over LLDP.
   - intent: show_route_table
-    command: show network-instance default route-table summary
-    description: Route counts per protocol in the default network-instance.
+    command: show network-instance default route-table ipv4-unicast summary
+    description: IPv4 prefixes and next hops in the default network-instance.
   - intent: show_bgp_summary
     command: show network-instance default protocols bgp summary
     description: BGP peers, state, prefixes received and uptime.
@@ -36,6 +36,89 @@ commands:
     command: show platform environment
     description: Power, fan and temperature sensor readings.
   - intent: save_config
-    command: commit save
-    description: Commit the candidate configuration and write it to startup.
+    command: save startup
+    description: Write the running configuration to startup without committing candidate changes.
+    read_only: false
+
+  - intent: show_interface_errors
+    command: info from state /interface * statistics
+    description: Per-interface error and discard counters.
+  - intent: show_interface_counters
+    command: info from state /interface * statistics
+    description: Per-interface packet and byte counters.
+  - intent: show_spanning_tree
+    command: info from state /system network-instance protocols mgmt-stp *
+    description: Management STP state for all configured instances. Requires SR Linux 25.10 or later on supported hardware (7220 IXR-D3/D3L in 25.10).
+  - intent: show_etherchannel
+    command: show lag detail
+    description: LAG bundle and member status.
+  - intent: show_qos
+    command: info from running /qos
+    description: Active QoS configuration.
+  - intent: show_policy_map
+    command: info from running /qos interfaces
+    description: QoS settings applied to interfaces.
+  - intent: show_vrf
+    command: show network-instance summary
+    description: Network-instance names, types and operational state.
+  - intent: show_bgp_neighbors
+    command: show network-instance default protocols bgp neighbor * detail
+    description: BGP peers in the default network-instance.
+  - intent: show_bgp_evpn
+    command: show network-instance default protocols bgp routes evpn
+    description: BGP EVPN routes in the default network-instance.
+  - intent: show_ospf_interface
+    command: show network-instance default protocols ospf interface
+    description: OSPF interfaces in the default network-instance.
+  - intent: show_ntp
+    command: info from state /system ntp
+    description: NTP configuration and sync state.
+  - intent: show_aaa
+    command: info from state /system aaa
+    description: AAA configuration and state.
+  - intent: show_snmp
+    command: info from state /system snmp
+    description: SNMP agent configuration.
+  - intent: show_ha_status
+    command: show platform redundancy
+    description: Redundancy role and peer state.
+  - intent: show_license
+    command: info from state /system license * valid
+    description: Validity of each configured license.
+  - intent: show_boot
+    command: show version
+    description: Active software version and uptime.
+  - intent: show_filesystem
+    command: info from state /platform control * disk
+    description: Control module disk partitions and mount status.
+  - intent: show_transceiver
+    command: info from state /interface * transceiver
+    description: Transceiver diagnostics.
+  - intent: show_power
+    command: show platform power-supply
+    description: Power supply readings.
+  - intent: show_fan
+    command: show platform fan-tray
+    description: Fan tray status.
+  - intent: show_temperature
+    command: show platform environment
+    description: Temperature sensor readings.
+  - intent: show_logging
+    command: show system logging buffer messages
+    description: Syslog buffer contents.
+  - intent: show_commit_history
+    command: info from state /system configuration commit *
+    description: Commit IDs, timestamps and status.
+  - intent: show_archive
+    command: info from state /system configuration checkpoint *
+    description: Saved checkpoint names, creation times and IDs.
+  - intent: show_rollback
+    command: info from state /system configuration checkpoint *
+    description: Available rollback checkpoints.
+  - intent: show_tech
+    command: show platform
+    description: Read-only hardware diagnostic summary. Full support archives require a separate file write.
+  - intent: archive_config
+    command: tools system configuration generate-checkpoint
+    description: Create a checkpoint of the running configuration.
     read_only: false

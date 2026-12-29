@@ -44,3 +44,64 @@ commands:
     command: write memory
     description: Persist the running configuration to flash.
     read_only: false
+
+  - intent: show_interface_errors
+    command: show interface detail
+    description: Interface detail with error counters.
+  - intent: show_interface_counters
+    command: show interface
+    description: Per-interface packet and byte counters.
+  - intent: show_etherchannel
+    command: show port-channel summary
+    description: Port-channel bundle and member status.
+  - intent: show_qos
+    command: show service-policy
+    description: Applied service policies and QoS counters.
+  - intent: show_policy_map
+    command: show service-policy
+    description: Service-policy application and counters.
+  - intent: show_bgp_neighbors
+    command: show bgp neighbors
+    description: Detailed BGP neighbor state.
+  - intent: show_ospf_interface
+    command: show ospf interface
+    description: OSPF interface parameters and state.
+  - intent: show_ntp
+    command: show ntp status
+    description: NTP synchronization status.
+  - intent: show_aaa
+    command: show aaa-server
+    description: AAA server configuration and state.
+  - intent: show_snmp
+    command: show snmp-server statistics
+    description: SNMP packet and error counters.
+  - intent: show_ha_status
+    command: show failover
+    description: Failover/HA role and peer state.
+  - intent: show_license
+    command: show version
+    description: Software version and licensed features.
+  - intent: show_boot
+    command: show bootvar
+    description: Boot image and configuration.
+  - intent: show_filesystem
+    command: show file system
+    description: Filesystem list with free and total space.
+  - intent: show_transceiver
+    command: show interface transceiver
+    description: Transceiver diagnostics.
+  - intent: show_power
+    command: show environment power-supply
+    description: Power supply health and redundancy on supported models.
+  - intent: show_fan
+    command: show environment fans
+    description: Fan status on supported models.
+  - intent: show_temperature
+    command: show environment temperature
+    description: Temperature sensor readings on supported models.
+  - intent: show_logging
+    command: show logging
+    description: Syslog buffer contents.
+  - intent: show_tech
+    command: show tech-support
+    description: Full technical support bundle.

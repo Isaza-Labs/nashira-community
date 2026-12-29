@@ -1,0 +1,123 @@
+platform: extreme_exos
+description: ExtremeXOS switches. Routing commands use the current virtual router context.
+commands:
+  - intent: show_version
+    command: show version
+    description: Software and hardware versions.
+  - intent: show_running_config
+    command: show configuration
+    description: Active configuration.
+  - intent: show_interfaces
+    command: show ports no-refresh
+    description: Port state, speed and duplex snapshot.
+  - intent: show_interfaces_brief
+    command: show ports no-refresh
+    description: One line per port with status.
+  - intent: show_ip_interfaces
+    command: show ipconfig
+    description: Interface addresses and link state.
+  - intent: show_arp
+    command: show iparp
+    description: ARP table.
+  - intent: show_mac_table
+    command: show fdb
+    description: Forwarding database (MAC table).
+  - intent: show_lldp_neighbors
+    command: show lldp neighbors
+    description: LLDP neighbours.
+  - intent: show_route_table
+    command: show iproute
+    description: IPv4 routing table.
+  - intent: show_bgp_summary
+    command: show bgp neighbor
+    description: BGP peer summary.
+  - intent: show_ospf_neighbors
+    command: show ospf neighbor
+    description: OSPF adjacencies.
+  - intent: show_vlans
+    command: show vlan
+    description: VLANs and member ports.
+  - intent: show_inventory
+    command: show version
+    description: Switch inventory and serial numbers.
+  - intent: show_cpu
+    command: show cpu-monitoring
+    description: CPU utilization.
+  - intent: show_memory
+    command: show memory
+    description: Memory utilization.
+  - intent: show_logs
+    command: show log
+    description: Syslog buffer contents.
+  - intent: show_clock
+    command: show switch
+    description: System date and time.
+  - intent: show_users
+    command: show session
+    description: Active management sessions.
+  - intent: show_interface_errors
+    command: show ports rxerrors no-refresh
+    description: Per-port receive errors. Check transmit errors separately.
+  - intent: show_interface_counters
+    command: show ports statistics no-refresh
+    description: Per-interface packet and byte counters.
+  - intent: show_spanning_tree
+    command: show stpd
+    description: Spanning-tree state.
+  - intent: show_etherchannel
+    command: show sharing
+    description: Load-sharing (LAG) bundle status.
+  - intent: show_qos
+    command: show qosprofile ports all
+    description: QoS profiles by port.
+  - intent: show_policy_map
+    command: show policy profile all
+    description: Policy profiles on supported switches.
+  - intent: show_vrf
+    command: show virtual-router
+    description: Virtual routers and VRFs.
+  - intent: show_bgp_neighbors
+    command: show bgp neighbor
+    description: Peer state, AS, message counts and session uptime.
+  - intent: show_ospf_interface
+    command: show ospf interfaces
+    description: OSPF interface parameters and state.
+  - intent: show_ntp
+    command: show ntp
+    description: NTP configuration and sync state.
+  - intent: show_aaa
+    command: show radius
+    description: RADIUS/AAA configuration and state.
+  - intent: show_snmp
+    command: show management
+    description: Management settings and SNMP statistics. Redact community names before sharing.
+  - intent: show_ha_status
+    command: show stacking
+    description: Node roles and state on SummitStack.
+  - intent: show_license
+    command: show licenses
+    description: License feature and usage summary.
+  - intent: show_boot
+    command: show switch
+    description: Boot image and configuration.
+  - intent: show_filesystem
+    command: ls
+    description: Stored configuration and policy files.
+  - intent: show_transceiver
+    command: show ports transceiver information detail
+    description: Transceiver diagnostics.
+  - intent: show_power
+    command: show power
+    description: Power supply status and draw.
+  - intent: show_fan
+    command: show fans
+    description: Fan tray status and speed.
+  - intent: show_temperature
+    command: show temperature
+    description: Temperature sensor readings.
+  - intent: show_logging
+    command: show log
+    description: Syslog buffer contents.
+  - intent: show_tech
+    command: show tech-support
+    description: Technical support output. Redact sensitive information before sharing.

@@ -63,5 +63,90 @@ commands:
     description: Temperature sensor readings per board.
   - intent: save_config
     command: save
-    description: Persist the current configuration to the saved configuration file.
+    description: Persist the current configuration. Use an interactive session on releases that prompt for confirmation.
     read_only: false
+
+  - intent: show_interface_errors
+    command: display interface
+    description: Per-interface error counters and drops.
+  - intent: show_interface_counters
+    command: display interface
+    description: Per-interface packet and byte counters.
+  - intent: show_spanning_tree
+    command: display stp brief
+    description: Spanning-tree state per port.
+  - intent: show_etherchannel
+    command: display eth-trunk
+    description: Eth-Trunk bundle and member status.
+  - intent: show_port_security
+    command: display port-security
+    description: Port-security configuration and violations.
+  - intent: show_storm_control
+    command: display storm-control
+    description: Storm-control thresholds and levels.
+  - intent: show_qos
+    command: display traffic-policy applied-record
+    description: Where traffic policies are applied and in which direction.
+  - intent: show_policy_map
+    command: display traffic policy user-defined
+    description: User-defined traffic policies with their classifiers and behaviors.
+  - intent: show_vrf
+    command: display ip vpn-instance
+    description: VPN-instance (VRF) definitions.
+  - intent: show_bgp_neighbors
+    command: display bgp peer
+    description: BGP peer state and prefixes.
+  - intent: show_bgp_evpn
+    command: display bgp evpn peer
+    description: EVPN address-family peer summary.
+  - intent: show_ospf_interface
+    command: display ospf interface
+    description: OSPF interface parameters and state.
+  - intent: show_ntp
+    command: display ntp-service status
+    description: NTP synchronization status.
+  - intent: show_aaa
+    command: display aaa configuration
+    description: AAA settings including default authentication domains.
+  - intent: show_snmp
+    command: display snmp-agent sys-info
+    description: SNMP agent configuration.
+  - intent: show_ha_status
+    command: display hrp state
+    description: HA/HRP role and peer state.
+  - intent: show_license
+    command: display license
+    description: License feature and usage summary.
+  - intent: show_boot
+    command: display startup
+    description: Startup image and configuration.
+  - intent: show_filesystem
+    command: dir
+    description: Current directory contents and total and free space on its storage device.
+  - intent: show_transceiver
+    command: display transceiver
+    description: Transceiver diagnostics.
+  - intent: show_power
+    command: display power
+    description: Power supply status and draw.
+  - intent: show_fan
+    command: display fan
+    description: Fan tray status and speed.
+  - intent: show_temperature
+    command: display temperature all
+    description: Temperature sensor readings.
+  - intent: show_logging
+    command: display logbuffer
+    description: Syslog buffer contents.
+  - intent: show_candidate_config
+    command: display configuration candidate merge
+    description: Merged configuration on two-stage VRP systems.
+  - intent: show_tech
+    command: display diagnostic-information
+    description: Display diagnostics on screen. Collection can affect performance and exposes configuration.
+  - intent: show_commit_history
+    command: display configuration commit list
+    description: Configuration commit history on two-stage VRP systems.
+  - intent: show_rollback
+    command: display configuration commit changes last 1
+    description: Changes made by the most recent commit.

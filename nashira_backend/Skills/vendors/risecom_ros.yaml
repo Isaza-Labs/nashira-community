@@ -1,0 +1,90 @@
+platform: risecom_ros
+description: Raisecom ISCOM switches running ROS 3.0, excluding ISCOM2026. Use privileged EXEC and check model support.
+# Section numbers refer to the ISCOM Series Switch Command Reference (November 2005)
+# unless marked Configuration Guide (October 2005). Both manuals are linked in README.md.
+commands:
+  - intent: show_version
+    command: show version  # 3.239
+    description: Software and hardware versions.
+  - intent: show_running_config
+    command: show running-config  # 3.218
+    description: Active configuration.
+  - intent: show_startup_config
+    command: show startup-config  # 3.230
+    description: Saved startup configuration.
+  - intent: show_interfaces
+    command: show interface port  # 3.183
+    description: Physical port state, speed, duplex and flow control.
+  - intent: show_interfaces_brief
+    command: show interface port  # 3.183
+    description: Administrative and operational status by port.
+  - intent: show_ip_interfaces
+    command: show interface ip  # Configuration Guide, chapter 12
+    description: Layer 3 interface configuration.
+  - intent: show_arp
+    command: show arp  # 3.160
+    description: ARP table.
+  - intent: show_mac_table
+    command: show mac-address-table l2-address  # 3.190
+    description: Static and learned MAC addresses by port and VLAN.
+  - intent: show_route_table
+    command: show ip route  # 3.180
+    description: IPv4 routing table.
+  - intent: show_vlans
+    command: show vlan  # 3.240
+    description: Static VLANs and member ports.
+  - intent: show_cpu
+    command: show processes  # 3.207
+    description: Per-task CPU usage and process state.
+  - intent: show_memory
+    command: show memory  # 3.194
+    description: Free and allocated memory.
+  - intent: show_logs
+    command: show logging file  # 3.187
+    description: Saved log messages when file logging is enabled.
+  - intent: show_clock
+    command: show clock  # 3.163
+    description: System date and time.
+  - intent: show_users
+    command: show user  # 3.238
+    description: Configured users and privilege levels.
+  - intent: show_interface_errors
+    command: show interface port statistic  # 3.183
+    description: Per-port drops, CRC and alignment errors, and collisions.
+  - intent: show_interface_counters
+    command: show interface port statistic  # 3.183
+    description: Per-port packet and byte counters.
+  - intent: show_spanning_tree
+    command: show spanning-tree  # 3.228
+    description: Global spanning-tree state and configuration.
+  - intent: show_etherchannel
+    command: show trunk  # 3.237
+    description: Link aggregation mode, member ports and active members.
+  - intent: show_storm_control
+    command: show storm-control  # 3.231
+    description: Storm control settings.
+  - intent: show_qos
+    command: show mls qos  # 3.196
+    description: QoS configuration.
+  - intent: show_policy_map
+    command: show policy-map  # 3.206
+    description: Policy maps and classes on supported models. Excludes RC2008, 2016, 2026 and 2126.
+  - intent: show_ntp
+    command: show sntp  # 3.227
+    description: SNTP settings and status.
+  - intent: show_snmp
+    command: show snmp config  # 3.221
+    description: SNMP agent configuration.
+  - intent: show_filesystem
+    command: dir  # 3.34
+    description: Flash file listing.
+  - intent: show_logging
+    command: show logging file  # 3.187
+    description: Saved log messages when file logging is enabled.
+  - intent: show_tech
+    command: show tech-support  # 3.235
+    description: Diagnostic output including the running configuration. Protect sensitive data.
+  - intent: save_config
+    command: write  # 3.294
+    description: Save the running configuration to flash in privileged EXEC. Verify the result with show startup-config.
+    read_only: false

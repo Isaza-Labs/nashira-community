@@ -1,0 +1,152 @@
+platform: hp_comware
+description: HPE/H3C Comware switches. display commands; save force persists config.
+commands:
+  - intent: show_version
+    command: display version
+    description: Software version and uptime.
+  - intent: show_running_config
+    command: display current-configuration
+    description: Active configuration.
+  - intent: show_startup_config
+    command: display saved-configuration
+    description: Saved startup configuration.
+  - intent: show_interfaces
+    command: display interface
+    description: Per-interface state and counters.
+  - intent: show_interfaces_brief
+    command: display interface brief
+    description: One line per interface with status.
+  - intent: show_ip_interfaces
+    command: display ip interface brief
+    description: Interface addresses and link state.
+  - intent: show_arp
+    command: display arp
+    description: ARP table.
+  - intent: show_mac_table
+    command: display mac-address
+    description: Learned MAC addresses per VLAN and port.
+  - intent: show_lldp_neighbors
+    command: display lldp neighbor-information
+    description: LLDP neighbours.
+  - intent: show_route_table
+    command: display ip routing-table
+    description: IPv4 routing table.
+  - intent: show_bgp_summary
+    command: display bgp peer ipv4
+    description: IPv4 unicast BGP peer summary on Comware 7. Comware 5 uses display bgp peer.
+  - intent: show_ospf_neighbors
+    command: display ospf peer
+    description: OSPF adjacencies.
+  - intent: show_vlans
+    command: display vlan
+    description: VLANs and member ports.
+  - intent: show_inventory
+    command: display device
+    description: Device inventory and serial numbers.
+  - intent: show_cpu
+    command: display cpu-usage
+    description: CPU utilization.
+  - intent: show_memory
+    command: display memory
+    description: Memory utilization.
+  - intent: show_logs
+    command: display logbuffer
+    description: Syslog buffer contents.
+  - intent: show_clock
+    command: display clock
+    description: System date and time.
+  - intent: show_users
+    command: display users
+    description: Active management sessions.
+  - intent: show_environment
+    command: display environment
+    description: Temperature sensor readings and alarm thresholds.
+  - intent: show_interface_errors
+    command: display interface
+    description: Interface error counters.
+  - intent: show_interface_counters
+    command: display interface
+    description: Per-interface packet and byte counters.
+  - intent: show_spanning_tree
+    command: display stp brief
+    description: Spanning-tree state per port.
+  - intent: show_etherchannel
+    command: display link-aggregation summary
+    description: Link-aggregation bundle status.
+  - intent: show_port_security
+    command: display port-security
+    description: Port-security configuration and violations.
+  - intent: show_storm_control
+    command: display storm-constrain
+    description: Storm-control thresholds and levels.
+  - intent: show_qos
+    command: display qos policy interface
+    description: QoS policies applied to interfaces in each direction.
+  - intent: show_policy_map
+    command: display qos policy user-defined
+    description: User-defined QoS policies with their classifiers and behaviors.
+  - intent: show_vrf
+    command: display ip vpn-instance
+    description: VPN-instance (VRF) definitions.
+  - intent: show_bgp_neighbors
+    command: display bgp peer ipv4 verbose
+    description: Detailed IPv4 unicast BGP peer state on Comware 7. Comware 5 uses display bgp peer verbose.
+  - intent: show_ospf_interface
+    command: display ospf interface
+    description: OSPF interface parameters and state.
+  - intent: show_ntp
+    command: display ntp-service status
+    description: NTP synchronization status.
+  - intent: show_aaa
+    command: display domain
+    description: Authentication, authorization and accounting methods by ISP domain.
+  - intent: show_snmp
+    command: display snmp-agent sys-info
+    description: SNMP agent configuration.
+  - intent: show_ha_status
+    command: display irf
+    description: Member IDs and roles on switches in an IRF fabric.
+  - intent: show_license
+    command: display license
+    description: License feature and usage summary.
+  - intent: show_boot
+    command: display startup
+    description: Startup image and configuration.
+  - intent: show_filesystem
+    command: dir
+    description: Current directory contents and total and free space on its storage device.
+  - intent: show_transceiver
+    command: display transceiver interface
+    description: Transceiver diagnostics.
+  - intent: show_power
+    command: display power
+    description: Power supply status and draw.
+  - intent: show_fan
+    command: display fan
+    description: Fan tray status and speed.
+  - intent: show_temperature
+    command: display environment
+    description: Temperature sensor readings.
+  - intent: show_logging
+    command: display logbuffer
+    description: Syslog buffer contents.
+  - intent: show_candidate_config
+    command: display target-configuration merge
+    description: Merged candidate on releases with target configuration mode.
+  - intent: show_commit_history
+    command: display configuration commit list
+    description: Rollback points with commit IDs, labels, users and timestamps on releases with target configuration mode.
+  - intent: save_config
+    command: save force
+    description: Save running configuration to the startup file without confirmation.
+    read_only: false
+  - intent: commit_confirmed
+    command: commit confirmed
+    description: Apply target configuration in private or exclusive system view. Confirm with commit before the rollback timer expires.
+    read_only: false
+  - intent: show_config_diff
+    command: display target-configuration diff
+    description: Pending changes in target configuration mode.
+  - intent: show_archive
+    command: display archive configuration
+    description: Available configuration archives.

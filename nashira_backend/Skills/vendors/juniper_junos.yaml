@@ -55,3 +55,96 @@ commands:
   - intent: show_environment
     command: show chassis environment
     description: Power, fan and temperature sensor readings.
+
+  - intent: show_interface_errors
+    command: show interfaces extensive
+    description: Interface names with detailed error and drop counters.
+  - intent: show_interface_counters
+    command: show interfaces statistics
+    description: Per-interface packet and byte counters.
+  - intent: show_spanning_tree
+    command: show spanning-tree bridge
+    description: Spanning-tree bridge state.
+  - intent: show_etherchannel
+    command: show lacp interfaces
+    description: LACP bundle and member status.
+  - intent: show_storm_control
+    command: show configuration forwarding-options storm-control-profiles
+    description: Configured storm control profiles on ELS switches.
+  - intent: show_qos
+    command: show class-of-service interface
+    description: CoS interface configuration.
+  - intent: show_policy_map
+    command: show firewall
+    description: Firewall filter configuration and counters.
+  - intent: show_vrf
+    command: show route instance
+    description: Routing instances, their types and associated routing tables.
+  - intent: show_bgp_neighbors
+    command: show bgp neighbor
+    description: Detailed BGP neighbor state.
+  - intent: show_bgp_evpn
+    command: show evpn instance
+    description: EVPN instance state.
+  - intent: show_ospf_interface
+    command: show ospf interface
+    description: OSPF interface parameters and state.
+  - intent: show_ntp
+    command: show ntp associations
+    description: NTP peers and sync state.
+  - intent: show_aaa
+    command: show configuration system authentication-order
+    description: Configured order of login authentication methods.
+  - intent: show_snmp
+    command: show snmp statistics
+    description: SNMP packet and error counters.
+  - intent: show_ha_status
+    command: show chassis routing-engine
+    description: Current role of each Routing Engine on multi-engine systems.
+  - intent: show_license
+    command: show system license
+    description: License feature and usage summary.
+  - intent: show_boot
+    command: show system boot-messages
+    description: Boot messages and image information.
+  - intent: show_filesystem
+    command: show system storage
+    description: Filesystem list with free and total space.
+  - intent: show_transceiver
+    command: show interfaces diagnostics optics
+    description: Optics/transceiver diagnostics.
+  - intent: show_power
+    command: show chassis power
+    description: Power supply status and draw.
+  - intent: show_fan
+    command: show chassis environment
+    description: Fan status and chassis sensor readings.
+  - intent: show_temperature
+    command: show chassis environment
+    description: Current chassis temperatures.
+  - intent: show_logging
+    command: show log messages
+    description: Syslog buffer contents.
+  - intent: show_candidate_config
+    command: show
+    description: Candidate configuration from the top of configuration mode.
+  - intent: show_commit_history
+    command: show system commit
+    description: Commit history.
+  - intent: show_rollback
+    command: show system rollback 1
+    description: Configuration saved before the most recent commit.
+  - intent: show_config_diff
+    command: show | compare
+    description: Candidate changes relative to running config in configuration mode.
+  - intent: show_tech
+    command: request support information
+    description: Collect technical support information for display.
+  - intent: commit_confirmed
+    command: commit confirmed
+    description: Commit with automatic rollback unless confirmed.
+    read_only: false
+  - intent: rollback_config
+    command: rollback 1
+    description: Load the previous commit into the candidate. Review the diff before committing.
+    read_only: false

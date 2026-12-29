@@ -62,3 +62,103 @@ commands:
     command: write memory
     description: Persist the running configuration to NVRAM.
     read_only: false
+
+  - intent: show_interface_errors
+    command: show interfaces counters errors
+    description: Interface error counters (CRC, input/output errors).
+  - intent: show_interface_counters
+    command: show interfaces counters
+    description: Per-interface packet and byte counters.
+  - intent: show_spanning_tree
+    command: show spanning-tree summary
+    description: Spanning-tree state per VLAN and port roles.
+  - intent: show_etherchannel
+    command: show etherchannel summary
+    description: EtherChannel/LACP bundle and member port status.
+  - intent: show_port_security
+    command: show port-security
+    description: Port-security enabled ports, limits and violations.
+  - intent: show_storm_control
+    command: show storm-control
+    description: Storm-control thresholds and current levels.
+  - intent: show_qos
+    command: show policy-map
+    description: QoS policy definitions and traffic classes (MQC).
+  - intent: show_policy_map
+    command: show policy-map interface
+    description: Policy-map application and per-class counters.
+  - intent: show_vrf
+    command: show vrf
+    description: VRF definitions and assigned interfaces.
+  - intent: show_bgp_neighbors
+    command: show ip bgp neighbors
+    description: Detailed BGP neighbor state and capabilities.
+  - intent: show_bgp_evpn
+    command: show bgp l2vpn evpn summary
+    description: EVPN address-family peer summary.
+  - intent: show_ospf_interface
+    command: show ip ospf interface
+    description: OSPF interface parameters and state.
+  - intent: show_ntp
+    command: show ntp associations
+    description: NTP peers, stratum and sync state.
+  - intent: show_aaa
+    command: show aaa servers
+    description: AAA server configuration and state.
+  - intent: show_snmp
+    command: show snmp
+    description: SNMP agent configuration and counters.
+  - intent: show_ha_status
+    command: show redundancy
+    description: Redundancy/HA role and peer state.
+  - intent: show_license
+    command: show license
+    description: License feature and usage summary.
+  - intent: show_boot
+    command: show boot
+    description: Boot image and configuration register.
+  - intent: show_filesystem
+    command: show file systems
+    description: Filesystem list with free and total space.
+  - intent: show_transceiver
+    command: show interfaces transceiver
+    description: Transceiver diagnostics per interface.
+  - intent: show_power
+    command: show environment power
+    description: Chassis power supply status.
+  - intent: show_poe
+    command: show power inline
+    description: Per-port PoE status and power draw.
+  - intent: show_fan
+    command: show environment fan
+    description: Fan tray status and speed.
+  - intent: show_temperature
+    command: show environment temperature
+    description: Temperature sensor readings and thresholds.
+  - intent: show_logging
+    command: show logging
+    description: Syslog buffer contents.
+  - intent: show_archive
+    command: show archive
+    description: Configuration archive state and last archive.
+  - intent: show_config_diff
+    command: show archive config differences nvram:startup-config system:running-config
+    description: Differences between startup and running configurations.
+  - intent: show_tech
+    command: show tech-support
+    description: Full technical support bundle.
+  - intent: configure_replace
+    command: configure replace nvram:startup-config force
+    description: Replaces running config without confirmation. Use only if startup config matches the pre-change snapshot and the diff shows no unrelated changes.
+    read_only: false
+  - intent: rollback_config
+    command: configure replace nvram:startup-config force
+    description: Replaces running config without confirmation. Use only if startup config matches the pre-change snapshot and the diff shows no unrelated changes.
+    read_only: false
+  - intent: archive_config
+    command: archive config
+    description: Archive the running configuration.
+    read_only: false
+  - intent: show_rollback
+    command: show archive config rollback timer
+    description: Status of the timed configuration rollback.
