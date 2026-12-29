@@ -335,8 +335,11 @@ public sealed class ToolDispatcher
             return new ToolCallOutput
             {
                 Success = false, Result = EnrichHint(result, correction.Message), Untrusted = outside,
-                // The platform's own hint, kept apart so the model can read it outside the fence of an untrusted result.
-                CorrectionHint = string.IsNullOrEmpty(correction.Message) ? null : correction.Message,
+                // A fixed hint of the platform's own, kept apart so the model can read it outside the fence of an untrusted
+                // result. A hint from a stored learning is not: a learning can be built from a tool's error text, so it
+                // stays in the result, inside the fence.
+                CorrectionHint = correction.Source == SelfCorrectionEngine.SourceStaticRules && correction.LearningId is null
+                    && !string.IsNullOrEmpty(correction.Message) ? correction.Message : null,
             };
 
         return new ToolCallOutput { Success = false, Result = result, Untrusted = outside };
@@ -606,7 +609,7 @@ public sealed class ToolCallOutput
     /// </summary>
     public bool Untrusted { get; init; }
 
-    /// <summary>The self-correction hint the platform added to a failed result, if any (its own text, never the tool's).</summary>
+    /// <summary>The platform's fixed self-correction hint for a failed result, if any (never a tool's text or a stored learning's).</summary>
     public string? CorrectionHint { get; init; }
 
     /// <summary>Delivered although its screening was incomplete (D10, Verified · Pinned): fenced with a warning.</summary>

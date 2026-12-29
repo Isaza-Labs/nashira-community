@@ -22,8 +22,10 @@ public static class ToolResultTrust
         "parse_file",
         // Knowledge-base articles: imported or written from outside material.
         "search_knowledge", "get_knowledge_article",
-        // Mailbox reads: messages and folder names from a mail server, written by anyone who can send mail.
+        // Mailbox reads: messages and folder names from a mail server, written by anyone who can send mail. The
+        // mailbox actions too: they answer with the server's folder names and error text.
         "list_email_folders", "list_emails", "read_email",
+        "send_email", "mark_email", "move_email", "archive_email", "delete_email",
         // Repository content and git or GitHub output (file text, diffs, branch names, commit and remote messages).
         "git_list_files", "git_read_file", "git_diff", "git_pull", "git_status", "git_list_branches", "git_checkout",
         "git_write_file", "git_commit_push", "github_create_repo", "github_create_pr", "github_merge_pr",
@@ -60,7 +62,6 @@ public static class ToolResultTrust
         "list_snippets", "create_snippet", "bulk_delete_snippets",
         "create_device", "update_device", "delete_device", "bulk_delete_devices",
         "list_inventory_sources", "create_inventory_source", "update_inventory_source", "delete_inventory_source",
-        "send_email", "mark_email", "move_email", "archive_email", "delete_email",
         "list_secrets", "set_secret", "clear_secret",
         "list_credentials", "create_credential", "update_credential", "delete_credential",
         "git_list_repositories", "git_create_webhook",

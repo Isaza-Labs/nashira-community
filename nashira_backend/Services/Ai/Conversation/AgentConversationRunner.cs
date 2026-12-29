@@ -50,18 +50,14 @@ public sealed class AgentConversationRunner
     private readonly ILogger<AgentConversationRunner> _logger;
     private readonly ITraceLogger _trace;
     private readonly AiChatOptions _chat;
-    // With the hub on, the system prompt says what fenced tool results are. Off, it is unchanged.
-    private readonly Configuration.IntegrationsOptions? _integrations;
 
     public AgentConversationRunner(
         AppDbContext db, LlmProviderFactory providerFactory, ToolRegistry registry,
         ToolDispatcher dispatcher, ISkillPromptLoader skills, ScopedSkillCatalog scopedSkills,
         UserProfileContextLoader profiles, ICurrentUser user, AgentTurnScope turnScope,
-        ILogger<AgentConversationRunner> logger, ITraceLogger trace, IOptions<AiChatOptions> chat,
-        Configuration.IntegrationsOptions? integrations = null)
+        ILogger<AgentConversationRunner> logger, ITraceLogger trace, IOptions<AiChatOptions> chat)
     {
         _chat = chat.Value;
-        _integrations = integrations;
         _scopedSkills = scopedSkills;
         _profiles = profiles;
         _trace = trace;
@@ -1153,9 +1149,9 @@ public sealed class AgentConversationRunner
     //
     // An attached file is outside content: its text goes in fenced as untrusted data
     // (the user's own message before it stays as written), and its name, which the
-    // sender chose too, is written as a quoted literal everywhere it appears outside
-    // the fence, so it can neither forge the header nor a fence marker. The bytes are
-    // registered under the exact name, which is what that literal decodes to.
+    // sender chose too, is shown in its display form (AttachmentNames) everywhere it
+    // appears outside the fence, so it can neither forge the header nor a fence marker.
+    // The bytes are registered under the exact name; parse_file takes either form.
     private string ComposeUserMessage(string message, IReadOnlyList<ChatAttachment>? attachments)
     {
         if (attachments is not { Count: > 0 }) return message;
@@ -1187,7 +1183,9 @@ public sealed class AgentConversationRunner
             }
 
             var take = Math.Min(bytes.Length, MaxAttachmentInlineBytes);
-            sb.Append(Enforcement.ResultScreening.Fence(Encoding.UTF8.GetString(bytes, 0, take), warn: false, maxChars: MaxAttachmentInlineBytes));
+            // The text is already capped by bytes; the fence's own escaping of marker-like text adds a character per
+            // marker, so its cap leaves room for that rather than cutting the end of what was taken.
+            sb.Append(Enforcement.ResultScreening.Fence(Encoding.UTF8.GetString(bytes, 0, take), warn: false, maxChars: 2 * MaxAttachmentInlineBytes));
             if (bytes.Length > take)
                 sb.Append($"\n(truncated; {bytes.Length} bytes total. parse_file with ")
                   .Append($"{{\"attachment\": {quoted}}} reads the whole file)");
@@ -1195,17 +1193,8 @@ public sealed class AgentConversationRunner
         return sb.ToString();
     }
 
-    // A filename as the model reads it outside a fence: a JSON string literal, so quotes,
-    // newlines and control characters are escaped, and '<' and '>' are written as
-    // \u003C and \u003E (no fence marker can be spelled with them). An ordinary name reads
-    // as itself in quotes, and the literal is what parse_file's `attachment` takes.
-    internal static string AttachmentName(string name) =>
-        JsonSerializer.Serialize(name, AttachmentNameJson);
-
-    private static readonly JsonSerializerOptions AttachmentNameJson = new()
-    {
-        Encoder = System.Text.Encodings.Web.JavaScriptEncoder.Create(System.Text.Unicode.UnicodeRanges.All),
-    };
+    // A filename as the model reads it outside a fence: its display form as a quoted literal.
+    internal static string AttachmentName(string name) => AttachmentNames.Literal(name);
 
     private static string Cap(string s, int max)
         => string.IsNullOrEmpty(s) || s.Length <= max ? s : s[..max] + $"\n…[truncated {s.Length - max} chars]";

@@ -68,8 +68,9 @@ public static class ToolRunRecord
         foreach (var c in calls)
         {
             // Only a result known to be the platform's own is repeated; untrusted data, or a result whose source
-            // the record does not say (an older record), is not.
-            var result = c.Trusted == true ? c.Result : NotRepeated;
+            // the record does not say (an older record), is not. Nor is a tool that carries outside content, whatever
+            // its record says: records written before built-in results were classified stored them as trusted.
+            var result = c.Trusted == true && !nashira_backend.Services.Ai.Tools.ToolResultTrust.CarriesOutsideContent(c.Name) ? c.Result : NotRepeated;
             var line = $"\n- {c.Name} {c.Args} → {(c.Ok ? "ok" : "FAILED")}: {result}";
             if (sb.Length + line.Length > MaxRenderChars) break;
             sb.Append(line);

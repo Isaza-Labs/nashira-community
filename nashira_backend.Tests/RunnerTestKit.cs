@@ -31,6 +31,9 @@ internal sealed class RunnerTestKit : IAsyncDisposable
     public RunnerLog Log { get; } = new();
     public AgentConversationRunner Runner { get; }
 
+    // `integrations`: the deployment's Integrations:Hub setting a test says it runs under. The runner itself does not
+    // read it (the prompt and the fencing are the same either way); what the hub changes is in the dispatcher and
+    // the gate a test brings through `tools`.
     public RunnerTestKit(
         ScriptedHttp http, RecordingSink? sink = null, int deadlineSeconds = 240, string providerType = "custom",
         ICurrentUser? caller = null, string providerConfig = "{}",
@@ -82,8 +85,7 @@ internal sealed class RunnerTestKit : IAsyncDisposable
             new AgentTurnScope(),
             Log,
             new NoopTrace(),
-            chat,
-            integrations);
+            chat);
     }
 
     public Task RunAsync(string message = "hello", CancellationToken ct = default) =>

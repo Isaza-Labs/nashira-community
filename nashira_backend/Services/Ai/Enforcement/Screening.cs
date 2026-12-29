@@ -523,7 +523,7 @@ public static class ArgScreening
 
     // The text with every escaped surrogate that is not half of an escaped pair written as \uFFFD instead. Escapes are
     // read in pairs from the left (\\ is one), so an escaped backslash followed by "ud800" is left alone.
-    private static string WithoutUnpairedSurrogateEscapes(string text)
+    internal static string WithoutUnpairedSurrogateEscapes(string text)
     {
         var sb = new StringBuilder(text.Length);
         for (var i = 0; i < text.Length; i++)
@@ -1198,6 +1198,8 @@ public static class ResultScreening
 
     private static readonly string[] DroppedHeaders = ["location", "set-cookie", "set-cookie2"];
     private static readonly Regex Markers = new(@"(?i)<<(/?)untrusted:", RegexOptions.None, TimeSpan.FromMilliseconds(200));
+    // What FenceText hands on for a result it cannot read at all, in place of its raw text.
+    internal const string Unreadable = "{\"error\":\"The result could not be read.\"}";
 
     /// <summary>The answer in place of a result that is withheld.</summary>
     public static JsonElement WithheldResult { get; } = JsonSerializer.SerializeToElement(new
@@ -1290,22 +1292,38 @@ public static class ResultScreening
     /// <summary>
     /// A result's JSON text with the relaxed escaping screening writes (non-ASCII and '&lt;' as written), so the marker
     /// escaping in <see cref="Fence"/> sees what the model will read: a handler's own JSON writes '&lt;' as \u003C, which
-    /// the model reads as '&lt;' and the escaping would not. Nothing is redacted or dropped. A result that does not
-    /// decode (an escaped unpaired surrogate) is handed on as it was written.
+    /// the model reads as '&lt;' and the escaping would not. Nothing is redacted. Every string and property name is
+    /// decoded and stripped (<see cref="Strip"/>: controls but newline and tab, and format characters) before it is
+    /// written: the writer would otherwise spell a carriage return, U+0085 or a byte-order mark as an escape, which
+    /// the stripping of the fenced text never sees, and a marker split by one would survive it. A result holding an
+    /// escaped unpaired surrogate (which does not decode) is read with each such escape as U+FFFD, so the rest of it
+    /// still decodes; one that still cannot be read is replaced by a fixed note, never handed on as raw text.
     /// </summary>
     public static string FenceText(JsonElement e)
     {
         if (e.ValueKind == JsonValueKind.Undefined) return string.Empty;
+        if (Relaxed(e) is { } text) return text;
         try
         {
-            using var buffer = new MemoryStream();
-            using (var w = new Utf8JsonWriter(buffer, new JsonWriterOptions { Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping }))
-                WriteAsWritten(w, e);
-            return Encoding.UTF8.GetString(buffer.ToArray());
+            using var repaired = JsonDocument.Parse(ArgScreening.WithoutUnpairedSurrogateEscapes(e.GetRawText()));
+            if (Relaxed(repaired.RootElement) is { } repairedText) return repairedText;
         }
-        catch (InvalidOperationException)
+        catch (JsonException) { }
+        return Unreadable;
+
+        static string? Relaxed(JsonElement e)
         {
-            return e.GetRawText();
+            try
+            {
+                using var buffer = new MemoryStream();
+                using (var w = new Utf8JsonWriter(buffer, new JsonWriterOptions { Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping }))
+                    WriteAsWritten(w, e);
+                return Encoding.UTF8.GetString(buffer.ToArray());
+            }
+            catch (InvalidOperationException)
+            {
+                return null;
+            }
         }
 
         static void WriteAsWritten(Utf8JsonWriter w, JsonElement e)
@@ -1316,7 +1334,7 @@ public static class ResultScreening
                     w.WriteStartObject();
                     foreach (var p in e.EnumerateObject())
                     {
-                        w.WritePropertyName(p.Name);
+                        w.WritePropertyName(Strip(p.Name));
                         WriteAsWritten(w, p.Value);
                     }
                     w.WriteEndObject();
@@ -1327,7 +1345,7 @@ public static class ResultScreening
                     w.WriteEndArray();
                     break;
                 case JsonValueKind.String:
-                    w.WriteStringValue(e.GetString());
+                    w.WriteStringValue(Strip(e.GetString()!));
                     break;
                 default:
                     e.WriteTo(w);

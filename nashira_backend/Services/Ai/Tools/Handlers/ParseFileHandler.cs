@@ -161,7 +161,10 @@ public sealed class ParseFileHandler : IToolHandler
         if (Str(args, "attachment") is { Length: > 0 } rawName)
         {
             var name = rawName.Trim();
-            if (_turnScope.TryGetAttachment(name, out var scoped))
+            // By the stored name, or by the display form the prompt showed it in (AttachmentNames).
+            if (_turnScope.TryGetAttachment(name, out var scoped)
+                || (_turnScope.AttachmentNames.FirstOrDefault(n => AttachmentNames.Matches(n, name)) is { } shown
+                    && _turnScope.TryGetAttachment(shown, out scoped)))
                 return scoped.Length > MaxBytes ? (null, "attachment exceeds 5 MiB") : (scoped, null);
 
             // Names first, the one matching row's bytes second — never every row's
@@ -174,7 +177,8 @@ public sealed class ParseFileHandler : IToolHandler
                     .Select(a => a.Filename)
                     .ToListAsync(ct);
                 var match = persistedNames.FirstOrDefault(
-                    f => string.Equals(f, name, StringComparison.OrdinalIgnoreCase));
+                    f => string.Equals(f, name, StringComparison.OrdinalIgnoreCase))
+                    ?? persistedNames.FirstOrDefault(f => AttachmentNames.Matches(f, name));
                 if (match is not null)
                 {
                     var content = await _db.ConversationAttachments.AsNoTracking()

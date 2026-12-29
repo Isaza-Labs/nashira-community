@@ -21,6 +21,8 @@ public sealed class SelfCorrectionEngine
 {
     public const string StrategyParameterAdjust = "parameter_adjust";
     public const string StrategyEscalate = "escalate";
+    // A correction from the engine's own fixed rules, not from a stored learning: its hint is the platform's own text.
+    public const string SourceStaticRules = "static_rules";
     private const int MaxAttemptsPerTool = 3;
 
     private readonly ILearningsStore _store;
@@ -57,12 +59,12 @@ public sealed class SelfCorrectionEngine
         // 2. Generic static fix: coerce numeric/bool fields the error names to strings.
         var (coerced, delta) = TryCoerceStringFields(args, errorMessage, category);
         if (coerced is { } c)
-            return Bump(toolName, new Correction(StrategyParameterAdjust, c, "static_rules", null, 0, null, category, delta));
+            return Bump(toolName, new Correction(StrategyParameterAdjust, c, SourceStaticRules, null, 0, null, category, delta));
 
         // 3. Escalate hint by category.
         var hint = DefaultHint(category);
         if (hint is not null)
-            return Bump(toolName, new Correction(StrategyEscalate, null, "static_rules", null, 0, hint, category, null));
+            return Bump(toolName, new Correction(StrategyEscalate, null, SourceStaticRules, null, 0, hint, category, null));
 
         return null;
     }
@@ -76,7 +78,7 @@ public sealed class SelfCorrectionEngine
                 await _store.RecordOutcomeAsync(id, attempt.Success, ct);
             }
             else if (attempt.Success
-                && attempt.Correction.Source == "static_rules"
+                && attempt.Correction.Source == SourceStaticRules
                 && attempt.Correction.Strategy == StrategyParameterAdjust
                 && attempt.Correction.FixParamsJson is not null)
             {
