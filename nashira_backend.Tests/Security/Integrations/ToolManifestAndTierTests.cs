@@ -106,6 +106,7 @@ public class ToolManifestAndTierTests
     [InlineData("GET", "updatesRecord", ToolRiskTier.Write)]
     [InlineData("GET", "wipingCache", ToolRiskTier.Destructive)]
     [InlineData("GET", "getC\u043Eunt", ToolRiskTier.Write)]
+    [InlineData("GET", "get_invoice", ToolRiskTier.Write)]
     public void An_api_operation_takes_its_tier_from_the_method_and_its_name_can_only_raise_it(string method, string operationId, string tier)
     {
         Assert.Equal(tier, TierHeuristic.ForApiOperation(method, operationId));
