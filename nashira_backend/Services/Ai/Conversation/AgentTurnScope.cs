@@ -18,7 +18,13 @@ public sealed class AgentTurnScope
     // this dictionary only covers the current one.
     private readonly Dictionary<string, byte[]> _attachments = new(StringComparer.OrdinalIgnoreCase);
 
-    public void AddAttachment(string filename, byte[] bytes) => _attachments[filename] = bytes;
+    // The latest attachment of a name wins, its bytes and its casing both: the key is replaced, not kept, so the name
+    // the turn shows is the name the row is persisted under.
+    public void AddAttachment(string filename, byte[] bytes)
+    {
+        _attachments.Remove(filename);
+        _attachments[filename] = bytes;
+    }
 
     // Integrations whose skills are loaded in this conversation: what came in from the
     // conversation row plus whatever this turn loaded (a mention, an API call, the

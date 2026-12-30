@@ -988,13 +988,12 @@ public class UntrustedContentFencingTests
         Assert.NotEqual(AttachmentNames.Display(alpha), AttachmentNames.Display(bravo));
         Assert.Contains("CONTENT-ALPHA", await FetchAsync(handler, AttachmentNames.Display(alpha)));
         Assert.Contains("CONTENT-BRAVO", await FetchAsync(handler, AttachmentNames.Display(bravo)));
-        // The cut form alone names two files: an ambiguity error naming both as shown, and neither file's content.
-        var ambiguous = await FetchAsync(handler, AttachmentNames.Bare(alpha));
-        Assert.StartsWith("ERROR: ", ambiguous);
-        Assert.Contains("matches more than one attachment", ambiguous);
-        Assert.Contains(AttachmentNames.Suffix(alpha), ambiguous);
-        Assert.Contains(AttachmentNames.Suffix(bravo), ambiguous);
-        Assert.DoesNotContain("CONTENT-", ambiguous);
+        // The cut form without a suffix names no file: not found, listing both shown names, and neither file's content.
+        var missing = await FetchAsync(handler, AttachmentNames.Bare(alpha));
+        Assert.StartsWith("ERROR: no attachment named", missing);
+        Assert.Contains(AttachmentNames.Quote(AttachmentNames.Display(alpha)), missing);
+        Assert.Contains(AttachmentNames.Quote(AttachmentNames.Display(bravo)), missing);
+        Assert.DoesNotContain("CONTENT-", missing);
     }
 
     [Theory]
@@ -1035,21 +1034,29 @@ public class UntrustedContentFencingTests
 
     [Theory]
     [MemberData(nameof(Placements))]
-    public async Task A_bare_shown_name_resolves_only_when_one_file_has_it(string placement)
+    public async Task A_shown_name_without_its_suffix_never_resolves(string placement)
     {
+        // Even when only one file has that bare form: it could be the name of a file evicted or replaced since.
         var (unique, db1) = await FilesAsync(placement == "earlier" ? [] : [("only<y>.txt", "CONTENT-Y")],
             placement == "earlier" ? [("only<y>.txt", "CONTENT-Y")] : []);
         await using (db1)
-            Assert.Contains("CONTENT-Y", await FetchAsync(unique, "only‹y›.txt"));
+        {
+            var bare = await FetchAsync(unique, "only‹y›.txt");
+            Assert.StartsWith("ERROR: no attachment named", bare);
+            Assert.DoesNotContain("CONTENT-", bare);
+            Assert.Contains(AttachmentNames.Quote(AttachmentNames.Display("only<y>.txt")), bare);
+            Assert.Contains("CONTENT-Y", await FetchAsync(unique, AttachmentNames.Display("only<y>.txt")));
+        }
 
         var (shared, db2) = await PlacedAsync(placement, ("a<x>.txt", "CONTENT-1"), ("a" + Zwsp + "<x>.txt", "CONTENT-2"));
         await using var _ = db2;
-        var ambiguous = await FetchAsync(shared, "a‹x›.txt");
-        Assert.Contains("matches more than one attachment", ambiguous);
-        Assert.Contains(AttachmentNames.Suffix("a<x>.txt"), ambiguous);
-        Assert.Contains(AttachmentNames.Suffix("a" + Zwsp + "<x>.txt"), ambiguous);
-        Assert.DoesNotContain("CONTENT-", ambiguous);
-        Assert.DoesNotContain(Zwsp, ambiguous, StringComparison.Ordinal);
+        var missing = await FetchAsync(shared, "a‹x›.txt");
+        Assert.StartsWith("ERROR: no attachment named", missing);
+        Assert.Contains(AttachmentNames.Suffix("a<x>.txt"), missing);
+        Assert.Contains(AttachmentNames.Suffix("a" + Zwsp + "<x>.txt"), missing);
+        Assert.DoesNotContain("CONTENT-", missing);
+        Assert.DoesNotContain(Zwsp, missing, StringComparison.Ordinal);
+        Assert.Contains("CONTENT-1", await FetchAsync(shared, AttachmentNames.Display("a<x>.txt")));
         Assert.Contains("CONTENT-2", await FetchAsync(shared, AttachmentNames.Display("a" + Zwsp + "<x>.txt")));
     }
 
@@ -1061,14 +1068,20 @@ public class UntrustedContentFencingTests
         var (handler, db) = await FilesAsync([(real, "CONTENT-REAL")], [(lookalike, "CONTENT-LOOKALIKE")]);
         await using var _ = db;
 
-        // The lookalike is shown under a name of its own, so no two files are shown alike.
-        Assert.NotEqual(lookalike, AttachmentNames.Display(lookalike));
-        Assert.StartsWith(lookalike + " #", AttachmentNames.Display(lookalike));
-        // The contested name is refused, not resolved to whichever file comes first.
+        // In the set, the real file's shown name would be the lookalike's stored name: it takes a longer suffix. The
+        // lookalike, whose name ends like a suffix, is shown under a name of its own.
+        var shown = AttachmentNames.ShownNames([real, lookalike]);
+        Assert.Equal("report‹x›.txt #" + AttachmentNames.Suffix(real, 16), shown[real]);
+        Assert.Equal(lookalike + " #" + AttachmentNames.Suffix(lookalike), shown[lookalike]);
+        // The contested name finds neither file: the lookalike is never matched by its stored name.
         var contested = await FetchAsync(handler, lookalike);
-        Assert.Contains("matches more than one attachment", contested);
+        Assert.StartsWith("ERROR: no attachment named", contested);
         Assert.DoesNotContain("CONTENT-", contested);
-        Assert.Contains("CONTENT-LOOKALIKE", await FetchAsync(handler, AttachmentNames.Display(lookalike)));
+        // Each file is reachable by the name it is shown under, and each name the error lists finds exactly that file.
+        Assert.Contains("CONTENT-REAL", await FetchAsync(handler, shown[real]));
+        Assert.Contains("CONTENT-LOOKALIKE", await FetchAsync(handler, shown[lookalike]));
+        Assert.Contains(AttachmentNames.Quote(shown[real]), contested);
+        Assert.Contains(AttachmentNames.Quote(shown[lookalike]), contested);
         Assert.Contains("CONTENT-REAL", await FetchAsync(handler, real));
     }
 
@@ -1086,7 +1099,8 @@ public class UntrustedContentFencingTests
         Assert.Equal("report.txt  #" + AttachmentNames.Suffix(trailing), AttachmentNames.Display(trailing));
         Assert.Equal("#" + AttachmentNames.Suffix(formatOnly), AttachmentNames.Display(formatOnly));
         Assert.Contains("CONTENT-TRAILING", await FetchAsync(handler, AttachmentNames.Display(trailing)));
-        Assert.Contains("CONTENT-TRAILING", await FetchAsync(handler, "report.txt "));
+        // The bare form alone is not a name the file was shown under.
+        Assert.StartsWith("ERROR: no attachment named", await FetchAsync(handler, "report.txt "));
         Assert.Contains("CONTENT-FORMAT", await FetchAsync(handler, AttachmentNames.Display(formatOnly)));
     }
 
@@ -1104,7 +1118,7 @@ public class UntrustedContentFencingTests
         Assert.Contains("CONTENT-N", await FetchAsync(handler, "  notes.txt  "));
         var missing = await FetchAsync(handler, "other.txt");
         Assert.StartsWith("ERROR: no attachment named \"other.txt\"", missing);
-        Assert.Contains("Report.txt, notes.txt", missing);
+        Assert.Contains("\"Report.txt\", \"notes.txt\"", missing);
     }
 
     [Fact]
@@ -1153,6 +1167,214 @@ public class UntrustedContentFencingTests
             Assert.Contains((tool, false), cases);
             Assert.Contains((tool, true), cases);
         }
+    }
+
+    // ── fix round 4: a name the model was shown finds that file or none ───
+
+    // Format characters (which a shown name drops) spelled as digits, so the source holds none: 0 is U+200B, 1 U+200C,
+    // 2 U+200D and 3 U+2060.
+    private static string Invisible(string digits) =>
+        string.Concat(digits.Select(d => (char)(d switch { '0' => 0x200B, '1' => 0x200C, '2' => 0x200D, _ => 0x2060 })));
+
+    [Theory]
+    [MemberData(nameof(Placements))]
+    public async Task A_shown_name_as_requested_wins_over_a_stored_name_equal_to_its_trimmed_form(string placement)
+    {
+        // Reproduced: a file shown as " report.txt #a14f474d", and another stored as that name trimmed.
+        var spaced = Zwsp + " report.txt";
+        var lookalike = "report.txt #a14f474d";
+        Assert.Equal(" report.txt #a14f474d", AttachmentNames.Display(spaced));
+        var (handler, db) = await PlacedAsync(placement, (spaced, "CONTENT-A"), (lookalike, "CONTENT-B"));
+        await using var _ = db;
+        var shown = AttachmentNames.ShownNames([spaced, lookalike]);
+
+        Assert.Equal(" report.txt #a14f474d", shown[spaced]);
+        Assert.Equal(lookalike + " #" + AttachmentNames.Suffix(lookalike), shown[lookalike]);
+        Assert.Contains("CONTENT-A", await FetchAsync(handler, shown[spaced]));
+        Assert.Contains("CONTENT-B", await FetchAsync(handler, shown[lookalike]));
+        var trimmed = await FetchAsync(handler, lookalike);
+        Assert.StartsWith("ERROR: no attachment named", trimmed);
+        Assert.DoesNotContain("CONTENT-", trimmed);
+    }
+
+    [Theory]
+    [MemberData(nameof(Placements))]
+    public async Task A_name_as_requested_is_tried_through_every_form_before_its_trimmed_form(string placement)
+    {
+        var (handler, db) = await PlacedAsync(placement, (" notes.txt", "CONTENT-SPACED"), ("notes.txt", "CONTENT-PLAIN"));
+        await using var _ = db;
+
+        Assert.Contains("CONTENT-SPACED", await FetchAsync(handler, " notes.txt"));
+        Assert.Contains("CONTENT-PLAIN", await FetchAsync(handler, "notes.txt"));
+        Assert.Contains("CONTENT-PLAIN", await FetchAsync(handler, "  notes.txt  "));
+    }
+
+    [Theory]
+    [MemberData(nameof(Placements))]
+    public async Task Two_names_whose_suffixes_collide_take_longer_suffixes_and_are_fetched_apart(string placement)
+    {
+        // Two names with the same shown form and the same first 8 hex characters of SHA-256 (found by search).
+        var first = "a" + Invisible("11320233") + "<b>.txt";
+        var second = "a" + Invisible("21120023") + "<b>.txt";
+        Assert.Equal("a‹b›.txt #0e20c59c", AttachmentNames.Display(first));
+        Assert.Equal("a‹b›.txt #0e20c59c", AttachmentNames.Display(second));
+        var shown = AttachmentNames.ShownNames([first, second]);
+        Assert.Equal("a‹b›.txt #0e20c59c42bae202", shown[first]);
+        Assert.Equal("a‹b›.txt #0e20c59cf43e7dfc", shown[second]);
+        var (handler, db) = await PlacedAsync(placement, (first, "CONTENT-FIRST"), (second, "CONTENT-SECOND"));
+        await using var _ = db;
+
+        Assert.Contains("CONTENT-FIRST", await FetchAsync(handler, shown[first]));
+        Assert.Contains("CONTENT-SECOND", await FetchAsync(handler, shown[second]));
+        // The short form both would have had names neither; every name the error lists finds exactly one file.
+        var shortForm = await FetchAsync(handler, "a‹b›.txt #0e20c59c");
+        Assert.StartsWith("ERROR: no attachment named", shortForm);
+        Assert.DoesNotContain("CONTENT-", shortForm);
+        foreach (var listed in ListedNames(shortForm))
+            Assert.Single(new[] { first, second }, n => shown[n] == listed);
+    }
+
+    // The quoted names an error lists after its last colon.
+    private static List<string> ListedNames(string error) =>
+        QuotedNames.Matches(error[error.LastIndexOf(": ", StringComparison.Ordinal)..])
+            .Select(m => JsonSerializer.Deserialize<string>(m.Value)!).ToList();
+
+    private static readonly Regex QuotedNames = new(@"""(?:[^""\\]|\\.)*""");
+
+    // The names a replayed history note offers as readable, in order, over every user message of a request: the
+    // quoted names between the note's start and "; still readable".
+    private static List<string> NotedNames(string request) =>
+        Messages(request).Where(m => m.Role == "user")
+            .SelectMany(m => Notes.Matches(m.Content))
+            .SelectMany(x => QuotedNames.Matches(x.Groups[1].Value).Select(q => JsonSerializer.Deserialize<string>(q.Value)!))
+            .ToList();
+
+    private static readonly Regex Notes = new(@"\[files attached to this message: ((?:""(?:[^""\\]|\\.)*""(?:, )?)+); still readable");
+
+    // The names a turn's own message shows its attached files under, in order.
+    private static List<string> HeaderNames(string request) =>
+        Headers.Matches(Messages(request).Last(m => m.Role == "user").Content)
+            .Select(x => JsonSerializer.Deserialize<string>(x.Groups[1].Value)!).ToList();
+
+    private static readonly Regex Headers = new(@"--- Attached file: (""(?:[^""\\]|\\.)*"") ---");
+
+    // One chat turn on its own kit (each request has its own turn scope, as in the app), on a database shared by the
+    // conversation's turns: the request the model received, and the conversation's id.
+    private static async Task<(string Request, Guid ConversationId)> ChatTurnAsync(
+        string database, Guid? conversationId, string message, params ChatAttachment[] attachments)
+    {
+        await using var kit = new RunnerTestKit(new ScriptedHttp(DoneRound), databaseName: database);
+        await kit.Runner.RunAsync(
+            new AgentTurnRequest(conversationId, message, Attachments: attachments.Length == 0 ? null : attachments), kit.Sink, default);
+        Assert.False(kit.Sink.Errored, kit.Sink.ErrorMessage);
+        var id = conversationId ?? (await kit.Db.AIConversations.AsNoTracking().SingleAsync()).AIConversationId;
+        return (Assert.Single(kit.Http.Requests), id);
+    }
+
+    private static AppDbContext SharedDb(string database) =>
+        new(new DbContextOptionsBuilder<AppDbContext>().UseInMemoryDatabase(database).Options);
+
+    // parse_file as a later turn of the conversation runs it: no files of its own, the conversation's persisted ones.
+    private static nashira_backend.Services.Ai.Tools.Handlers.ParseFileHandler LaterTurnParseFile(AppDbContext db, Guid conversationId) =>
+        new(new nashira_backend.Services.Files.FileParsingService(), new AgentTurnScope { ConversationId = conversationId }, db);
+
+    private static List<string> StoredAttachmentNames(string messagesJson, int userMessage) =>
+        JsonDocument.Parse(messagesJson).RootElement.EnumerateArray().Where(m => m.GetProperty("role").GetString() == "user")
+            .ElementAt(userMessage).GetProperty("attachments").EnumerateArray().Select(a => a.GetString()!).ToList();
+
+    private static string BinaryBase64(string marker) => Convert.ToBase64String([.. Encoding.UTF8.GetBytes(marker), 0, 1, 2]);
+
+    [Fact]
+    public async Task A_file_attached_with_a_trailing_space_is_found_by_the_name_the_next_turn_replays()
+    {
+        var database = $"names-trailing-{Guid.NewGuid()}";
+        var (first, conversationId) = await ChatTurnAsync(database, null, "keep these",
+            new ChatAttachment { Filename = "report<x>.txt ", ContentBase64 = BinaryBase64("BINARY-A") },
+            new ChatAttachment { Filename = "report‹x›.txt", ContentBase64 = BinaryBase64("BINARY-OTHER") });
+        var shownInItsTurn = HeaderNames(first);
+
+        var (second, _) = await ChatTurnAsync(database, conversationId, "what is in them?");
+
+        // One identity: the name the bytes are kept under is the one the history keeps and the one replayed.
+        var replayed = NotedNames(second);
+        Assert.Equal(["report‹x›.txt #bbd51bec", "report‹x›.txt"], shownInItsTurn);
+        Assert.Equal(shownInItsTurn, replayed);
+        await using var db = SharedDb(database);
+        Assert.Equal(["report<x>.txt", "report‹x›.txt"],
+            StoredAttachmentNames((await db.AIConversations.AsNoTracking().SingleAsync()).MessagesJson, 0));
+        Assert.Equal(["report<x>.txt", "report‹x›.txt"],
+            (await db.ConversationAttachments.AsNoTracking().Select(a => a.Filename).ToListAsync()).Order(StringComparer.Ordinal));
+        var handler = LaterTurnParseFile(db, conversationId);
+        var a = await FetchAsync(handler, replayed[0]);
+        Assert.Contains("BINARY-A", a);
+        Assert.DoesNotContain("BINARY-OTHER", a);
+        Assert.Contains("BINARY-OTHER", await FetchAsync(handler, replayed[1]));
+    }
+
+    [Fact]
+    public async Task A_case_only_reattachment_is_shown_the_same_in_its_turn_its_row_and_every_replayed_note()
+    {
+        var database = $"names-case-{Guid.NewGuid()}";
+        var (_, conversationId) = await ChatTurnAsync(database, null, "first",
+            new ChatAttachment { Filename = "Report<x>.txt", ContentBase64 = BinaryBase64("CONTENT-OLD") });
+        var (second, _) = await ChatTurnAsync(database, conversationId, "again",
+            new ChatAttachment { Filename = "report<x>.txt", ContentBase64 = BinaryBase64("CONTENT-NEW") });
+        var shownInSecondTurn = Assert.Single(HeaderNames(second));
+
+        var (third, _) = await ChatTurnAsync(database, conversationId, "and now?");
+
+        await using var db = SharedDb(database);
+        Assert.Equal("report<x>.txt", Assert.Single(await db.ConversationAttachments.AsNoTracking().ToListAsync()).Filename);
+        Assert.Equal(AttachmentNames.Display("report<x>.txt"), shownInSecondTurn);
+        // Both earlier messages name the one file now kept, by the name the second turn showed.
+        Assert.Equal([shownInSecondTurn, shownInSecondTurn], NotedNames(third));
+        var handler = LaterTurnParseFile(db, conversationId);
+        Assert.Contains("CONTENT-NEW", await FetchAsync(handler, shownInSecondTurn));
+        // The name the first turn showed belonged to the replaced file: it finds nothing, never the new file.
+        var replaced = await FetchAsync(handler, AttachmentNames.Display("Report<x>.txt"));
+        Assert.StartsWith("ERROR: no attachment named", replaced);
+        Assert.DoesNotContain("CONTENT-", replaced);
+    }
+
+    [Fact]
+    public async Task An_evicted_file_is_not_offered_and_its_name_never_returns_another_file()
+    {
+        var database = $"names-evicted-{Guid.NewGuid()}";
+        var (_, conversationId) = await ChatTurnAsync(database, null, "first", Text("notes.txt", "CONTENT-PLAIN"));
+        // 20 more files: past the per-conversation cap, the oldest (notes.txt) is evicted.
+        var hidden = "no" + Zwsp + "tes.txt";
+        ChatAttachment[] more = [Text(hidden, "CONTENT-HIDDEN"), .. Enumerable.Range(0, ConversationAttachment.MaxPerConversation - 1)
+            .Select(i => Text($"filler-{i:00}.txt", $"FILLER-{i}"))];
+        await ChatTurnAsync(database, conversationId, "more", more);
+
+        var (third, _) = await ChatTurnAsync(database, conversationId, "and now?");
+
+        await using var db = SharedDb(database);
+        var stored = await db.ConversationAttachments.AsNoTracking().Select(a => a.Filename).ToListAsync();
+        Assert.Equal(ConversationAttachment.MaxPerConversation, stored.Count);
+        Assert.DoesNotContain("notes.txt", stored);
+        var users = Messages(third).Where(m => m.Role == "user").Select(m => m.Content).ToList();
+        Assert.Contains("[files attached to this message: no longer stored, not readable: \"notes.txt\"]", users[0]);
+        Assert.DoesNotContain("notes.txt", NotedNames(third));
+        var handler = LaterTurnParseFile(db, conversationId);
+        var evicted = await FetchAsync(handler, "notes.txt");
+        Assert.StartsWith("ERROR: no attachment named", evicted);
+        Assert.DoesNotContain("CONTENT-", evicted);
+        Assert.Contains("CONTENT-HIDDEN", await FetchAsync(handler, AttachmentNames.Display(hidden)));
+    }
+
+    [Fact]
+    public async Task A_file_replaced_by_one_that_is_not_kept_leaves_nothing_under_its_name()
+    {
+        var database = $"names-replaced-{Guid.NewGuid()}";
+        var (_, conversationId) = await ChatTurnAsync(database, null, "first", Text("data.csv", "CONTENT-OLD"));
+        await ChatTurnAsync(database, conversationId, "the new one", Text("data.csv", ""));
+
+        await using var db = SharedDb(database);
+        Assert.Empty(await db.ConversationAttachments.AsNoTracking().ToListAsync());
+        var replaced = await FetchAsync(LaterTurnParseFile(db, conversationId), "data.csv");
+        Assert.StartsWith("ERROR: no attachment named", replaced);
+        Assert.DoesNotContain("CONTENT-OLD", replaced);
     }
 
     private sealed class NoProtector : nashira_backend.Services.Security.ISecretProtector
