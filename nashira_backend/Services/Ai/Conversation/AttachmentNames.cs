@@ -20,7 +20,7 @@ namespace nashira_backend.Services.Ai.Conversation;
 /// <para>
 /// parse_file finds a file by its shown name, or by its exact stored name unless that name ends the way a suffix does
 /// (<see cref="CanBeNamedExactly"/>). That is what keeps a request from reaching another file: a shown name with a
-/// suffix ends in "#" and at least 8 hex digits, so it can only equal a stored name that ends that way too (which is
+/// suffix ends in "#" and at least 16 hex digits, so it can only equal a stored name that ends that way too (which is
 /// never matched exactly), or another shown name, which differs in its suffix unless two SHA-256 prefixes collide.
 /// </para>
 /// </summary>
@@ -29,7 +29,7 @@ public static class AttachmentNames
     public const int MaxDisplayChars = 120;
 
     /// <summary>The suffix length a changed name starts with; a contested one doubles it, up to the whole hash.</summary>
-    public const int SuffixChars = 8;
+    public const int SuffixChars = 16;
     private const int MaxSuffixChars = 64;
 
     // Written by code, not as escapes: a line or paragraph separator would break the header line it is shown on.
@@ -64,13 +64,13 @@ public static class AttachmentNames
 
     /// <summary>
     /// The name shown when the file is the only one considered (no contest): the stored name when ordinary, otherwise
-    /// the bare form, " #" and an 8-character suffix ("#" and the suffix when nothing of the name is left to show).
+    /// the bare form, " #" and a 16-character suffix ("#" and the suffix when nothing of the name is left to show).
     /// </summary>
     public static string Display(string name) => ShownAs(name, IsOrdinary(name) ? 0 : SuffixChars);
 
     /// <summary>
     /// The shown name of every attachment in the set (keys: the stored names, matched case-insensitively). An ordinary
-    /// name is shown as it is. Any other starts with an 8-character suffix, and a shown name equal to another
+    /// name is shown as it is. Any other starts with a 16-character suffix, and a shown name equal to another
     /// attachment's stored or shown name doubles its suffix until it is not (or the whole hash is used).
     /// </summary>
     public static IReadOnlyDictionary<string, string> ShownNames(IEnumerable<string> storedNames)
@@ -91,7 +91,10 @@ public static class AttachmentNames
         return names.ToDictionary(n => n, Shown, StringComparer.OrdinalIgnoreCase);
     }
 
-    /// <summary>The names of every attachment of the conversation: this turn's first, then earlier turns' not replaced by one.</summary>
+    /// <summary>
+    /// The names of every attachment of the conversation: this turn's first, then earlier turns' not replaced by one (a
+    /// file of this turn that could not be read replaces one too, and is not listed itself).
+    /// </summary>
     public static async Task<List<string>> CurrentAsync(AppDbContext db, AgentTurnScope turn, CancellationToken ct)
     {
         var current = turn.AttachmentNames.ToList();
@@ -101,7 +104,8 @@ public static class AttachmentNames
             .Select(a => a.Filename)
             .ToListAsync(ct);
         return current
-            .Concat(persisted.Where(p => !current.Contains(p, StringComparer.OrdinalIgnoreCase)))
+            .Concat(persisted.Where(p => !current.Contains(p, StringComparer.OrdinalIgnoreCase)
+                && !turn.UnreadableAttachmentNames.Contains(p, StringComparer.OrdinalIgnoreCase)))
             .Distinct(StringComparer.OrdinalIgnoreCase)
             .ToList();
     }
@@ -144,9 +148,9 @@ public static class AttachmentNames
 
     private static bool Same(string a, string b) => string.Equals(a, b, StringComparison.OrdinalIgnoreCase);
 
-    // "#" and at least 8 hex digits at the end, after a space or at the start: the shape a suffix gives a shown name,
+    // "#" and at least 16 hex digits at the end, after a space or at the start: the shape a suffix gives a shown name,
     // at any of its lengths.
-    private static readonly Regex EndsLikeASuffix = new("(?i)(?:^| )#[0-9a-f]{8,}$", RegexOptions.None, TimeSpan.FromMilliseconds(100));
+    private static readonly Regex EndsLikeASuffix = new("(?i)(?:^| )#[0-9a-f]{16,}$", RegexOptions.None, TimeSpan.FromMilliseconds(100));
 
     // A name too costly to search counts as one (it is then shown with a suffix and never matched exactly).
     private static bool EndsLikeSuffix(string name)

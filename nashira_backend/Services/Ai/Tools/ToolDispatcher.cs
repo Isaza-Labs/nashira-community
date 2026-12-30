@@ -315,6 +315,9 @@ public sealed class ToolDispatcher
 
         if (correction.Strategy == SelfCorrectionEngine.StrategyParameterAdjust && correction.CorrectedArgs is { } corrected)
         {
+            // A retry never changes what the call reads (parse_file's attachment): the failure goes back to the model.
+            if (SelfCorrectionEngine.ChangesFixedArgument(toolName, args, corrected))
+                return new ToolCallOutput { Success = false, Result = result, Untrusted = outside };
             // A corrected call is a new call. One that would reach a hub connection is not run here: it
             // goes back to the model, and through the gate if it is proposed again.
             var (correctedVisible, correctedHidden) = await HubTargetAsync(toolName, corrected, ct);

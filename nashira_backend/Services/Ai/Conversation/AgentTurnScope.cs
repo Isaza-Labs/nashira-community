@@ -22,9 +22,23 @@ public sealed class AgentTurnScope
     // the turn shows is the name the row is persisted under.
     public void AddAttachment(string filename, byte[] bytes)
     {
+        _unreadable.Remove(filename);
         _attachments.Remove(filename);
         _attachments[filename] = bytes;
     }
+
+    // Names this turn attached a file under that could not be read (its content did not decode). The latest file of a
+    // name wins, so the file it replaced, from this turn or persisted from an earlier one, is no longer readable under
+    // that name either, and the runner removes its persisted row at the end of the turn. Never offered as an attachment.
+    private readonly HashSet<string> _unreadable = new(StringComparer.OrdinalIgnoreCase);
+
+    public void AddUnreadableAttachment(string filename)
+    {
+        _attachments.Remove(filename);
+        _unreadable.Add(filename);
+    }
+
+    public IReadOnlyCollection<string> UnreadableAttachmentNames => _unreadable;
 
     // Integrations whose skills are loaded in this conversation: what came in from the
     // conversation row plus whatever this turn loaded (a mention, an API call, the

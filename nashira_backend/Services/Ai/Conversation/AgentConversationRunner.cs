@@ -1098,11 +1098,20 @@ public sealed class AgentConversationRunner
     // cap the oldest-touched rows are evicted.
     private async Task UpsertAttachmentsAsync(Guid conversationId, DateTime now)
     {
-        if (_turnScope.Attachments.Count == 0) return;
+        if (_turnScope.Attachments.Count == 0 && _turnScope.UnreadableAttachmentNames.Count == 0) return;
 
         var existing = await _db.ConversationAttachments
             .Where(a => a.ConversationId == conversationId)
             .ToListAsync(CancellationToken.None);
+
+        // A file of this turn that could not be read replaced whatever was kept under its name: that row goes, so no
+        // later turn answers the name with the file it replaced.
+        foreach (var name in _turnScope.UnreadableAttachmentNames)
+        {
+            var stale = existing.Where(a => string.Equals(a.Filename, name, StringComparison.OrdinalIgnoreCase)).ToList();
+            _db.ConversationAttachments.RemoveRange(stale);
+            foreach (var row in stale) existing.Remove(row);
+        }
 
         foreach (var (name, bytes) in _turnScope.Attachments)
         {
@@ -1163,7 +1172,9 @@ public sealed class AgentConversationRunner
     // Registers the raw bytes of each attached file on the turn scope so parse_file can
     // reach them by filename (the only route into a binary like an xlsx), under the one
     // name the file is kept under (AttachmentNames.Normalize: trimmed, "attachment" for
-    // a blank name). A file that cannot be decoded is listed with no bytes.
+    // a blank name). A file that cannot be decoded is listed with no bytes, and its name is
+    // marked unreadable on the turn scope: it replaces any earlier file of that name, which
+    // is then no longer readable either (the latest file of a name wins).
     private List<(string Name, byte[]? Bytes)> RegisterAttachments(IReadOnlyList<ChatAttachment>? attachments)
     {
         var entries = new List<(string Name, byte[]? Bytes)>();
@@ -1174,6 +1185,7 @@ public sealed class AgentConversationRunner
             try { bytes = Convert.FromBase64String(att.ContentBase64 ?? string.Empty); }
             catch (FormatException) { bytes = null; }
             if (bytes is not null) _turnScope.AddAttachment(name, bytes);
+            else _turnScope.AddUnreadableAttachment(name);
             entries.Add((name, bytes));
         }
         return entries;
@@ -1181,11 +1193,13 @@ public sealed class AgentConversationRunner
 
     // The names the history note keeps for this turn's message: each file once, under the
     // name its bytes are registered (and persisted) under, which for a name attached twice
-    // in one turn is the casing of the last one.
+    // in one turn is the casing of the last one. A name whose latest file could not be
+    // decoded is left out: it has no bytes anywhere, so replay must not offer it.
     private List<string> HistoryNames(List<(string Name, byte[]? Bytes)> attached) =>
         attached
             .Select(a => _turnScope.AttachmentNames.FirstOrDefault(
-                n => string.Equals(n, a.Name, StringComparison.OrdinalIgnoreCase)) ?? a.Name)
+                n => string.Equals(n, a.Name, StringComparison.OrdinalIgnoreCase)))
+            .OfType<string>()
             .Distinct(StringComparer.OrdinalIgnoreCase)
             .ToList();
 
