@@ -152,6 +152,72 @@ public sealed class ParseFileHandler : IToolHandler
         return (text, null);
     }
 
+    // One attachment of this conversation: the current turn's (on the turn scope) or an earlier turn's (persisted).
+    private readonly record struct Attached(string Name, bool CurrentTurn);
+
+    // The attachment a requested name means, in this order:
+    //   (a) its exact stored name (case-insensitive), across the current turn and the persisted attachments; a name in
+    //       both is the current turn's copy;
+    //   (b) the name the prompt showed it under (AttachmentNames.Display, suffix included);
+    //   (c) the shown name without its suffix (AttachmentNames.Bare), only when exactly one attachment has it.
+    // Each stage tries the name as requested, then trimmed. More than one attachment for a name is an ambiguity
+    // error that lists the shown names, never the first of them. An exact match is also refused as ambiguous when the
+    // same name is another attachment's shown name: a stored name chosen to look like another file's never wins.
+    private async Task<(byte[]? Bytes, string? Error)> ResolveAttachmentAsync(string rawName, CancellationToken ct)
+    {
+        // Names first, the one matching row's bytes second: never every row's content (a conversation can hold up to
+        // 20 attachments of 5 MiB).
+        var persistedNames = _turnScope.ConversationId is { } convId
+            ? await _db.ConversationAttachments.AsNoTracking()
+                .Where(a => a.ConversationId == convId && a.IsActive)
+                .Select(a => a.Filename)
+                .ToListAsync(ct)
+            : [];
+        var current = _turnScope.AttachmentNames.ToList();
+        var all = current.Select(n => new Attached(n, true))
+            .Concat(persistedNames
+                .Where(p => !current.Contains(p, StringComparer.OrdinalIgnoreCase))
+                .Distinct(StringComparer.OrdinalIgnoreCase)
+                .Select(p => new Attached(p, false)))
+            .ToList();
+
+        var requests = new[] { rawName, rawName.Trim() }.Where(r => r.Length > 0).Distinct(StringComparer.Ordinal).ToList();
+        Func<Attached, string>[] stages = [a => a.Name, a => AttachmentNames.Display(a.Name), a => AttachmentNames.Bare(a.Name)];
+        for (var stage = 0; stage < stages.Length; stage++)
+            foreach (var requested in requests)
+            {
+                var form = stages[stage];
+                var matches = all.Where(a => string.Equals(form(a), requested, StringComparison.OrdinalIgnoreCase)).ToList();
+                if (matches.Count == 0) continue;
+                // An exact name that is also another attachment's shown name.
+                if (stage == 0)
+                    matches.AddRange(all.Where(a => !matches.Contains(a)
+                        && string.Equals(AttachmentNames.Display(a.Name), requested, StringComparison.OrdinalIgnoreCase)));
+                if (matches.Count > 1)
+                    return (null, $"the attachment name {AttachmentNames.Literal(requested)} matches more than one attachment; "
+                        + $"name one of them exactly as shown: {string.Join(", ", matches.Select(m => AttachmentNames.Literal(m.Name)))}");
+                return await ReadAsync(matches[0], ct);
+            }
+
+        var name = rawName.Trim();
+        return all.Count == 0
+            ? (null, $"no attachment named \"{name}\": this conversation has no attachments; ask the user to attach the file to their next message")
+            : (null, $"no attachment named \"{name}\": this conversation's attachments: {string.Join(", ", all.Select(a => AttachmentNames.Display(a.Name)))}");
+    }
+
+    private async Task<(byte[]? Bytes, string? Error)> ReadAsync(Attached attached, CancellationToken ct)
+    {
+        byte[] content;
+        if (attached.CurrentTurn)
+            _turnScope.TryGetAttachment(attached.Name, out content!);
+        else
+            content = await _db.ConversationAttachments.AsNoTracking()
+                .Where(a => a.ConversationId == _turnScope.ConversationId && a.Filename == attached.Name && a.IsActive)
+                .Select(a => a.Content)
+                .FirstAsync(ct);
+        return content.Length > MaxBytes ? (null, "attachment exceeds 5 MiB") : (content, null);
+    }
+
     private async Task<(byte[]? Bytes, string? Error)> ResolveBytesAsync(JsonElement args, CancellationToken ct)
     {
         // A named attachment wins: it is the raw bytes the user actually sent, with
@@ -159,44 +225,7 @@ public sealed class ParseFileHandler : IToolHandler
         // sit on the turn scope; earlier messages' files were persisted per
         // conversation by the runner.
         if (Str(args, "attachment") is { Length: > 0 } rawName)
-        {
-            var name = rawName.Trim();
-            // By the stored name, or by the display form the prompt showed it in (AttachmentNames).
-            if (_turnScope.TryGetAttachment(name, out var scoped)
-                || (_turnScope.AttachmentNames.FirstOrDefault(n => AttachmentNames.Matches(n, name)) is { } shown
-                    && _turnScope.TryGetAttachment(shown, out scoped)))
-                return scoped.Length > MaxBytes ? (null, "attachment exceeds 5 MiB") : (scoped, null);
-
-            // Names first, the one matching row's bytes second — never every row's
-            // content (a conversation can hold up to 20 × 5 MiB).
-            var persistedNames = new List<string>();
-            if (_turnScope.ConversationId is { } convId)
-            {
-                persistedNames = await _db.ConversationAttachments.AsNoTracking()
-                    .Where(a => a.ConversationId == convId && a.IsActive)
-                    .Select(a => a.Filename)
-                    .ToListAsync(ct);
-                var match = persistedNames.FirstOrDefault(
-                    f => string.Equals(f, name, StringComparison.OrdinalIgnoreCase))
-                    ?? persistedNames.FirstOrDefault(f => AttachmentNames.Matches(f, name));
-                if (match is not null)
-                {
-                    var content = await _db.ConversationAttachments.AsNoTracking()
-                        .Where(a => a.ConversationId == convId && a.Filename == match && a.IsActive)
-                        .Select(a => a.Content)
-                        .FirstAsync(ct);
-                    return content.Length > MaxBytes ? (null, "attachment exceeds 5 MiB") : (content, null);
-                }
-            }
-
-            var available = _turnScope.AttachmentNames
-                .Concat(persistedNames)
-                .Distinct(StringComparer.OrdinalIgnoreCase)
-                .ToList();
-            return available.Count == 0
-                ? (null, $"no attachment named \"{name}\" — this conversation has no attachments; ask the user to attach the file to their next message")
-                : (null, $"no attachment named \"{name}\" — this conversation's attachments: {string.Join(", ", available)}");
-        }
+            return await ResolveAttachmentAsync(rawName, ct);
 
         var b64 = Str(args, "content_base64");
         if (string.IsNullOrEmpty(b64)) return (null, "attachment or content_base64 is required");
