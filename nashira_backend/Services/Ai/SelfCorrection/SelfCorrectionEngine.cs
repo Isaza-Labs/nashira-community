@@ -21,7 +21,36 @@ public sealed class SelfCorrectionEngine
 {
     public const string StrategyParameterAdjust = "parameter_adjust";
     public const string StrategyEscalate = "escalate";
+    // A correction from the engine's own fixed rules, not from a stored learning: its hint is the platform's own text.
+    public const string SourceStaticRules = "static_rules";
     private const int MaxAttemptsPerTool = 3;
+
+    // Arguments no correction rewrites: they name what the call reads, so a retry with another value would read
+    // something the model did not ask for (parse_file's attachment: another file of the conversation). A failed
+    // lookup of one goes back to the model as it failed.
+    private static readonly (string Tool, string Argument)[] FixedArguments = [("parse_file", "attachment")];
+
+    public static bool IsFixedArgument(string toolName, string argument) =>
+        FixedArguments.Any(f => string.Equals(f.Tool, toolName, StringComparison.OrdinalIgnoreCase)
+            && string.Equals(f.Argument, argument, StringComparison.OrdinalIgnoreCase));
+
+    /// <summary>Whether a corrected call changes, adds or drops an argument no correction may rewrite.</summary>
+    public static bool ChangesFixedArgument(string toolName, JsonElement original, JsonElement corrected)
+    {
+        foreach (var (tool, argument) in FixedArguments)
+        {
+            if (!string.Equals(tool, toolName, StringComparison.OrdinalIgnoreCase)) continue;
+            if (Argument(original, argument) != Argument(corrected, argument)) return true;
+        }
+        return false;
+    }
+
+    // The raw JSON of every property with this name (any case), so a change of value, case or count shows.
+    private static string Argument(JsonElement args, string name) =>
+        args.ValueKind != JsonValueKind.Object ? string.Empty
+            : string.Join("\n", args.EnumerateObject()
+                .Where(p => string.Equals(p.Name, name, StringComparison.OrdinalIgnoreCase))
+                .Select(p => p.Name + "=" + p.Value.GetRawText()));
 
     private readonly ILearningsStore _store;
     private readonly ILogger<SelfCorrectionEngine> _logger;
@@ -48,21 +77,21 @@ public sealed class SelfCorrectionEngine
                 return Bump(toolName, new Correction(StrategyEscalate, null, "learnings_store",
                     learning.AgentLearningId, learning.Confidence, ReadMessage(learning.FixParamsJson) ?? DefaultHint(category), category, null));
 
-            var merged = MergeParams(args, learning.FixParamsJson);
+            var merged = MergeParams(toolName, args, learning.FixParamsJson);
             if (merged is { } m)
                 return Bump(toolName, new Correction(StrategyParameterAdjust, m, "learnings_store",
                     learning.AgentLearningId, learning.Confidence, null, category, learning.FixParamsJson));
         }
 
         // 2. Generic static fix: coerce numeric/bool fields the error names to strings.
-        var (coerced, delta) = TryCoerceStringFields(args, errorMessage, category);
+        var (coerced, delta) = TryCoerceStringFields(toolName, args, errorMessage, category);
         if (coerced is { } c)
-            return Bump(toolName, new Correction(StrategyParameterAdjust, c, "static_rules", null, 0, null, category, delta));
+            return Bump(toolName, new Correction(StrategyParameterAdjust, c, SourceStaticRules, null, 0, null, category, delta));
 
         // 3. Escalate hint by category.
         var hint = DefaultHint(category);
         if (hint is not null)
-            return Bump(toolName, new Correction(StrategyEscalate, null, "static_rules", null, 0, hint, category, null));
+            return Bump(toolName, new Correction(StrategyEscalate, null, SourceStaticRules, null, 0, hint, category, null));
 
         return null;
     }
@@ -76,7 +105,7 @@ public sealed class SelfCorrectionEngine
                 await _store.RecordOutcomeAsync(id, attempt.Success, ct);
             }
             else if (attempt.Success
-                && attempt.Correction.Source == "static_rules"
+                && attempt.Correction.Source == SourceStaticRules
                 && attempt.Correction.Strategy == StrategyParameterAdjust
                 && attempt.Correction.FixParamsJson is not null)
             {
@@ -129,8 +158,9 @@ public sealed class SelfCorrectionEngine
     }
 
     // Merge a learning's param delta into the original args. Returns null when the
-    // delta has no real params (only a _note/message), so we don't retry pointlessly.
-    private static JsonElement? MergeParams(JsonElement args, string? fixParamsJson)
+    // delta has no real params (only a _note/message, or only arguments no correction
+    // rewrites), so we don't retry pointlessly.
+    private static JsonElement? MergeParams(string toolName, JsonElement args, string? fixParamsJson)
     {
         if (string.IsNullOrEmpty(fixParamsJson)) return null;
         JsonObject? fix;
@@ -138,7 +168,7 @@ public sealed class SelfCorrectionEngine
         catch (JsonException) { return null; }
         if (fix is null) return null;
 
-        var realKeys = fix.Where(kv => kv.Key is not ("_note" or "message")).ToList();
+        var realKeys = fix.Where(kv => kv.Key is not ("_note" or "message") && !IsFixedArgument(toolName, kv.Key)).ToList();
         if (realKeys.Count == 0) return null;
 
         var obj = ToObject(args);
@@ -146,13 +176,14 @@ public sealed class SelfCorrectionEngine
         return JsonSerializer.SerializeToElement(obj);
     }
 
-    private static (JsonElement? corrected, string? delta) TryCoerceStringFields(JsonElement args, string errorMessage, string category)
+    private static (JsonElement? corrected, string? delta) TryCoerceStringFields(string toolName, JsonElement args, string errorMessage, string category)
     {
         if (category is not (ErrorClassifier.Validation or ErrorClassifier.FieldError)) return (null, null);
         if (args.ValueKind != JsonValueKind.Object) return (null, null);
 
         var fields = Regex.Matches(errorMessage, "'([^']+)'")
             .Select(m => m.Groups[1].Value)
+            .Where(f => !IsFixedArgument(toolName, f))
             .Distinct(StringComparer.Ordinal)
             .ToList();
         if (fields.Count == 0) return (null, null);

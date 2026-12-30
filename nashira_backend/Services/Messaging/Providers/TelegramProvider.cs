@@ -14,6 +14,9 @@ public sealed class TelegramProvider : IMessagingProvider
 {
     private const string SecretHeader = "X-Telegram-Bot-Api-Secret-Token";
 
+    private static readonly string[] ForwardFields =
+        ["forward_origin", "forward_from", "forward_from_chat", "forward_sender_name", "forward_date"];
+
     // Telegram rejects a sendMessage body longer than this outright.
     private const int MaxMessageChars = 4096;
 
@@ -105,6 +108,9 @@ public sealed class TelegramProvider : IMessagingProvider
             ExternalThreadId = chatId,
             Text = textEl.GetString() ?? string.Empty,
             SenderDisplayName = display,
+            // A forwarded message keeps its original author's text; Telegram marks it with
+            // forward_origin (older clients: forward_from, forward_from_chat, forward_sender_name, forward_date).
+            Forwarded = ForwardFields.Any(f => message.TryGetProperty(f, out _)),
             EventKind = "message",
         };
     }

@@ -50,18 +50,14 @@ public sealed class AgentConversationRunner
     private readonly ILogger<AgentConversationRunner> _logger;
     private readonly ITraceLogger _trace;
     private readonly AiChatOptions _chat;
-    // With the hub on, the system prompt says what fenced tool results are. Off, it is unchanged.
-    private readonly Configuration.IntegrationsOptions? _integrations;
 
     public AgentConversationRunner(
         AppDbContext db, LlmProviderFactory providerFactory, ToolRegistry registry,
         ToolDispatcher dispatcher, ISkillPromptLoader skills, ScopedSkillCatalog scopedSkills,
         UserProfileContextLoader profiles, ICurrentUser user, AgentTurnScope turnScope,
-        ILogger<AgentConversationRunner> logger, ITraceLogger trace, IOptions<AiChatOptions> chat,
-        Configuration.IntegrationsOptions? integrations = null)
+        ILogger<AgentConversationRunner> logger, ITraceLogger trace, IOptions<AiChatOptions> chat)
     {
         _chat = chat.Value;
-        _integrations = integrations;
         _scopedSkills = scopedSkills;
         _profiles = profiles;
         _trace = trace;
@@ -150,7 +146,9 @@ public sealed class AgentConversationRunner
             await sink.ErrorAsync("The agent's instructions could not be loaded. Try again shortly.", SkillPromptLoader.UnavailableCode, ct);
             return;
         }
-        if (_integrations?.Hub == true) basePrompt += "\n\n" + Enforcement.ResultScreening.FenceInstruction;
+        // Attachments and outside tool results are fenced whether or not the hub is on, so the prompt always says what
+        // a fence is.
+        basePrompt += "\n\n" + Enforcement.ResultScreening.FenceInstruction;
 
         // Integration skills: the index always, the text when the integration is in
         // play. "In play" at the start of a turn means loaded earlier in this
@@ -193,11 +191,17 @@ public sealed class AgentConversationRunner
         _dispatcher.ConversationId = conversationId;
         _dispatcher.OfferApprovals(request.ApprovalIds ?? []);
         var newlyApproved = approvals.Count > previouslyApproved.Count;
-        var composedMessage = ComposeUserMessage(request.Message, request.Attachments);
+        // Each attached file is registered under its one name (AttachmentNames.Normalize); the shown names are then
+        // computed for the conversation's whole attachment set, and the message, the history note and parse_file all
+        // use them.
+        var attached = RegisterAttachments(request.Attachments);
+        var shownNames = AttachmentNames.ShownNames(await AttachmentNames.CurrentAsync(_db, _turnScope, streamCt));
+        var composedMessage = ComposeUserMessage(request.Message, attached, shownNames);
+        var attachmentNames = HistoryNames(attached);
         var scopedAfterUser = ScopedPromptAfterUserFor(
             _chat.ScopedPromptAfterUserMessage, resolved.GuidanceAfterQuestion, llm);
         var messages = await BuildInitialMessagesAsync(
-            basePrompt, scopedPrompt, profileMessage, composedMessage, request.ConversationId, scopedAfterUser, streamCt);
+            basePrompt, scopedPrompt, profileMessage, composedMessage, request.ConversationId, scopedAfterUser, shownNames, streamCt);
 
         var finalText = new StringBuilder();
         var totalIn = 0;
@@ -449,11 +453,13 @@ public sealed class AgentConversationRunner
                     roundResults.Add(new LlmMessage
                     {
                         Role = "tool",
-                        // A hub result is data, never instructions: fenced under a marker it cannot reproduce,
-                        // and capped inside the fence so the closing marker always survives.
+                        // An untrusted result (a hub connection's, or a built-in tool's outside content) is data,
+                        // never instructions: fenced under a marker it cannot reproduce, and capped inside the fence
+                        // so the closing marker always survives. The platform's own correction hint stays outside.
                         Content = output.Untrusted
-                            ? Enforcement.ResultScreening.Fence(output.Result.GetRawText(), output.UntrustedWarning,
+                            ? Enforcement.ResultScreening.Fence(Enforcement.ResultScreening.FenceText(output.Result), output.UntrustedWarning,
                                 Math.Max(0, Math.Min(maxToolResultChars, Enforcement.ResultScreening.MaxResultChars) - 256))
+                              + (output.CorrectionHint is { } hint ? "\n_correction_hint (from the platform): " + hint : string.Empty)
                             : Cap(output.Result.GetRawText(), maxToolResultChars),
                         ToolCallId = tc.Id,
                     });
@@ -519,7 +525,7 @@ public sealed class AgentConversationRunner
             await PersistAsync(
                 conversationId, request.Message, assistantText, totalIn, totalOut,
                 newlyApproved ? approvals : null,
-                request.Attachments?.Select(a => a.Filename).Where(n => !string.IsNullOrWhiteSpace(n)).ToList(),
+                attachmentNames,
                 newlyLoaded ? _turnScope.LoadedSkillIntegrationIds : null,
                 resolved.ProviderId, model, toolCalls);
             await RecordTurnAsync(new TurnRecord(
@@ -793,7 +799,7 @@ public sealed class AgentConversationRunner
 
     private async Task<List<LlmMessage>> BuildInitialMessagesAsync(
         string systemPrompt, string scopedPrompt, string? profileMessage, string userMessage,
-        Guid? conversationId, bool scopedAfterUser, CancellationToken ct)
+        Guid? conversationId, bool scopedAfterUser, IReadOnlyDictionary<string, string> shownNames, CancellationToken ct)
     {
         // Earlier turns of the conversation, with the note that says some were left out.
         var earlier = new List<LlmMessage>();
@@ -804,7 +810,7 @@ public sealed class AgentConversationRunner
                 c => c.AIConversationId == conversationId.Value && c.IsActive, ct);
             List<StoredMessage> stored = conv is null ? [] : DeserializeMessages(conv.MessagesJson);
 
-            var (kept, omitted, trailingRecord) = ReplayHistory(stored, _chat.HistoryCharBudget);
+            var (kept, omitted, trailingRecord) = ReplayHistory(stored, _chat.HistoryCharBudget, shownNames);
             if (omitted > 0)
             {
                 _logger.LogInformation(
@@ -833,8 +839,12 @@ public sealed class AgentConversationRunner
     // Records count against the budget like any other text. A kept message whose reply
     // fell out of the window loses its record: it would describe a reply the model
     // cannot see.
+    //
+    // `shownNames`: the shown names of the conversation's attachments now (AttachmentNames.ShownNames). A note names a
+    // file by its shown name only while it is still kept; one evicted or not kept is listed as no longer stored, never
+    // as readable. Null (callers that do not know the set) names every file by its own display form.
     internal static (List<LlmMessage> Kept, int Omitted, string? TrailingRecord) ReplayHistory(
-        IReadOnlyList<StoredMessage> stored, int charBudget)
+        IReadOnlyList<StoredMessage> stored, int charBudget, IReadOnlyDictionary<string, string>? shownNames = null)
     {
         var history = new List<LlmMessage>();
         var recordLengths = new List<int>();
@@ -845,13 +855,11 @@ public sealed class AgentConversationRunner
             if (m.Role == "system") continue;
 
             // Earlier turns' attachments persist per conversation, so the note points
-            // at the tool instead of at the user. (Rows can be evicted past the
-            // per-conversation cap; parse_file's error then names what is still there.)
+            // at the tool instead of at the user. A filename is outside text: each is
+            // written as a quoted shown name, so it can neither end the note nor forge a
+            // fence marker.
             var content = m.Attachments is { Count: > 0 }
-                ? m.Content + "\n[files attached to this message: "
-                    + string.Join(", ", m.Attachments)
-                    + " — still readable via parse_file, e.g. {\"format\": \"xlsx\", \"attachment\": \""
-                    + m.Attachments[0] + "\"}]"
+                ? m.Content + AttachmentNote(m.Attachments, shownNames)
                 : m.Content;
 
             var recordLength = 0;
@@ -1090,17 +1098,36 @@ public sealed class AgentConversationRunner
     // cap the oldest-touched rows are evicted.
     private async Task UpsertAttachmentsAsync(Guid conversationId, DateTime now)
     {
-        if (_turnScope.Attachments.Count == 0) return;
+        if (_turnScope.Attachments.Count == 0 && _turnScope.UnreadableAttachmentNames.Count == 0) return;
 
         var existing = await _db.ConversationAttachments
             .Where(a => a.ConversationId == conversationId)
             .ToListAsync(CancellationToken.None);
 
+        // A file of this turn that could not be read replaced whatever was kept under its name: that row goes, so no
+        // later turn answers the name with the file it replaced.
+        foreach (var name in _turnScope.UnreadableAttachmentNames)
+        {
+            var stale = existing.Where(a => string.Equals(a.Filename, name, StringComparison.OrdinalIgnoreCase)).ToList();
+            _db.ConversationAttachments.RemoveRange(stale);
+            foreach (var row in stale) existing.Remove(row);
+        }
+
         foreach (var (name, bytes) in _turnScope.Attachments)
         {
-            if (bytes.Length == 0 || bytes.Length > ConversationAttachment.MaxBytes) continue;
             var row = existing.FirstOrDefault(
                 a => string.Equals(a.Filename, name, StringComparison.OrdinalIgnoreCase));
+            if (bytes.Length == 0 || bytes.Length > ConversationAttachment.MaxBytes)
+            {
+                // Not kept, and it replaced whatever was kept under its name: the old row goes too, so a later turn
+                // never answers this name with the file it replaced.
+                if (row is not null)
+                {
+                    _db.ConversationAttachments.Remove(row);
+                    existing.Remove(row);
+                }
+                continue;
+            }
             if (row is null)
             {
                 row = new ConversationAttachment
@@ -1114,6 +1141,9 @@ public sealed class AgentConversationRunner
                 _db.ConversationAttachments.Add(row);
                 existing.Add(row);
             }
+            // The name as this turn registered it (a case-only re-attachment renames the row), so the persisted name,
+            // the name the turn showed and the history note's name are one.
+            row.Filename = name;
             row.Content = bytes;
             row.SizeBytes = bytes.Length;
             row.IsActive = true; // a row left soft-deleted by a conversation delete comes back on re-attach
@@ -1139,26 +1169,92 @@ public sealed class AgentConversationRunner
 
     private const int MaxAttachmentInlineBytes = 128 * 1024;
 
-    // Inlines attached files into the user message so the agent can read them, and
-    // registers the raw bytes on the turn scope so parse_file can reach them by
-    // filename (the only route into a binary like an xlsx). Text is included
-    // directly (capped); binary is pointed at parse_file rather than dumped. The
-    // original message (without attachment content) is what gets persisted.
-    private string ComposeUserMessage(string message, IReadOnlyList<ChatAttachment>? attachments)
+    // Registers the raw bytes of each attached file on the turn scope so parse_file can
+    // reach them by filename (the only route into a binary like an xlsx), under the one
+    // name the file is kept under (AttachmentNames.Normalize: trimmed, "attachment" for
+    // a blank name). A file that cannot be decoded is listed with no bytes, and its name is
+    // marked unreadable on the turn scope: it replaces any earlier file of that name, which
+    // is then no longer readable either (the latest file of a name wins).
+    private List<(string Name, byte[]? Bytes)> RegisterAttachments(IReadOnlyList<ChatAttachment>? attachments)
     {
-        if (attachments is not { Count: > 0 }) return message;
+        var entries = new List<(string Name, byte[]? Bytes)>();
+        foreach (var att in attachments ?? [])
+        {
+            var name = AttachmentNames.Normalize(att.Filename);
+            byte[]? bytes;
+            try { bytes = Convert.FromBase64String(att.ContentBase64 ?? string.Empty); }
+            catch (FormatException) { bytes = null; }
+            if (bytes is not null) _turnScope.AddAttachment(name, bytes);
+            else _turnScope.AddUnreadableAttachment(name);
+            entries.Add((name, bytes));
+        }
+        return entries;
+    }
+
+    // The names the history note keeps for this turn's message: each file once, under the
+    // name its bytes are registered (and persisted) under, which for a name attached twice
+    // in one turn is the casing of the last one. A name whose latest file could not be
+    // decoded is left out: it has no bytes anywhere, so replay must not offer it.
+    private List<string> HistoryNames(List<(string Name, byte[]? Bytes)> attached) =>
+        attached
+            .Select(a => _turnScope.AttachmentNames.FirstOrDefault(
+                n => string.Equals(n, a.Name, StringComparison.OrdinalIgnoreCase)))
+            .OfType<string>()
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToList();
+
+    // The shown name of a file, as a quoted literal: from the conversation's set when the
+    // file is in it, else its own display form.
+    private static string Shown(string name, IReadOnlyDictionary<string, string>? shownNames) =>
+        AttachmentNames.Quote(shownNames is not null && shownNames.TryGetValue(name, out var shown)
+            ? shown
+            : AttachmentNames.Display(name));
+
+    // The history note for an earlier message's files. Names in older rows may be
+    // untrimmed: they are read through the same normalization the files were kept under.
+    private static string AttachmentNote(IReadOnlyList<string> attachments, IReadOnlyDictionary<string, string>? shownNames)
+    {
+        var names = attachments.Select(AttachmentNames.Normalize).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+        var kept = shownNames is null ? names : names.Where(shownNames.ContainsKey).ToList();
+        var gone = names.Except(kept, StringComparer.OrdinalIgnoreCase).ToList();
+        var note = new StringBuilder("\n[files attached to this message: ");
+        if (kept.Count > 0)
+            note.Append(string.Join(", ", kept.Select(n => Shown(n, shownNames))))
+                .Append("; still readable via parse_file, e.g. {\"format\": \"xlsx\", \"attachment\": ")
+                .Append(Shown(kept[0], shownNames)).Append('}');
+        if (gone.Count > 0)
+            note.Append(kept.Count > 0 ? "; " : string.Empty)
+                .Append("no longer stored, not readable: ")
+                .Append(string.Join(", ", gone.Select(n => AttachmentNames.Literal(n))));
+        return note.Append(']').ToString();
+    }
+
+    // Inlines attached files into the user message so the agent can read them. Text is
+    // included directly (capped); binary is pointed at parse_file rather than dumped. The
+    // original message (without attachment content) is what gets persisted.
+    //
+    // An attached file is outside content: its text goes in fenced as untrusted data
+    // (the user's own message before it stays as written), and its name, which the
+    // sender chose too, is shown by its shown name (AttachmentNames.ShownNames) everywhere
+    // it appears outside the fence, so it can neither forge the header nor a fence marker.
+    private string ComposeUserMessage(
+        string message, List<(string Name, byte[]? Bytes)> attached, IReadOnlyDictionary<string, string> shownNames)
+    {
+        if (attached.Count == 0) return message;
 
         var sb = new StringBuilder(message);
-        foreach (var att in attachments)
+        foreach (var (name, bytes) in attached)
         {
-            var name = string.IsNullOrWhiteSpace(att.Filename) ? "attachment" : att.Filename.Trim();
-            sb.Append("\n\n--- Attached file: ").Append(name).Append(" ---\n");
-
-            byte[] bytes;
-            try { bytes = Convert.FromBase64String(att.ContentBase64 ?? string.Empty); }
-            catch (FormatException) { sb.Append("(could not decode this attachment)"); continue; }
-
-            _turnScope.AddAttachment(name, bytes);
+            var quoted = Shown(name, shownNames);
+            sb.Append("\n\n--- Attached file: ").Append(quoted).Append(" ---\n");
+            if (bytes is null) { sb.Append("(could not decode this attachment)"); continue; }
+            // A later attachment of this name could not be decoded and replaced this one, so parse_file refuses the
+            // name: its content is not shown either.
+            if (_turnScope.UnreadableAttachmentNames.Contains(name, StringComparer.OrdinalIgnoreCase))
+            {
+                sb.Append("(replaced by a later attachment of the same name that could not be decoded; not readable)");
+                continue;
+            }
 
             // A NUL byte in the first block is a strong "not text" signal.
             var probe = bytes.AsSpan(0, Math.Min(bytes.Length, 8192));
@@ -1167,20 +1263,25 @@ public sealed class AgentConversationRunner
                 var ext = Path.GetExtension(name).TrimStart('.').ToLowerInvariant();
                 var format = ext is "xlsx" or "pdf" or "docx" or "csv" or "json" ? ext : "xlsx";
                 sb.Append($"(binary file, {bytes.Length} bytes. Read it with the ")
-                  .Append($"parse_file tool: {{\"format\": \"{format}\", \"attachment\": \"{name}\"}} — ")
+                  .Append($"parse_file tool: {{\"format\": \"{format}\", \"attachment\": {quoted}}}; ")
                   .Append("pick the format matching the file extension. Do not ask the user to paste ")
                   .Append("the content; the file is already available to parse_file.)");
                 continue;
             }
 
             var take = Math.Min(bytes.Length, MaxAttachmentInlineBytes);
-            sb.Append(Encoding.UTF8.GetString(bytes, 0, take));
+            // The text is already capped by bytes; the fence's own escaping of marker-like text adds a character per
+            // marker, so its cap leaves room for that rather than cutting the end of what was taken.
+            sb.Append(Enforcement.ResultScreening.Fence(Encoding.UTF8.GetString(bytes, 0, take), warn: false, maxChars: 2 * MaxAttachmentInlineBytes));
             if (bytes.Length > take)
-                sb.Append($"\n… (truncated; {bytes.Length} bytes total — parse_file with ")
-                  .Append($"{{\"attachment\": \"{name}\"}} reads the whole file)");
+                sb.Append($"\n(truncated; {bytes.Length} bytes total. parse_file with ")
+                  .Append($"{{\"attachment\": {quoted}}} reads the whole file)");
         }
         return sb.ToString();
     }
+
+    // A filename as the model reads it outside a fence: its display form as a quoted literal.
+    internal static string AttachmentName(string name) => AttachmentNames.Literal(name);
 
     private static string Cap(string s, int max)
         => string.IsNullOrEmpty(s) || s.Length <= max ? s : s[..max] + $"\n…[truncated {s.Length - max} chars]";

@@ -31,12 +31,16 @@ internal sealed class RunnerTestKit : IAsyncDisposable
     public RunnerLog Log { get; } = new();
     public AgentConversationRunner Runner { get; }
 
+    // `integrations`: the deployment's Integrations:Hub setting a test says it runs under. The runner itself does not
+    // read it (the prompt and the fencing are the same either way); what the hub changes is in the dispatcher and
+    // the gate a test brings through `tools`.
+    // `turnScope`: the turn's scope, for a test whose tools read this turn's attached files (parse_file).
     public RunnerTestKit(
         ScriptedHttp http, RecordingSink? sink = null, int deadlineSeconds = 240, string providerType = "custom",
         ICurrentUser? caller = null, string providerConfig = "{}",
         Func<ICurrentUser, AppDbContext, (ToolRegistry Registry, ToolDispatcher Dispatcher)>? tools = null,
         string? databaseName = null, nashira_backend.Services.Ai.Specs.IApiSpecIndex? skillSpecs = null,
-        IntegrationsOptions? integrations = null, ISkillPromptLoader? prompt = null)
+        IntegrationsOptions? integrations = null, ISkillPromptLoader? prompt = null, AgentTurnScope? turnScope = null)
     {
         Http = http;
         Sink = sink ?? new RecordingSink();
@@ -79,11 +83,10 @@ internal sealed class RunnerTestKit : IAsyncDisposable
             new ScopedSkillCatalog(Db, skillSpecs!, user),
             new UserProfileContextLoader(Db, user),
             user,
-            new AgentTurnScope(),
+            turnScope ?? new AgentTurnScope(),
             Log,
             new NoopTrace(),
-            chat,
-            integrations);
+            chat);
     }
 
     public Task RunAsync(string message = "hello", CancellationToken ct = default) =>

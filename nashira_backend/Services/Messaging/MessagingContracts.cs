@@ -73,6 +73,10 @@ public sealed class InboundMessage
     public string Text { get; init; } = string.Empty;
     public string? SenderDisplayName { get; init; }
 
+    // The provider marks the message as forwarded: its text was written by someone else, so the
+    // agent reads it as untrusted data rather than as the linked user's instruction.
+    public bool Forwarded { get; init; }
+
     // message | mention | other — best-effort, stored on the inbound audit row.
     public string EventKind { get; init; } = "message";
 }
