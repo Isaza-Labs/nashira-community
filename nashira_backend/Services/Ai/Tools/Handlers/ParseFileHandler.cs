@@ -140,8 +140,11 @@ public sealed class ParseFileHandler : IToolHandler
 
     private async Task<(string? Text, string? Error)> ResolveTextAsync(JsonElement args, CancellationToken ct)
     {
-        var text = Str(args, "content") ?? "";
-        if (text.Length == 0 && (HasProp(args, "attachment") || HasProp(args, "content_base64")))
+        // A named attachment wins over inline content, as it does over content_base64: the call reads the file it
+        // names or fails, so no other text (a corrected retry can add `content`) stands in for that file.
+        var named = HasProp(args, "attachment");
+        var text = named ? "" : Str(args, "content") ?? "";
+        if (text.Length == 0 && (named || HasProp(args, "content_base64")))
         {
             var (bytes, err) = await ResolveBytesAsync(args, ct);
             if (bytes is null) return (null, err);

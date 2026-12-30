@@ -637,6 +637,90 @@ public class UntrustedContentFencingTests
         Assert.Contains("no attachment named", content);
     }
 
+    // One parse_file call through the real runner and dispatcher, over a conversation holding secret.txt and other.txt,
+    // with a stored parameter_adjust learning: the tool result the model received, and how often the tool ran.
+    private static async Task<(string Content, int Calls)> CorrectedParseFileAsync(string argumentsJson, string fixParamsJson)
+    {
+        var learning = new AgentLearning
+        {
+            AgentLearningId = Guid.NewGuid(), FixStrategy = AgentLearning.StrategyParameterAdjust,
+            FixParamsJson = fixParamsJson, Confidence = 0.9,
+        };
+        var scope = new AgentTurnScope();
+        scope.AddAttachment("secret.txt", Encoding.UTF8.GetBytes("SECRET-FILE"));
+        scope.AddAttachment("other.txt", Encoding.UTF8.GetBytes("OTHER-FILE"));
+        var calls = 0;
+        await using var kit = new RunnerTestKit(new ScriptedHttp(ToolRound("parse_file", argumentsJson), DoneRound),
+            turnScope: scope, tools: (user, db) => Tools(user, db, new CountingHandler(
+                new nashira_backend.Services.Ai.Tools.Handlers.ParseFileHandler(new nashira_backend.Services.Files.FileParsingService(), scope, db),
+                () => calls++), new OneLearning(learning)));
+
+        await kit.RunApprovedAsync("parse_file");
+
+        return (Assert.Single(Messages(kit.Http.Requests[1]), m => m.Role == "tool").Content, calls);
+    }
+
+    private sealed class CountingHandler(IToolHandler inner, Action called) : IToolHandler
+    {
+        public string Name => inner.Name;
+        public string Description => inner.Description;
+        public JsonElement ParametersSchema => inner.ParametersSchema;
+        public Task<JsonElement> ExecuteAsync(JsonElement args, CancellationToken ct)
+        {
+            called();
+            return inner.ExecuteAsync(args, ct);
+        }
+    }
+
+    [Fact]
+    public async Task A_learning_cannot_supply_inline_content_in_place_of_a_named_attachment()
+    {
+        // Reproduced: the retry took the learning's format and its inline content, and returned that content.
+        const string learned = """{"content":"OTHER-CONTENT","format":"text"}""";
+
+        var (missing, missingCalls) = await CorrectedParseFileAsync("""{"format":"nope","attachment":"missing.txt"}""", learned);
+        Assert.Equal(2, missingCalls);
+        Assert.Contains("no attachment named", missing);
+        Assert.DoesNotContain("OTHER-CONTENT", missing);
+        Assert.DoesNotContain("-FILE", missing);
+
+        // An attachment that exists: the format fix still applies, and the call reads that file's own text.
+        var (other, _) = await CorrectedParseFileAsync("""{"format":"nope","attachment":"other.txt"}""", learned);
+        Assert.Contains("OTHER-FILE", other);
+        Assert.DoesNotContain("OTHER-CONTENT", other);
+
+        // content_base64 from a learning does not stand in for the named file either.
+        var b64 = Convert.ToBase64String(Encoding.UTF8.GetBytes("B64-CONTENT"));
+        var (encoded, _) = await CorrectedParseFileAsync("""{"format":"nope","attachment":"missing.txt"}""",
+            $$"""{"content_base64":"{{b64}}","format":"text"}""");
+        Assert.Contains("no attachment named", encoded);
+        Assert.DoesNotContain("B64-CONTENT", encoded);
+    }
+
+    [Fact]
+    public async Task A_format_correction_of_a_parse_file_call_without_an_attachment_still_works()
+    {
+        var (inline, calls) = await CorrectedParseFileAsync("""{"format":"nope","content":"INLINE-TEXT"}""", """{"format":"text"}""");
+        Assert.Equal(2, calls);
+        Assert.Contains("INLINE-TEXT", inline);
+        Assert.DoesNotContain("format must be", inline);
+    }
+
+    [Fact]
+    public async Task A_static_correction_of_create_device_still_retries()
+    {
+        var handler = new SequenceHandler("create_device",
+            JsonSerializer.SerializeToElement(new { error = "field 'count' must be a string" }),
+            JsonSerializer.SerializeToElement(new { ok = true, created = "DEVICE-CREATED" }));
+        await using var kit = new RunnerTestKit(new ScriptedHttp(ToolRound("create_device", """{"name":"r1","count":3}"""), DoneRound),
+            tools: (user, db) => Tools(user, db, handler));
+
+        await kit.RunApprovedAsync("create_device");
+
+        Assert.Equal(2, handler.Calls);
+        Assert.Contains("DEVICE-CREATED", Assert.Single(Messages(kit.Http.Requests[1]), m => m.Role == "tool").Content);
+    }
+
     [Fact]
     public async Task A_hint_from_a_stored_learning_stays_inside_the_fence()
     {
@@ -1220,6 +1304,27 @@ public class UntrustedContentFencingTests
         var trimmed = await FetchAsync(handler, lookalike);
         Assert.StartsWith("ERROR: no attachment named", trimmed);
         Assert.DoesNotContain("CONTENT-", trimmed);
+    }
+
+    [Theory]
+    [MemberData(nameof(Placements))]
+    public async Task An_old_8_hex_shown_name_never_reaches_a_file_stored_under_that_string(string placement)
+    {
+        // Reproduced: report<x>.txt was once shown as "report‹x›.txt #bbd51bec", and another file is stored as exactly that.
+        var victim = "report<x>.txt";
+        var stored = "report" + (char)0x2039 + "x" + (char)0x203A + ".txt #bbd51bec";
+        var (handler, db) = await PlacedAsync(placement, (victim, "CONTENT-VICTIM"), (stored, "CONTENT-STORED"));
+        await using var _ = db;
+        var shown = AttachmentNames.ShownNames([victim, stored]);
+
+        Assert.Equal("report‹x›.txt #bbd51becbbb1a45b", shown[victim]);
+        Assert.False(AttachmentNames.CanBeNamedExactly(stored));
+        Assert.Equal(stored + " #" + AttachmentNames.Suffix(stored), shown[stored]);
+        var old = await FetchAsync(handler, stored);
+        Assert.StartsWith("ERROR: no attachment named", old);
+        Assert.DoesNotContain("CONTENT-", old);
+        Assert.Contains("CONTENT-VICTIM", await FetchAsync(handler, shown[victim]));
+        Assert.Contains("CONTENT-STORED", await FetchAsync(handler, shown[stored]));
     }
 
     [Theory]

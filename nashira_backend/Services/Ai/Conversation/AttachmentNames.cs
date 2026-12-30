@@ -148,9 +148,10 @@ public static class AttachmentNames
 
     private static bool Same(string a, string b) => string.Equals(a, b, StringComparison.OrdinalIgnoreCase);
 
-    // "#" and at least 16 hex digits at the end, after a space or at the start: the shape a suffix gives a shown name,
-    // at any of its lengths.
-    private static readonly Regex EndsLikeASuffix = new("(?i)(?:^| )#[0-9a-f]{16,}$", RegexOptions.None, TimeSpan.FromMilliseconds(100));
+    // "#" and at least 8 hex digits at the end, after a space or at the start: the shape a suffix gives a shown name,
+    // at any of its lengths, and the 8-character suffix earlier shown names had. A stored name ending this way is never
+    // matched exactly, so an old shown name can never reach a file stored under that string.
+    private static readonly Regex EndsLikeASuffix = new("(?i)(?:^| )#[0-9a-f]{8,}$", RegexOptions.None, TimeSpan.FromMilliseconds(100));
 
     // A name too costly to search counts as one (it is then shown with a suffix and never matched exactly).
     private static bool EndsLikeSuffix(string name)
