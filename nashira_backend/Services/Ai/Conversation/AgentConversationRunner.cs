@@ -1248,6 +1248,13 @@ public sealed class AgentConversationRunner
             var quoted = Shown(name, shownNames);
             sb.Append("\n\n--- Attached file: ").Append(quoted).Append(" ---\n");
             if (bytes is null) { sb.Append("(could not decode this attachment)"); continue; }
+            // A later attachment of this name could not be decoded and replaced this one, so parse_file refuses the
+            // name: its content is not shown either.
+            if (_turnScope.UnreadableAttachmentNames.Contains(name, StringComparer.OrdinalIgnoreCase))
+            {
+                sb.Append("(replaced by a later attachment of the same name that could not be decoded; not readable)");
+                continue;
+            }
 
             // A NUL byte in the first block is a strong "not text" signal.
             var probe = bytes.AsSpan(0, Math.Min(bytes.Length, 8192));

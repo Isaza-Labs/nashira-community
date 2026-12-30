@@ -1406,7 +1406,7 @@ public class UntrustedContentFencingTests
 
     // One chat turn on its own kit in which the model reads `requested` with parse_file, through the real dispatcher
     // over this turn's scope: what the tool answered.
-    private static async Task<string> ReadInTurnAsync(
+    private static async Task<(string Request, string Tool)> ReadInTurnWithPromptAsync(
         string database, Guid? conversationId, string requested, params ChatAttachment[] attachments)
     {
         var scope = new AgentTurnScope();
@@ -1418,8 +1418,12 @@ public class UntrustedContentFencingTests
         await kit.Runner.RunAsync(
             new AgentTurnRequest(conversationId, "read it", Approvals: ["parse_file"], Attachments: attachments), kit.Sink, default);
         Assert.False(kit.Sink.Errored, kit.Sink.ErrorMessage);
-        return Assert.Single(Messages(kit.Http.Requests[1]), m => m.Role == "tool").Content;
+        return (kit.Http.Requests[0], Assert.Single(Messages(kit.Http.Requests[1]), m => m.Role == "tool").Content);
     }
+
+    private static async Task<string> ReadInTurnAsync(
+        string database, Guid? conversationId, string requested, params ChatAttachment[] attachments) =>
+        (await ReadInTurnWithPromptAsync(database, conversationId, requested, attachments)).Tool;
 
     [Theory]
     [InlineData("", false)]
@@ -1478,6 +1482,84 @@ public class UntrustedContentFencingTests
         var handler = LaterTurnParseFile(db, conversationId);
         Assert.Contains("CONTENT-LATEST", await FetchAsync(handler, "order.csv"));
         Assert.StartsWith("ERROR: no attachment named", await FetchAsync(handler, "fresh.csv"));
+    }
+
+    private const string ReplacedNote = "(replaced by a later attachment of the same name that could not be decoded; not readable)";
+
+    private static string LastUserMessage(string request) => Messages(request).Last(m => m.Role == "user").Content;
+
+    [Theory]
+    [InlineData("data.csv")]
+    [InlineData("DATA.csv")]
+    [InlineData("  data.csv ")]
+    public async Task A_file_replaced_in_its_turn_by_an_undecodable_one_is_not_inlined(string corruptName)
+    {
+        var (request, _) = await ChatTurnAsync($"compose-replaced-{Guid.NewGuid()}", null, "read them",
+            Text("data.csv", "CONTENT-FIRST"),
+            new ChatAttachment { Filename = corruptName, ContentBase64 = NotBase64 },
+            Text("other.txt", "CONTENT-OTHER"));
+
+        var prompt = LastUserMessage(request);
+        Assert.DoesNotContain("CONTENT-FIRST", prompt);
+        Assert.Contains(ReplacedNote, prompt);
+        Assert.Contains("(could not decode this attachment)", prompt);
+        Assert.Contains("CONTENT-OTHER", prompt);
+        Assert.Equal(3, HeaderNames(request).Count);
+    }
+
+    [Fact]
+    public async Task A_binary_file_replaced_in_its_turn_by_an_undecodable_one_gets_no_parse_file_pointer()
+    {
+        var (request, _) = await ChatTurnAsync($"compose-binary-{Guid.NewGuid()}", null, "read it",
+            new ChatAttachment { Filename = "sheet.xlsx", ContentBase64 = BinaryBase64("BINARY-A") },
+            new ChatAttachment { Filename = "sheet.xlsx", ContentBase64 = NotBase64 });
+
+        var prompt = LastUserMessage(request);
+        Assert.Contains(ReplacedNote, prompt);
+        Assert.DoesNotContain("binary file", prompt);
+        Assert.DoesNotContain("parse_file tool", prompt);
+        Assert.DoesNotContain("\"attachment\": \"sheet.xlsx\"", prompt);
+    }
+
+    [Fact]
+    public async Task A_valid_file_after_an_undecodable_one_of_the_same_name_is_inlined_and_readable()
+    {
+        var (request, tool) = await ReadInTurnWithPromptAsync($"compose-latest-{Guid.NewGuid()}", null, "data.csv",
+            new ChatAttachment { Filename = "data.csv", ContentBase64 = NotBase64 },
+            Text("data.csv", "CONTENT-LATEST"));
+
+        var prompt = LastUserMessage(request);
+        Assert.Contains("CONTENT-LATEST", prompt);
+        Assert.DoesNotContain(ReplacedNote, prompt);
+        Assert.Contains("CONTENT-LATEST", tool);
+    }
+
+    [Fact]
+    public async Task An_undecodable_file_in_a_later_turn_does_not_bring_back_the_file_it_replaced()
+    {
+        var database = $"compose-cross-{Guid.NewGuid()}";
+        var (_, conversationId) = await ChatTurnAsync(database, null, "first", Text("data.csv", "CONTENT-OLD"));
+        var (second, _) = await ChatTurnAsync(database, conversationId, "the new one",
+            new ChatAttachment { Filename = "data.csv", ContentBase64 = NotBase64 });
+        var (third, _) = await ChatTurnAsync(database, conversationId, "and now?");
+
+        Assert.DoesNotContain("CONTENT-OLD", second);
+        Assert.Contains("(could not decode this attachment)", LastUserMessage(second));
+        Assert.DoesNotContain("CONTENT-OLD", third);
+        Assert.DoesNotContain("data.csv", NotedNames(third));
+    }
+
+    [Fact]
+    public async Task Two_valid_files_of_the_same_name_in_one_turn_are_both_inlined_as_before()
+    {
+        var (request, _) = await ChatTurnAsync($"compose-duplicates-{Guid.NewGuid()}", null, "read them",
+            Text("dup.txt", "CONTENT-ONE"), Text("dup.txt", "CONTENT-TWO"));
+
+        var prompt = LastUserMessage(request);
+        Assert.Contains("CONTENT-ONE", prompt);
+        Assert.Contains("CONTENT-TWO", prompt);
+        Assert.DoesNotContain(ReplacedNote, prompt);
+        Assert.Equal(["dup.txt", "dup.txt"], HeaderNames(request));
     }
 
     private sealed class NoProtector : nashira_backend.Services.Security.ISecretProtector
