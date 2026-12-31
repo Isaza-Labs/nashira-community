@@ -1,0 +1,72 @@
+{
+  "schemaVersion": 1,
+  "minimumTotalTests": 11100,
+  "entries": [
+    {
+      "name": "nashira_backend.Tests.IntegrationBundleSpecTests.Every_bundle_spec_parses_into_at_least_one_operation",
+      "environment": "offline",
+      "kind": "missing-fixture",
+      "signature": "Assert.NotEmpty() Failure: Collection was empty",
+      "signatureType": "substring",
+      "reason": "Integration bundle specification files are not present in the repository.",
+      "trackingNote": "Remove when integration bundle specs are restored or published.",
+      "dateAdded": "2026-12-30",
+      "expiry": "2027-06-30"
+    },
+    {
+      "name": "nashira_backend.Tests.ConformanceTests.Workflow_v1_conformance_has_no_failures",
+      "environment": "offline",
+      "kind": "missing-fixture",
+      "signature": "conformance vectors missing",
+      "signatureType": "substring",
+      "reason": "Workflow conformance vector files are not present in the repository.",
+      "trackingNote": "Remove when conformance vectors are restored or published.",
+      "dateAdded": "2026-12-30",
+      "expiry": "2027-06-30"
+    },
+    {
+      "name": "nashira_backend.Tests.GitBranchPublishTests.Publishing_a_new_branch_puts_it_on_the_remote_and_records_the_upstream",
+      "environment": "offline",
+      "kind": "env",
+      "signature": "is not a valid local file URI",
+      "signatureType": "substring",
+      "reason": "On Linux the test builds \"file:///\" followed by an absolute path, giving \"file:////tmp/...\", which libgit2 rejects.",
+      "trackingNote": "Retire when the test builds a correct file URI.",
+      "dateAdded": "2026-12-30",
+      "expiry": "2027-06-30"
+    },
+    {
+      "name": "nashira_backend.Tests.GitBranchPublishTests.A_second_push_takes_the_ordinary_path_and_still_lands",
+      "environment": "offline",
+      "kind": "env",
+      "signature": "is not a valid local file URI",
+      "signatureType": "substring",
+      "reason": "On Linux the test builds \"file:///\" followed by an absolute path, giving \"file:////tmp/...\", which libgit2 rejects.",
+      "trackingNote": "Retire when the test builds a correct file URI.",
+      "dateAdded": "2026-12-30",
+      "expiry": "2027-06-30"
+    },
+    {
+      "name": "nashira_backend.Tests.GitBranchPublishTests.The_remote_only_gains_the_branch_that_was_pushed",
+      "environment": "offline",
+      "kind": "env",
+      "signature": "is not a valid local file URI",
+      "signatureType": "substring",
+      "reason": "On Linux the test builds \"file:///\" followed by an absolute path, giving \"file:////tmp/...\", which libgit2 rejects.",
+      "trackingNote": "Retire when the test builds a correct file URI.",
+      "dateAdded": "2026-12-30",
+      "expiry": "2027-06-30"
+    },
+    {
+      "name": "nashira_backend.Tests.GitBranchPublishTests.A_new_branch_does_not_track_anything_and_the_plain_push_refuses_it",
+      "environment": "offline",
+      "kind": "env",
+      "signature": "is not a valid local file URI",
+      "signatureType": "substring",
+      "reason": "On Linux the test builds \"file:///\" followed by an absolute path, giving \"file:////tmp/...\", which libgit2 rejects.",
+      "trackingNote": "Retire when the test builds a correct file URI.",
+      "dateAdded": "2026-12-30",
+      "expiry": "2027-06-30"
+    }
+  ]
+}

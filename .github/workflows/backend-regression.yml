@@ -1,0 +1,78 @@
+name: Backend regression
+
+"on":
+  pull_request:
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+concurrency:
+  group: backend-regression-${{ github.event_name }}-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  backend-tests:
+    name: Backend tests (offline)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        with:
+          dotnet-version: 10.0.400
+
+      - name: Write temporary global.json
+        shell: bash
+        run: |
+          printf '%s\n' '{"sdk":{"version":"10.0.400","rollForward":"disable"}}' > global.json
+
+      - name: Verify .NET SDK version
+        shell: bash
+        run: |
+          actual="$(dotnet --version)"
+          if [ "$actual" != "10.0.400" ]; then
+            echo "expected .NET SDK 10.0.400, got $actual" >&2
+            exit 1
+          fi
+
+      - name: Test verdict script
+        run: python3 -m unittest discover -s scripts/tests -p 'test_*.py' -v
+
+      - name: Build backend tests
+        run: dotnet build nashira_backend.Tests/nashira_backend.Tests.csproj -p:IsTestProject=true
+
+      - name: Run backend tests
+        id: backend_tests
+        shell: bash
+        run: |
+          rm -rf TestResults
+          set +e
+          dotnet test nashira_backend.Tests/nashira_backend.Tests.csproj \
+            -p:IsTestProject=true \
+            --no-build \
+            --logger "trx;LogFileName=results.trx" \
+            --logger "junit;LogFileName=results.xml" \
+            --results-directory TestResults
+          status=$?
+          set -e
+          echo "exit_code=$status" >> "$GITHUB_OUTPUT"
+          exit 0
+
+      - name: Evaluate regression verdict
+        if: ${{ !cancelled() && steps.backend_tests.outcome != 'skipped' }}
+        shell: bash
+        env:
+          BACKEND_TEST_EXIT_CODE: ${{ steps.backend_tests.outputs.exit_code }}
+        run: |
+          python3 scripts/regression-verdict.py \
+            --results TestResults/results.trx \
+            --junit-results TestResults/results.xml \
+            --known-failures tests/known-failures.json \
+            --test-exit-code "$BACKEND_TEST_EXIT_CODE" \
+            --rerun-command 'dotnet test nashira_backend.Tests/nashira_backend.Tests.csproj -p:IsTestProject=true --no-build --logger trx --results-directory {results_dir} --filter FullyQualifiedName={method}'

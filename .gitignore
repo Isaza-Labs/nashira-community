@@ -3,6 +3,7 @@ bin/
 obj/
 publish/
 .vs/
+TestResults/
 *.user
 
 # SQLite local (dev only; production runs on PostgreSQL)

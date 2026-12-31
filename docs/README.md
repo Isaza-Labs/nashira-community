@@ -14,6 +14,10 @@
 - [Support](../SUPPORT.md)
 - [Contributing](../CONTRIBUTING.md)
 
+## Testing
+
+- [Backend regression check](testing/regression-check.md)
+
 ## Legal and licensing
 
 - [Licensing model](legal/LICENSING.md)
