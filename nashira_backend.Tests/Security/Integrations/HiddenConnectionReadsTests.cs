@@ -444,9 +444,34 @@ public class HiddenConnectionReadsTests
     }
 
     // Someone else's owner-only integration whose slug equals (without regard to case) a visible one's name
-    // does not shadow it: the step reaches the visible integration.
+    // does not shadow it: the step reaches the visible integration. The action is a read, so a grant is all
+    // it needs.
     [Fact]
     public async Task A_hidden_integration_does_not_shadow_a_visible_one_by_name()
+    {
+        var (result, urls) = await StepOnShadowedIntegrationAsync("get_balance");
+
+        Assert.True(result.Success, result.Error);
+        Assert.StartsWith("https://visible.example.test", Assert.Single(urls));
+    }
+
+    // The same collision with a write-tier action: it has no operation id of its own, so its name supplies the
+    // one the tier is read from, and GET get_invoice is write. The step still resolves the visible integration,
+    // so the gate asks for approval of the exact call (not a missing integration), and nothing is sent without it.
+    [Fact]
+    public async Task A_hidden_integration_does_not_shadow_a_visible_one_whose_action_needs_approval()
+    {
+        var (result, urls) = await StepOnShadowedIntegrationAsync("get_invoice");
+
+        Assert.False(result.Success);
+        Assert.Equal(ToolCallRefusal.ApprovalRequired, result.ErrorCode);
+        Assert.Empty(urls);
+    }
+
+    // A visible shared integration named "Shared Billing" with one GET action, and someone else's owner-only
+    // integration whose slug is "shared billing". The step names "Shared Billing"; it runs once to pin the
+    // visible integration's manifest, the owner grants the action to the caller, and it runs again.
+    private static async Task<(SnippetResult Result, List<string> Urls)> StepOnShadowedIntegrationAsync(string action)
     {
         await using var db = Kit.NewDb();
         var owner = Kit.NewUser();
@@ -463,7 +488,7 @@ public class HiddenConnectionReadsTests
         db.Integrations.Add(visible);
         db.IntegrationActions.Add(new IntegrationAction
         {
-            IntegrationActionId = Guid.NewGuid(), IntegrationId = visible.IntegrationId, Name = "get_invoice", Method = "GET", Path = "/i",
+            IntegrationActionId = Guid.NewGuid(), IntegrationId = visible.IntegrationId, Name = action, Method = "GET", Path = "/i",
             Enabled = true, IsActive = true,
         });
         await db.SaveChangesAsync();
@@ -471,14 +496,12 @@ public class HiddenConnectionReadsTests
         var http = new CapturingFactory();
         IntegrationActionSnippetHandler Handler() => new(db, new Mapping.NoAuth(), new Mapping.PassthroughSecrets(), new Mapping.AllowAllGuard(),
             http, NullLogger<IntegrationActionSnippetHandler>.Instance, GateFor(db, user, new Index([])));
-        var step = StepOf("integration_action", new { integration = "Shared Billing", action = "get_invoice" });
+        var step = StepOf("integration_action", new { integration = "Shared Billing", action });
 
         await Handler().ExecuteAsync(step, default); // pins the visible integration's manifest
-        await new ToolGrantService(db, owner, Kit.Audit(db, owner)).SetGrantAsync(visible.IntegrationId, "action:get_invoice", user.UserId, true, default);
+        await new ToolGrantService(db, owner, Kit.Audit(db, owner)).SetGrantAsync(visible.IntegrationId, $"action:{action}", user.UserId, true, default);
         var result = await Handler().ExecuteAsync(step, default);
-
-        Assert.True(result.Success, result.Error);
-        Assert.StartsWith("https://visible.example.test", Assert.Single(http.Urls));
+        return (result, http.Urls);
     }
 
     private sealed class CapturingFactory : IHttpClientFactory
